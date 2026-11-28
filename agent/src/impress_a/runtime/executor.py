@@ -407,6 +407,15 @@ class CampaignExecutor:
         self.cpu_share: int | None = None
         #: The execution loop: each admitted graph runs as one block on `flow`.
         self.dispatcher: StageExecutor | None = None
+        #: Set once `start` has built the dispatcher, so work arriving over the control
+        #: plane waits for an engine instead of meeting `dispatcher is None`.
+        #:
+        #: `serve` publishes `control_plane.url` BEFORE `mgr.run()`, and that file is the
+        #: sidecar's go signal -- so a submission can arrive while the engine is still
+        #: coming up. Under the concurrent backend that window is too small to hit, which
+        #: is why thirteen passing tests never saw it; under Dragon it is seconds, and job
+        #: 24728691 landed in it 3 s before `campaign_started`.
+        self._started: asyncio.Event = asyncio.Event()
         self.last_rejection: ValidationFailure | None = None
         self._runs: dict[str, RunRecord] = {}
         self._inflight: dict[str, RunRecord] = {}
@@ -1010,6 +1019,11 @@ class CampaignExecutor:
         self.touch()
         if self._halt.is_set():
             raise CampaignStopped(self._stop_reason or "campaign has ended")
+        # Before `_await_resume`, because an engine that does not exist yet is a different
+        # thing from one that is paused, and the caller should wait for it rather than be
+        # refused. `start` runs concurrently on this loop and sets the event, so this is a
+        # handoff and not a deadlock.
+        await self._started.wait()
         await self._await_resume()
         self._apply_cancels(stage)
         self._apply_campaign_params(stage)
@@ -1204,7 +1218,23 @@ class CampaignExecutor:
         self.jobs.record(job_id=run_label, status="submitted", graph=rec.graph.id,
                          signature=rec.signature, cycle=self.cycle,
                          estimate=self.validator.estimate(rec.graph))
-        rec.handle = self.dispatcher.submit(rec.graph, run_id=run_label)
+        # ATOMIC with the bookkeeping above. `handle` defaults to None and `pump` builds
+        # its wait set as `rec.handle.gather` over every record in `_inflight`, so a record
+        # booked here and never given a handle is a latent crash in the pump - which is
+        # exactly what job 24728691 hit. Rolled back rather than guarded at the pump,
+        # because a pump that skipped handle-less records would wait forever on work that
+        # was never submitted: a silent hang in place of a loud failure.
+        try:
+            rec.handle = self.dispatcher.submit(rec.graph, run_id=run_label)
+        except BaseException:
+            self._inflight.pop(run_label, None)
+            self._runs.pop(run_label, None)
+            waiter = self._waiters.pop(run_label, None)
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+            self.jobs.record(job_id=run_label, status="failed",
+                             error="submission to the execution backend failed")
+            raise
         log.info("submitted %s: %s (trusted=%s, estimate=%s)", run_label,
                  {tid: n.tool for tid, n in rec.graph.nodes.items()},
                  rec.scrutiny.trusted, self.validator.estimate(rec.graph))
@@ -1673,6 +1703,7 @@ class CampaignExecutor:
                                         command_slots=command_slots(self.spec.backend,
                                                                     self.spec.backend_config),
                                         gpu_offset=self._model_gpus())
+        self._started.set()
         self.jobs.record(event="campaign_started",
                          campaign=self.spec.campaign_id,
                          policy=getattr(self.policy, "name", "?"))
