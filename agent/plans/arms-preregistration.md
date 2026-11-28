@@ -17,6 +17,28 @@ comparison.
 > afterwards it voids the comparison, and `compare`'s `prereg_sha` guard is what makes that
 > mechanical rather than a matter of trust.
 
+> **Amendment 2, 2026-11-28, before any arm had run.** Both specs' `budget` blocks stated an
+> arithmetic that no longer matched the tool specs, and one of them had sized a budget that did
+> not do what its own sentence said it was sized to do. One width-4 pass declares **0.756
+> gpu-h and 1.280 cpu-h**, not the "~0.68 and ~3.1" both files carried: the gpu figure moved
+> because J13 raised `boltz_predict` 0.05 -> 0.069 **after measuring it** (job `24469400`),
+> which is the direction A11 asks a cost model to move, and the 3.1 cpu matched no figure in
+> any spec. The untrusted cap is **10% of available** rather than of the declared total
+> (`runtime/executor.py:837`), so it shrinks with every settled pass - which neither block
+> accounted for, and which made the smoke's stated conclusion wrong in both directions at
+> once: at `cpu_hours: 15.0` an untrusted admission was not refused on cpu, it was admitted
+> twice and the third refused at a cap of 1.244 against 1.280. **`cpu_hours` therefore moves:
+> 15.0 -> 20.0 in the smoke**, where all six declared cycles are then admitted untrusted, and
+> **60.0 -> 100.0 in production**, which carries 69 untrusted passes rather than 37 - and 37 is
+> inside what a four-hour arm at this chain's measured task wall can reach, so the old figure
+> could have refused a running arm for a reason that is not the model. **No cost model is
+> touched and nothing about the science moves**: not the hypothesis, the tiers, the endpoint,
+> the thresholds, the distinctness rule, the decision rule, the parameters, `replicas`,
+> `max_cycles`, or the one varied letter. A budget raised rather than a cost model retuned is
+> A11's own instruction, which §9's A10 entry repeats. Made before the first arm was
+> submitted, which is the only time an amendment is legitimate. Evidence: backlog row 90 and
+> `plans/2026-11-28-section-9-verdicts-episode.md` in the `asteer` checkout.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 

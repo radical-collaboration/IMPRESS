@@ -89,17 +89,38 @@ target_front: 10
 site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
 
 # Sized so that NEITHER gate 5 NOR the interlock's 10%-of-available cap can bind (backlog
-# A11's instruction, which is to raise the budget rather than retune a cost model). One
-# width-4 pass of this chain declares ~0.68 gpu-h and ~3.1 cpu-h at the eight-sample setting;
-# the 10% caps here are 2.0 and 1.5, so an untrusted admission has ~3x gpu headroom and would
-# be refused on cpu - which is exactly why trust is ASSERTED before this runs, and why a
-# `budget` or `interlock` rejection here means the assertion did not take.
+# A11's instruction, which is to raise the budget rather than retune a cost model).
+#
+# AMENDMENT 2, 2026-11-28, before any arm had run. This block said ~0.68 gpu-h and ~3.1
+# cpu-h, and `cpu_hours` was 15.0. Summed from the tool specs as they stand, at this file's
+# own parameters, one width-4 pass of this chain declares:
+#
+#   gpu_hours  4 x (0.1 rfd3 + 0.02 ligandmpnn + 0.069 boltz)           = 0.756
+#   cpu_hours  4 x (0.06 packmin + 0.25 fastrelax + 0.01 filter_shape)  = 1.280
+#
+# The gpu figure drifted because J13 raised `boltz_predict` 0.05 -> 0.069 after MEASURING it
+# (job 24469400) - a cost model moving toward measurement, which A11 asks for. The old 3.1
+# cpu matched no figure in any spec.
+#
+# The cap is 10% of AVAILABLE, not of the declared total (`runtime/executor.py:837`), so it
+# SHRINKS as the campaign spends. The superseded comment did not account for that, and was
+# wrong in both directions at once: at 15.0 an untrusted admission was not refused on cpu, it
+# was ADMITTED TWICE and the third refused at a cap of 1.244 against 1.280.
+#
+# So `cpu_hours` is 20.0 - not because 15.0 was unaffordable, but because 15.0 did not do
+# what the sentence at the top of this block says the budget was sized to do. At 20.0 the
+# caps are 2.00 and 2.00 and all SIX declared cycles are admitted untrusted.
+#
+# 20.0 admits exactly six and would refuse a seventh (cap 1.232 < 1.280). Six is this
+# campaign's own `max_cycles` and no more, so a cycle composing more than one pass of this
+# chain would bind. Raise this number if that ever happens; do not retune a cost model.
+#
 # Trust is asserted before the run anyway, so the cap should never be reached - a rejection
 # at `budget` or `interlock` in these arms means the sizing or the assertion is wrong, and the
 # smoke's abort criteria say to stop and fix rather than proceed.
 budget:
   gpu_hours: 20.0
-  cpu_hours: 15.0
+  cpu_hours: 20.0
 
 stages: [rfd3_design, ligandmpnn_design, packmin, fastrelax, filter_shape, boltz_predict]
 params:

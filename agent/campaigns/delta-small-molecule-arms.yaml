@@ -72,15 +72,34 @@ target_front: 10
 site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
 
 # Sized so that NEITHER gate 5 NOR the interlock's 10%-of-available cap can bind (backlog
-# A11's instruction, which is to raise the budget rather than retune a cost model). One
-# width-4 pass of this chain declares ~0.68 gpu-h and ~3.1 cpu-h at the eight-sample setting;
-# the 10% caps here are 10.0 and 6.0, so an untrusted admission has ~14x and ~2x headroom.
+# A11's instruction, which is to raise the budget rather than retune a cost model).
+#
+# AMENDMENT 2, 2026-11-28, before any arm had run - the same correction as the smoke's, in
+# the file it has to match. This block said ~0.68 gpu-h and ~3.1 cpu-h, and `cpu_hours` was
+# 60.0. One width-4 pass of this chain declares:
+#
+#   gpu_hours  4 x (0.1 rfd3 + 0.02 ligandmpnn + 0.069 boltz)           = 0.756
+#   cpu_hours  4 x (0.06 packmin + 0.25 fastrelax + 0.01 filter_shape)  = 1.280
+#
+# The cap is 10% of AVAILABLE and not of the declared total (`runtime/executor.py:837`), so
+# the headroom this block used to quote as "~14x and ~2x" is a figure for the FIRST
+# admission only - it shrinks with every settled pass. At 60.0 the cpu cap crosses 1.280
+# after **37** untrusted passes, and a four-hour arm at this chain's measured task wall
+# (194.9 s for one pass at width 1, job 24727429) can reach more than that. So a four-hour
+# untrusted arm WOULD have been refused mid-run, which is exactly what the first sentence of
+# this block says cannot happen.
+#
+# 100.0 carries 69 untrusted passes, past anything four hours can reach, and sits well inside
+# what the allocation physically holds: 4 h x 64 cores is 256 cpu-h, and `gpu_hours: 100` is
+# already above the 16 GPU-h that 4 h x 4 devices can physically spend. These are
+# DECLARATIONS that gate admission, not requests for an allocation.
+#
 # Trust is asserted before the run anyway, so the cap should never be reached - a rejection
 # at `budget` or `interlock` in these arms means the sizing or the assertion is wrong, and the
 # smoke's abort criteria say to stop and fix rather than proceed.
 budget:
   gpu_hours: 100.0
-  cpu_hours: 60.0
+  cpu_hours: 100.0
 
 stages: [rfd3_design, ligandmpnn_design, packmin, fastrelax, filter_shape, boltz_predict]
 params:
