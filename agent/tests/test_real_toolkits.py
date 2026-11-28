@@ -329,6 +329,37 @@ def test_a_unit_declared_for_a_metric_nothing_reports_is_refused():
         ToolSpec(**base, metric_units={"affinty_pred_value": "log10(IC50)"})
 
 
+def test_the_affinity_metrics_declare_the_parameter_that_produces_them(reg):
+    """Boltz computes the affinity head only when `predict_affinity` is true.
+
+    Declared, not left to each reader to guard: the qc gate below was hand-guarded and
+    `impress-a validate-tasks` was not, so job 24721674 failed the four-arm experiment's own
+    prerequisite on three metrics the campaign never asked for.
+    """
+    spec = reg.get("boltz_predict")
+    for metric in ("affinity_pred_value", "affinity_probability_binary",
+                   "affinity_on_reported_sample"):
+        assert spec.metrics_when.get(metric) == "predict_affinity", metric
+    # And the unconditional ones stay unconditional, which is what makes the field useful.
+    assert "complex_plddt" not in spec.metrics_when
+    assert "ligand_iptm" not in spec.metrics_when
+
+
+def test_metrics_when_must_name_a_real_metric_and_a_real_parameter():
+    """A typo on either side silently makes the metric unconditional again - which is the
+    failure the field exists to prevent, and would be invisible until a validation run spent
+    an allocation finding it."""
+    from impress_a.tools.spec import ToolSpec
+
+    base = {"id": "t", "toolkit": "tk", "pattern": "P2", "metrics": ["a"],
+            "parameters": {"flag": {"type": "bool", "default": False}}}
+    assert ToolSpec(**base, metrics_when={"a": "flag"}).metrics_when == {"a": "flag"}
+    with pytest.raises(ValueError, match="metrics_when"):
+        ToolSpec(**base, metrics_when={"typo": "flag"})
+    with pytest.raises(ValueError, match="metrics_when"):
+        ToolSpec(**base, metrics_when={"a": "flagg"})
+
+
 def test_the_unit_travels_with_the_value_into_provenance(reg):
     """A corpus outlives the checkout that produced it. A reader who has to find the spec to
     learn that `affinity_pred_value` is not a kcal/mol dG is a reader who will guess.

@@ -218,12 +218,29 @@ def _check_task(reg: Registry, node: Any, tid: str, results: Any) -> TaskReport:
 
     # 5. Declared metrics, reported and FINITE. A fabricated 0.0 is what this forbids, and
     #    an inf or a nan passes a presence check while poisoning every figure downstream.
+    #    EVERY declared metric, except one a parameter switches off. `spec.metrics` is read
+    #    directly and deliberately: it is what catches a metric the gates forgot, which is how
+    #    `interaction_energy` was found after a whole project lifetime declared by nothing and
+    #    computed by nothing. Reading the gate's list instead would delete that.
+    #
+    #    `metrics_when` is the narrow exception - a metric produced only when a parameter is
+    #    truthy. `boltz_predict`'s three affinity figures are the case: job 24721674 failed
+    #    the four-arm experiment's own prerequisite on metrics the campaign never asked for,
+    #    because the tool's hand-written guard reached its qc gate and not this row.
+    #
+    #    The PARAMETERS OF THIS INVOCATION decide, not the spec's defaults: the same tool is
+    #    conditional in one campaign and demanded in the next, and only the node knows which.
+    #    An absent parameter is off, which is what a campaign that never mentioned it means.
     r.metrics = dict(result.metrics)
+    params = dict(getattr(node, "params", {}) or {})
+    skipped = sorted(m for m, p in spec.metrics_when.items() if not params.get(p))
     missing = [m for m in spec.metrics
-               if not isinstance(result.metrics.get(m), (int, float))
-               or not math.isfinite(result.metrics[m])]
+               if m not in skipped
+               and (not isinstance(result.metrics.get(m), (int, float))
+                    or not math.isfinite(result.metrics[m]))]
     r.add("metrics_declared_and_finite", not missing,
-          f"not reported or not finite: {missing}")
+          f"not reported or not finite: {missing}"
+          + (f"; not demanded, parameter off: {skipped}" if skipped else ""))
 
     # 6. Gates, split by role. Decision 0013: a weak design is not a broken Task.
     failed = [g for g in result.qc.gates if g.outcome is GateOutcome.FAIL]

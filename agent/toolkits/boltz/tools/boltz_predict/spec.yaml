@@ -75,6 +75,16 @@ parameters:
 # `impress-a preflight` is where that check belongs.
 metrics: [complex_plddt, ligand_iptm, ensemble_size, ensemble_paired,
           affinity_pred_value, affinity_probability_binary, affinity_on_reported_sample]
+# AND THE CONDITION, declared rather than hand-guarded in one reader only. Leaving the three
+# out of `metrics_reported` above kept them from failing an ordinary campaign run, but
+# `impress-a validate-tasks` reads `metrics` directly -- by design, because that is what
+# catches a metric the gates forgot -- so it demanded all three, and job 24721674 failed the
+# four-arm experiment's own prerequisite on a campaign that never asked for affinity. One
+# declaration answers both readers instead of each being guarded separately and one missed.
+metrics_when:
+  affinity_pred_value: predict_affinity
+  affinity_probability_binary: predict_affinity
+  affinity_on_reported_sample: predict_affinity
 # WHAT THE AFFINITY NUMBERS ARE, IN WORDS, because neither is a free energy and a conversion
 # nobody wrote down is how a residual gets fitted in one space and served in another. Upstream's
 # own README is the source (boltz 2.2.1 METADATA, "Boltz-2 affinity prediction"):
