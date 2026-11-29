@@ -130,21 +130,21 @@ class MockMPNNDesignAgent(TaskAgent):
         return {
             "result": "structure", "count": int(params.get("num_seqs", 1)),
             # The real spec gained a `sequences` port so its FASTA reaches the job ledger, and
-            # this surrogate's spec mirrors it. It is deliberately NOT emitted here.
+            # this surrogate's spec mirrors it. It is deliberately NOT emitted here - and the
+            # reason has shrunk to one, which is worth saying because the other one was load
+            # bearing and is gone.
             #
-            # `_upstream` seeds every downstream draw on each upstream task's OUTPUTS, port
-            # names included, so publishing one more key here reshuffles the whole chain:
-            # `complex_plddt` on the front moved 0.858 -> 0.818 and
-            # `test_the_head_of_the_chain_hands_down_a_real_margin_not_a_default` failed. That
-            # is the hazard `_upstream`'s own docstring already records twice - a QC field, then
-            # a wiring rename, each altering the science - and this is the third. Widening the
-            # band to absorb it would hide a reshuffle behind a looser bar.
+            # **The reshuffle hazard is fixed** (backlog 101). `_upstream` used to seed every
+            # downstream draw on each upstream task's OUTPUTS, port names included, so adding
+            # one key here moved `complex_plddt` on the front from 0.858 to 0.818 and failed
+            # `test_the_head_of_the_chain_hands_down_a_real_margin_not_a_default`. It no longer
+            # hashes any name at all, and `test_adding_an_output_port_no_longer_reshuffles_the
+            # _chain` holds it to that. Emitting this port today would cost nothing.
             #
-            # A surrogate models the SCIENCE, and a FASTA port carries none: nothing in the
-            # chain consumes a ProteinSequence, and no mock metric derives from one. So the
-            # ports match where it counts - the specs, which is what
-            # `test_each_surrogate_mirrors_its_real_spec` compares - and the draws stay put.
-            # Seeding on port names at all is its own defect; see asteer backlog row 101.
+            # What remains is the plain argument: a surrogate models the SCIENCE, and a FASTA
+            # port carries none - nothing in the chain consumes a ProteinSequence, and no mock
+            # metric derives from one. The ports match where it counts, in the specs, which is
+            # what `test_each_surrogate_mirrors_its_real_spec` compares.
             "outputs": {"structure": "complex"},
             "metrics": {
                 "overall_confidence": round(overall, 3),

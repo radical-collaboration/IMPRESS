@@ -552,10 +552,18 @@ def test_the_head_of_the_chain_hands_down_a_real_margin_not_a_default(run, props
     so "the chain clears its bars" could not tell a calibrated chain from one whose first slope
     was missing. The numbers are EI.25's and EI.31's own measurements on this campaign:
 
-    | | EI.25 | EI.31 |
-    |---|---|---|
-    | `ss_fraction` at the head | *not reported* -> 0.5 default | 0.59 |
-    | `complex_plddt` on the front | 0.813 | 0.858 |
+    | | EI.25 | EI.31 | 2026-11-29 |
+    |---|---|---|---|
+    | `ss_fraction` at the head | *not reported* -> 0.5 default | 0.59 | 0.579 |
+    | `complex_plddt` on the front | 0.813 | 0.858 | 0.848 |
+
+    **The third column is a reseed, not a recalibration** (backlog 101). `_upstream` stopped
+    hashing port names, metric names and the QC schema, so every downstream draw in the chain
+    moved once: `complex_plddt` 0.873 -> 0.848, `shape_complementarity` 0.720 -> 0.680,
+    `fa_rep` 80.0 -> 73.7, `total_score` -328.8 -> -330.9, `ligand_iptm` 0.819 -> 0.783 -
+    8 of 35 front properties, with cycles, front size and `ss_fraction` unchanged, the last
+    because the head of the chain has no upstream to be seeded from. **No coefficient moved
+    and no band was widened**; the margin this test measures is as large as it was.
 
     Bounded above as well as below on purpose. A margin that grew past about 0.95 would mean
     the head got easier rather than honest, and `_soft_cap` exists upstream because a front
