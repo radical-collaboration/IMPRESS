@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -219,26 +221,93 @@ class ReasonerSink:
     that needed the manager at construction would mean building the halves twice or passing
     a half-built manager, and both are worse than one small indirection.
 
-    **Records before `bind` are counted, not written, and not raised over.** A half built by
-    a test, or by `impress-a control` before it has a plane, has nowhere to put a transcript
-    row; losing the row is a bad day and taking the campaign down over bookkeeping is a worse
-    one. `dropped` is there so a caller can say so rather than discover silence.
+    **Records before a bind are counted, not written, and not raised over.** A half built by
+    a test, or by `impress-a control` before it has a session, has nowhere to put a
+    transcript row; losing the row is a bad day and taking the campaign down over
+    bookkeeping is a worse one. `dropped` is there so a caller can say so rather than
+    discover silence.
+
+    **Two bindings, because the writer is in the same process or it is not.** `bind` takes a
+    manager and writes straight through, which is what every in-process arm does.
+    `bind_session` takes a `CampaignSession` and QUEUES, because the write is a round trip
+    over the control plane and `__call__` is reached from inside `policy/reasoning.ask`,
+    which does not await. The queue is what makes the two paths equivalent rather than
+    merely similar: records reach `provenance/` in the order the reasoner authored them,
+    whichever side of the socket it is on (backlog H8).
     """
 
     def __init__(self) -> None:
         self._write: Any = None
+        self._session: Any = None
+        self._queue: deque[tuple[str, dict[str, Any]]] = deque()
         self.dropped = 0
         self.written = 0
+        #: Records the far end accepted the call for but refused to write, or that the
+        #: socket lost. Separate from `dropped`, which is "there was nowhere to send it".
+        self.failed = 0
 
     def bind(self, manager: Any) -> None:
         self._write = manager.record_reasoning
 
+    def bind_session(self, session: Any) -> None:
+        """Write through a `CampaignSession` - the remote path. Queued; see `drain`."""
+        self._session = session
+
     def __call__(self, kind: str, record: dict[str, Any]) -> None:
+        if self._session is not None:
+            self._queue.append((kind, record))
+            return
         if self._write is None:
             self.dropped += 1
             return
         self._write(kind, record)
         self.written += 1
+
+    @property
+    def pending(self) -> int:
+        return len(self._queue)
+
+    async def drain(self) -> int:
+        """Send every queued record, oldest first. Returns how many were written.
+
+        **Never raises.** A failed write is counted and logged at most once per record; a
+        drain that propagated would either kill the task that runs it or have to be
+        swallowed somewhere less visible, and in both cases the number nobody would have is
+        how much of the transcript is missing.
+
+        Each record is popped before it is sent, so a failure loses that one row rather than
+        wedging everything behind it. That is the right trade for a transcript: the campaign
+        is still running, and the next row is more useful than a retry of the last.
+        """
+        done = 0
+        while self._queue:
+            kind, record = self._queue.popleft()
+            try:
+                await self._session.record_reasoning(kind, record)
+            except Exception as broken:             # noqa: BLE001 - see the docstring
+                self.failed += 1
+                log.warning("reasoner: record (%s) did not reach provenance: %s",
+                            kind, broken)
+                continue
+            self.written += 1
+            done += 1
+        return done
+
+    async def pump(self, every_s: float = 0.25) -> None:
+        """Drain in the background for as long as the driver runs. Cancelled by its owner.
+
+        An alternative was to drain once at the end, which is simpler and wrong for a long
+        campaign: every prompt and reply would sit in memory for the whole run and a crash
+        would take the lot. Draining as they arrive means what is lost is bounded by one
+        interval.
+        """
+        try:
+            while True:
+                await self.drain()
+                await asyncio.sleep(every_s)
+        except asyncio.CancelledError:
+            await self.drain()
+            raise
 
 
 def _options_for(spec: CampaignSpec,
@@ -588,6 +657,15 @@ async def control_campaign(url: str, campaign_id: str, model: str = "D",
                           replicas=obs.replicas)
         if (oracle := getattr(pair, "session_oracle", None)) is not None:
             oracle.bind(session)      # the model is on the serving process's engine
+        # The transcript goes to the SERVED campaign's provenance, over the same session the
+        # reasoner already drives through (backlog H8's caller-side half). Before this the
+        # sink had nowhere to write and counted what it dropped, so the one arm whose claim
+        # is that an external model steered it was the one arm that could show neither
+        # evidence of a silent fallback nor its absence - and §8's void rule, which reads
+        # `degraded_events` out of `transitions`, had nothing to read.
+        sink = getattr(pair, "reasoner_sink", None)
+        if sink is not None:
+            sink.bind_session(session)
         log.info("control: driving campaign %s at %s with %s", campaign_id, url, pair.name)
         # The campaign's OWN bounds, from the observation. `max_turns=10_000` was here, and
         # it is not a neutral default: every in-process arm is driven through
@@ -599,16 +677,33 @@ async def control_campaign(url: str, campaign_id: str, model: str = "D",
         driver = RolesDriver(goal, pair.specifier, pair.planner,
                              max_turns=obs.max_cycles or 10_000,
                              max_attempts=obs.max_attempts or 4, concurrency=1)
+        # Started before `conduct` and stopped after it, so the queue is being emptied for
+        # exactly as long as there is a reasoner filling it.
+        pump = asyncio.create_task(sink.pump()) if sink is not None else None
         try:
             await driver.conduct(session)
         except CampaignStopped as stopped:
             log.info("control: campaign ended (%s)", stopped)
-        if (sink := getattr(pair, "reasoner_sink", None)) is not None and sink.dropped:
-            log.warning(
-                "control: %d reasoner record(s) had nowhere to go - this side hosts no "
-                "provenance and the plane carries no operation for them, so this arm's "
-                "transcript and timing are not on disk anywhere (backlog H8)",
-                sink.dropped)
+        finally:
+            if pump is not None:
+                pump.cancel()
+                # `pump` drains once more on cancellation, so this is where the last
+                # records of the campaign are written - INSIDE `async with client`, while
+                # the socket is still open. Awaiting it after the client closed would lose
+                # exactly the rows that say how the campaign ended.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pump
+        if sink is not None:
+            log.info("control: %d reasoner record(s) written to the campaign's provenance",
+                     sink.written)
+            if sink.dropped or sink.failed or sink.pending:
+                log.warning(
+                    "control: %d reasoner record(s) did not reach provenance "
+                    "(%d never bound, %d refused or lost, %d still queued) - this arm's "
+                    "transcript is incomplete and §8's void rule cannot be read as "
+                    "negative evidence (backlog H8)",
+                    sink.dropped + sink.failed + sink.pending,
+                    sink.dropped, sink.failed, sink.pending)
     return 0
 
 

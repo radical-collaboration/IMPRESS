@@ -90,3 +90,14 @@ class InProcessSession:
 
     async def infer(self, node: str, prompt: str) -> str:
         return await self._ex.infer(node, prompt)
+
+    async def record_reasoning(self, kind: str, record: dict[str, Any]) -> None:
+        """Straight onto the executor, which is the single writer of `provenance/`.
+
+        An in-process reasoner has always been able to reach this through `ReasonerSink`
+        binding the manager directly, and still does. It is here as well because the
+        operation is in the core protocol: a half that writes through `session` is a half
+        that behaves the same wherever it runs, which is the property `core/session.py`
+        exists to keep.
+        """
+        self._ex.record_reasoning(kind, record)

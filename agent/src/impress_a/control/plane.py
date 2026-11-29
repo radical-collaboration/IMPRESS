@@ -81,6 +81,21 @@ class CampaignControlPlane(Protocol):
                             context: dict[str, Any] | None = None) -> None: ...
     async def infer(self, campaign_id: str, node: str, prompt: str) -> str: ...
 
+    async def record_reasoning(self, campaign_id: str, kind: str,
+                               record: dict[str, Any]) -> dict[str, Any]:
+        """`CampaignSession.record_reasoning`, for a reasoner in another process.
+
+        A core operation rather than an adapter's, for the reason ADR 0007 gives and the
+        reason backlog H8 found the hard way: a campaign driven from outside the allocation
+        could not write a line about its own reasoning, so an arm whose entire claim is that
+        a third party steered it had no transcript, no timing and no degraded events - and
+        §8's "an arm shown to have degraded is void" rule had nothing to read.
+
+        Returns `{"recorded": bool, ...}` rather than raising, so a caller can count what did
+        not land without a bookkeeping failure reaching the reasoning loop.
+        """
+        ...
+
 
 class InProcessControlPlane:
     """Reference adapter. Drives a CampaignManager in the same process.
@@ -355,6 +370,28 @@ class InProcessControlPlane:
         """`CampaignSession.infer`, for a reasoner in another process (ADR 0007: the operation
         is in the core protocol, so every adapter carries it)."""
         return await self.managers[campaign_id].executor.infer(node, prompt)
+
+    async def record_reasoning(self, campaign_id: str, kind: str,
+                               record: dict[str, Any]) -> dict[str, Any]:
+        """One record from a reasoner on the other side, through the executor's own writer.
+
+        **No event is emitted.** Every other operation here emits one because it changes what
+        the campaign is doing; this one only says what the reasoner was thinking, and a
+        transcript row per model call on the event stream would drown the stream that
+        `as_completed` reads.
+
+        A `kind` outside `REASONER_KINDS` comes back refused rather than raised: the executor
+        already refuses it, and over a socket the useful answer to "I tried to write the
+        campaign's findings" is the reason, delivered to a caller that is counting.
+        """
+        mgr = self.managers.get(campaign_id)
+        if mgr is None:
+            return {"recorded": False, "reason": f"unknown campaign {campaign_id}"}
+        try:
+            mgr.record_reasoning(kind, record)
+        except ValueError as refused:
+            return {"recorded": False, "reason": str(refused)}
+        return {"recorded": True}
 
     async def ingest_measurement(self, campaign_id: str, node_id: str,
                                  prop: Property) -> dict[str, Any]:

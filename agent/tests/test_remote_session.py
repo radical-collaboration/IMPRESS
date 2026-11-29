@@ -18,9 +18,12 @@ Mock tools only - no GPU, no real toolkit, like the rest of the campaign tier.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 
 import pytest
 
+from impress_a.cli import ReasonerSink, control_campaign
 from impress_a.compose.composer import Composer
 from impress_a.compose.interlock import PatternRecord
 from impress_a.compose.validate import SiteCaps
@@ -36,6 +39,7 @@ from impress_a.core.session import (
 )
 from impress_a.manager import CampaignManager, CampaignSpec
 from impress_a.policy.planners import ThresholdPlanner
+from impress_a.policy import registry as reasoners
 from impress_a.policy.registry import RolePair
 from impress_a.policy.specifiers import ThresholdSpecifier
 from impress_a.runtime.roles import RolesDriver, goal_from_spec
@@ -413,3 +417,190 @@ async def test_a_remote_reasoner_sees_its_own_results(reg, tmp_path):
         f"the reasoner saw {sorted(set(runs))} of the runs the executor settled"
     assert mgr.executor.policy is not driver[0], \
         "the placeholder, not the reasoner, is what the executor holds - the point of the test"
+
+
+# -- H8's caller-side half ------------------------------------------------------------------
+
+class _Answering:
+    """A reasoner that satisfies every schema it is shown. Model A's two live nodes.
+
+    The twin of `test_reasoner_record._Answering`, and duplicated rather than imported: a
+    test that reaches into another test module for its fake couples two files whose only
+    real relationship is that both needed a model that answers.
+    """
+
+    model_id = "fake-remote-1"
+
+    def __init__(self) -> None:
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+
+    async def think(self, node, prompt, schema):
+        self.prompt_tokens += 10
+        self.completion_tokens += 3
+        return {"strategy": "explore", "hypothesis": "nothing is limiting it yet",
+                "lineages": 1, "rationale": "a reason"}
+
+
+async def test_a_remotely_driven_reasoner_writes_its_transcript_to_the_campaign(reg, tmp_path):
+    """H8's caller-side half, at the seam: `impress-a control`'s own records reach `provenance/`.
+
+    The in-process twin is
+    `test_reasoner_record::test_a_campaign_writes_its_reasoners_decisions_to_provenance`.
+    That one passed throughout the period in which a REMOTELY driven arm wrote nothing at
+    all, which is the shape H8 keeps recurring in - every test asserted at the half.
+
+    What the four-arm smoke found (asteer backlog 92): arm B wrote 26 transcript records and
+    arm C wrote 0, with no degraded events and no directive counts, because `control` had
+    nowhere to put them. §8 names "a model-C arm that silently fell back and was reported as
+    model C" as one of its two dangerous failure modes and its check is "zero degraded
+    events" - unrunnable against an empty file, in the one arm whose whole claim is that an
+    external model steered it.
+
+    So this asserts the whole path: a half calls `ask`, `ask` calls the sink, the sink queues,
+    the pump drains it over the control plane, and the SERVED executor appends to its own
+    `provenance/decisions.jsonl`.
+    """
+    s = _spec("t-remote-sink", tmp_path, max_cycles=1)
+    mgr = CampaignManager(s, Idle(), reg)
+    _trust(mgr, reg)
+    plane = InProcessControlPlane()
+    cid = plane.register(mgr)
+    sink = ReasonerSink()
+
+    async with ControlPlaneServer(plane) as server:
+        async def drive():
+            async with ControlPlaneClient(server.base_url) as api:
+                session = RemoteSession(api, cid, wait_s=10.0)
+                opts = reasoners.ReasonerOptions(stages=list(CHAIN), sink=sink,
+                                                 max_cycles=1, reasoner=_Answering())
+                pair = reasoners.build_roles("A", "A", opts)
+                sink.bind_session(session)
+                pump = asyncio.create_task(sink.pump(every_s=0.05))
+                try:
+                    await RolesDriver(goal_from_spec(s), pair.specifier, pair.planner,
+                                      max_turns=1, max_attempts=2,
+                                      concurrency=1).conduct(session)
+                finally:
+                    pump.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pump
+
+        t = asyncio.create_task(_guarded(drive, plane, cid))
+        await asyncio.wait_for(mgr.run(), timeout=180)
+        await t
+
+    path = tmp_path / "t-remote-sink" / "provenance" / "decisions.jsonl"
+    assert path.exists(), (
+        "a remotely driven reasoner left no transcript - this is exactly the state arm C "
+        "of the four-arm smoke was in, and it is what makes that arm unauditable")
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    asked = [r for r in rows if "node" in r]
+    assert asked, "nothing recorded what the remote reasoner was asked or answered"
+    assert {r["node"] for r in asked} <= {"hypothesize", "select_tasks"}
+    for r in asked:
+        assert r["model_id"] == "fake-remote-1", \
+            "which model answered must survive the socket, or a C arm cannot be told from a D"
+        assert "elapsed_s" in r and "prompt" in r and "ts" in r, \
+            "compare_arms reads elapsed_s out of decisions for the decision-layer share"
+    assert sink.written >= len(asked)
+    assert sink.dropped == 0, "nothing may be dropped once the session is bound"
+    assert sink.failed == 0 and sink.pending == 0, \
+        "every queued record must have been drained before the socket closed"
+
+
+async def test_a_remote_reasoner_may_not_write_the_campaigns_findings(reg, tmp_path):
+    """The executor's refusal survives the socket, and does not take the campaign with it.
+
+    `record_reasoning` takes two kinds. Over the wire the refusal has two jobs rather than
+    one: it must still refuse, and it must arrive as a COUNT rather than as an exception in
+    the reasoning loop - a reasoner that crashed its own campaign by mis-addressing a log
+    line would be a worse failure than the one being prevented.
+    """
+    mgr = CampaignManager(_spec("t-remote-kinds", tmp_path), Idle(), reg)
+    plane = InProcessControlPlane()
+    cid = plane.register(mgr)
+
+    async with ControlPlaneServer(plane) as server:
+        async with ControlPlaneClient(server.base_url) as api:
+            session = RemoteSession(api, cid, wait_s=10.0)
+            await session.record_reasoning("decisions", {"node": "n", "ok": True})
+            with pytest.raises(RuntimeError, match="executor"):
+                await session.record_reasoning(
+                    "results", {"node": "n", "metrics": {"iptm": 0.99}})
+
+            sink = ReasonerSink()
+            sink.bind_session(session)
+            sink("results", {"node": "n"})          # refused on the far side
+            sink("decisions", {"node": "n2"})       # and the next one still lands
+            assert await sink.drain() == 1
+            assert sink.failed == 1 and sink.pending == 0
+
+    rows = [json.loads(line) for line in
+            (tmp_path / "t-remote-kinds" / "provenance" / "decisions.jsonl"
+             ).read_text().splitlines() if line.strip()]
+    assert [r["node"] for r in rows] == ["n", "n2"]
+    assert not (tmp_path / "t-remote-kinds" / "provenance" / "results.jsonl").exists() or \
+        all("iptm" not in line for line in
+            (tmp_path / "t-remote-kinds" / "provenance" / "results.jsonl").read_text(
+            ).splitlines()), "a reasoner's record must never reach the campaign's findings"
+
+
+async def test_impress_a_control_itself_binds_the_sink_it_builds(reg, tmp_path):
+    """The real entry point, not a pair assembled by the test. This is H8's actual lesson.
+
+    The two tests above drive a sink this file bound by hand, so both would still pass if
+    `cli.control_campaign` went back to building a sink with nowhere to write - which is
+    precisely the state that produced arm C. H8's own post-mortem says why:
+    *"every test asserted at the HALF"*. So this one calls `control_campaign` and asserts on
+    the served campaign's files, with nothing in between.
+
+    Model B with no `--model-profile`, because the registry then builds `RehearsalOracle` in
+    process: a reasoner reached through `reasoning.ask` with no endpoint, no network and no
+    profile file to keep in step with this test.
+
+    The campaign it drives declares no `stages`, so that oracle refuses and the half falls
+    back to its rule cascade - which makes this the **exact** scenario §8 of the
+    pre-registration names: *"a model-C arm that silently fell back and was reported as
+    model C"*, which it calls "byte-for-byte a D campaign". §8's check is verbatim *"The
+    harness requires zero degraded events"*. Arm C of the smoke could run neither side of
+    that check: it showed no evidence of a fallback and equally could not show its absence.
+    So both files are asserted here - the refused attempts in `decisions`, and the
+    `reasoner_degraded` row in `transitions` that `compare_arms` reads to VOID an arm.
+    """
+    s = _spec("t-control-binds", tmp_path, max_cycles=1)
+    mgr = CampaignManager(s, Idle(), reg)
+    _trust(mgr, reg)
+    plane = InProcessControlPlane()
+    cid = plane.register(mgr)
+
+    async with ControlPlaneServer(plane) as server:
+        async def drive():
+            assert await control_campaign(server.base_url, cid, model="B") == 0
+
+        t = asyncio.create_task(_guarded(drive, plane, cid))
+        await asyncio.wait_for(mgr.run(), timeout=180)
+        await t
+
+    prov = tmp_path / "t-control-binds" / "provenance"
+    rows = [json.loads(line) for line in
+            (prov / "decisions.jsonl").read_text().splitlines() if line.strip()] \
+        if (prov / "decisions.jsonl").exists() else []
+    assert rows, (
+        "`impress-a control` built a sink and left it unbound: a remotely driven arm is "
+        "writing no transcript, which is backlog 92 happening again")
+    assert any("node" in r or "policy" in r for r in rows)
+
+    transitions = [json.loads(line) for line in
+                   (prov / "transitions.jsonl").read_text().splitlines() if line.strip()]
+    degraded = [r for r in transitions if r.get("event") == "reasoner_degraded"]
+    assert degraded, (
+        "the fallback happened and left no trace on the served campaign - this is the "
+        "half of \u00a78's void rule that cannot be read as negative evidence")
+    assert {r["fallback"] for r in degraded} and all("error" in r for r in degraded), \
+        "a degraded event must say what fell back and why, or it cannot void an arm"
+    # Written by the CALLER, into the file the executor also writes its own lifecycle rows
+    # to. One writer per file is preserved because the caller does not write it: it asks
+    # the executor to, over the plane, which is the whole point of the operation.
+    assert any(r.get("event") in ("campaign_ended", "terminated") for r in transitions), \
+        "the executor's own transitions must still be there beside the reasoner's"
