@@ -108,7 +108,8 @@ class CampaignManager:
         self._roles_driver = RolesDriver(
             goal_from_spec(self.spec), self.policy.specifier, self.policy.planner,
             max_turns=self.spec.max_cycles, max_attempts=self.spec.max_attempts,
-            concurrency=self.spec.concurrency, publish=self.executor.publish_spec)
+            concurrency=self.spec.concurrency, publish=self.executor.publish_spec,
+            stop_on_satisfaction=self.spec.stop_on_satisfaction)
         return self._roles_driver
 
     def _reasoner(self) -> Any:

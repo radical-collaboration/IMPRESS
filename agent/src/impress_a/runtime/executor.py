@@ -170,6 +170,25 @@ class CampaignSpec:
     # `objectives`, because `Objective` declares a metric target and says nothing about how
     # many designs satisfying it are wanted; the count is a property of the Goal.
     target_front: int = 0
+    # Whether reaching `target_front` ENDS the campaign. True is the historical behaviour and
+    # the right one for a campaign whose question is "can this be done at all".
+    #
+    # **False is what a RATE measurement needs** (backlog 94). The four-arm endpoint is
+    # distinct T2 designs per billed node-hour over a common window, and the arms spec states
+    # the requirement in its own comment: "What must end an arm is the ALLOCATION, because an
+    # arm that stops early has had a different draw budget from one that did not." In the
+    # 2026-11-28 smoke it did not hold - arm A stopped at 3 cycles and arm D at 5, both on
+    # "every spec objective satisfied", both far inside a one-hour wall, and 32% of the
+    # authorised GPU-h went unspent. The denominator of a rate then varies by an amount that
+    # is itself an arm effect.
+    #
+    # This is NOT `stagnation_limit > max_cycles` widening a bar, which backlog G1 forbids.
+    # Satisfaction is still COMPUTED every cycle and still recorded: `RolesDriver._respecify`
+    # writes a `spec_satisfied` transition the first time each objective's rule holds. What
+    # changes is that the finding stops being a stop - the cycle at which an arm first
+    # believed itself done becomes a DEPENDENT VARIABLE, which is the treatment `_stagnant`
+    # already gets in the same spec file.
+    stop_on_satisfaction: bool = True
     # `real` | `mock` | `any`. Gate 6 (backlog E1): refuses a graph whose tools come from the
     # wrong side. `sites/*.yaml` has carried this switch, read by no code, since before the
     # mock-chain-on-a-GPU run it would have prevented; it lives here because `cli.load_spec`
@@ -691,6 +710,7 @@ class CampaignExecutor:
             budget=self.budget,
             toolkit=self._toolkit, stages=list(self.spec.stages), spec=self.spec_state,
             target_front=self.spec.target_front,
+            stop_on_satisfaction=self.spec.stop_on_satisfaction,
             max_cycles=self.spec.max_cycles, max_attempts=self.spec.max_attempts,
             replicas=self.spec.replicas,
             orphan_tasks=self._orphan_tasks(),
@@ -1496,7 +1516,19 @@ class CampaignExecutor:
 
         self._resolve(run_id, outcome)
 
-        if self._note_progress(rec):
+        stalled = self._note_progress(rec)
+        # The dependent variable, written where it is computed. `analysis/compare_arms` has
+        # read `stagnation_trace` off `transitions` rows carrying an int `stagnant` since it
+        # was written, and nothing ever wrote one - so the trace was empty in all four arms of
+        # the 2026-11-28 smoke, in a spec whose own comment says `_stagnant` is "recorded per
+        # cycle as a DEPENDENT VARIABLE". A reader exists; this is its writer. One row per
+        # reaped run, after the counters have been updated by this run rather than before.
+        self._log("transitions", {
+            "event": "progress", "cycle": rec.turn, "run": run_id,
+            "stagnant": self._stagnant, "unproductive": self._unproductive,
+            "front": len(self._last_front_ids),
+            "could_reach_the_front": rec.could_reach_the_front})
+        if stalled:
             self.request_stop(
                 f"stagnation: front unchanged over {self._stagnant} informed attempts")
         elif (self.spec.max_unproductive_runs

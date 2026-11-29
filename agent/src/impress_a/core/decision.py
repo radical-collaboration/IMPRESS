@@ -122,6 +122,13 @@ class CampaignObservation(BaseModel):
     #: at one design while A, B and D ran to ten - which is precisely the confound
     #: `impress-a compare`'s one-variable guard exists to refuse (backlog G11).
     target_front: int = 0
+    #: Whether reaching `target_front` ends the campaign, carried for the same reason
+    #: `target_front` is and with the same consequence if it is dropped. A remote driver builds
+    #: itself from this observation and from nothing else, so without this field arm C would
+    #: stop on satisfaction while A, B and D ran to their allocation - a difference between
+    #: arms which is not the model, which is exactly what the one-variable guard refuses.
+    #: See `CampaignSpec.stop_on_satisfaction` and asteer backlog 94.
+    stop_on_satisfaction: bool = True
     #: How the campaign is DRIVEN, carried for the same reason `target_front` is. A remote
     #: driver builds itself from this observation and from nothing else, and
     #: `cli.control_campaign` had no way to learn either number - so it drove with

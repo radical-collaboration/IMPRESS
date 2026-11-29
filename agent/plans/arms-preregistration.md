@@ -84,6 +84,45 @@ comparison.
 > thresholds, the decision rule, the parameters, `replicas`, `max_cycles`, the budgets, or the
 > one varied letter. Evidence: asteer backlog rows 102 and 103, and IMPRESS `8ac294c`.
 
+> **Amendment 4, 2026-11-29, before the first arm.** **What ends an arm is the allocation.**
+> Both spec files now declare `stop_on_satisfaction: false`, and the cycle at which an arm
+> first believes itself done becomes a dependent variable rather than a stopping rule. §3's
+> common window and §6's early-termination row are the two places this is visible; nothing
+> about the science moves - not the hypothesis, the tiers, the primary endpoint, the
+> thresholds, the distinctness rule, the decision rule, the parameters, `replicas`,
+> `max_cycles`, the budgets, or the one varied letter.
+>
+> **Why.** The arms spec has always said it: *"What must end an arm is the ALLOCATION, because
+> an arm that stops early has had a different draw budget from one that did not, and the
+> endpoint is a RATE."* `max_cycles: 200` and `stagnation_limit: 201` were sized so nothing
+> but the allocation could bind, and a third rule bound first. In the 2026-11-28 shakedown arm
+> A stopped at 3 cycles (14m34s) and arm D at 5 (16m25s), both on *"every spec objective
+> satisfied"*, both far inside a one-hour wall, with **5.079 of 16 authorised GPU-h spent -
+> 32%**. A rate whose denominator is set by the arm's own notion of done is measuring two
+> things at once, and `T_cut = 3.25 h` is unreachable for an arm that stopped at twenty
+> minutes.
+>
+> **This is not a bar being widened** (backlog G1's antipattern, which §9 and both spec files
+> already refuse by name). The satisfaction rule is unchanged, the count it asks for is
+> unchanged, and it is still evaluated every cycle. What is withdrawn is only its power to end
+> the campaign - and what is withheld is narrower still: a **declared** objective stays open, a
+> refinement is marked satisfied exactly as before, because a satisfied refinement is what
+> frees the Specifier's escalation slot and freezing that would mute half of what the arms
+> compare.
+>
+> **What is bought back.** `spec_satisfied` is written to `transitions` the first time each
+> objective's rule holds, through the same `record_reasoning` operation that gives arm C its
+> transcript (backlog 92), so a remotely driven arm records it by the same route as an
+> in-process one. `impress-a compare` reports **first satisfied at cycle** per arm. Four
+> reasoners disagreeing about when they believe the Goal met is a finding; under the old
+> behaviour it was also the single number that decided how much allocation each arm drew, and
+> it was never recorded. The same commit supplies the missing writer for `_stagnant`, which
+> §6 and both spec files call a dependent variable and which `compare`'s `stagnation_trace`
+> has been reading off a `transitions` row that nothing wrote.
+>
+> Evidence: asteer backlog row 94 and `plans/2026-11-28-arms-smoke-result-episode.md` (finding
+> 3) in the `asteer` checkout.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 
@@ -135,6 +174,12 @@ the measure of how much the calibration changed.
 campaign's own clock and never from a later query. Scored over a common window
 `T_cut = 3.25 h` measured from each arm's **first task start**, so unequal Dragon startup
 cannot bias an arm; the full-allocation figure is reported beside it.
+
+**Amendment 4: the window is reachable because nothing but the allocation ends an arm.** A
+common window presumes every arm is still drawing at the end of it, and in the shakedown two
+arms were not - they stopped on satisfaction at 3 and 5 cycles. `stop_on_satisfaction: false`
+is what makes the denominator an allocation rather than a decision. The cycle at which each
+arm first believed itself done is reported beside the rate, as a dependent variable.
 
 `C_T3` is reported as the Goal's literal answer, with a **pre-registered expectation of 0**.
 Across every run this project has recorded, `complex_plddt` is 0.426 / 0.486 / 0.507 against a
@@ -190,8 +235,14 @@ p-value. A smaller effect needs 2 replicates per arm (32 node-h), which is out o
 - All arms `C_T2 = 0` => report the funnel, the cost and the plumbing only.
 - An arm shown degraded, fallen back, or to have executed a mock tool => **void**, named as
   void, dropped. `impress-a compare` exits non-zero rather than publishing it.
-- An arm terminating before 80% of usable wall clock for any reason other than its own stop =>
-  its yield figure is void.
+- An arm terminating before 80% of usable wall clock => **its yield figure is void**.
+  **Amendment 4 removes this row's exemption.** It used to read "for any reason other than its
+  own stop", and under `stop_on_satisfaction: false` an arm has no legitimate stop of its own
+  short of the allocation: `max_cycles: 200` cannot bind in four hours, `stagnation_limit: 201`
+  cannot bind at all, and satisfaction no longer ends a campaign. Anything that ends an arm
+  early is now a defect or a budget refusal, and both void the figure. The shakedown is what
+  showed the exemption swallowing the rule - arm A terminated at 6% of its wall clock, on its
+  own stop, and would have been reported.
 - **A and D differing by more than the engine's nondeterminism band => the one-variable claim
   fails.** A was behaviourally D before phase 9, so this doubled as the only positive control
   this design had for an uncontrolled variable. **Amendment 1 retires it as a control.** A now

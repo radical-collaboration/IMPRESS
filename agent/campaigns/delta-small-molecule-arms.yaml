@@ -56,6 +56,27 @@ tool_delivery: real
 # the shipped limit an arm would end about fifteen minutes into a four-hour allocation.
 max_cycles: 200
 stagnation_limit: 201
+
+# AND THE SAME TREATMENT FOR SATISFACTION, which is the third thing that could end an arm
+# early and the one that actually did (backlog 94). In the 2026-11-28 smoke arm A stopped at
+# 3 cycles (14m34s) and arm D at 5 (16m25s), both on "every spec objective satisfied", both
+# far inside a one-hour wall: 5.079 of 16 authorised GPU-h, 32%. `max_cycles: 200` was sized
+# so that nothing but the allocation could bind, and satisfaction bound first - at a
+# different cycle in every arm, which puts an arm effect in the DENOMINATOR of a rate and
+# makes §3's common window `T_cut = 3.25 h` unreachable.
+#
+# `false` says a satisfied Spec is a finding and not a stop. It is NOT the G1 antipattern of
+# widening a bar: the rule is unchanged, the count it asks for is unchanged, and satisfaction
+# is still evaluated every cycle. What changes is that `target_front: 10` stops being a reason
+# to hand back an allocation, and the cycle at which each arm first believed itself done is
+# written to `transitions` as `spec_satisfied` and reported by `impress-a compare` - a
+# DEPENDENT VARIABLE, exactly as `stagnation_limit: 201` makes `_stagnant` one.
+#
+# A refinement objective is still marked satisfied; only the DECLARED objectives stay open.
+# Suppressing refinements too would freeze the Specifier at its first escalation, because a
+# satisfied refinement is what frees the slot for the next - and muting half of what the arms
+# compare in order to measure the other half is not a null change.
+stop_on_satisfaction: false
 # Ten is the target; the rate is the endpoint. It sets `SatisfactionRule.n` on every BOUNDED
 # objective, so the Spec is satisfied when ten designs clear each bar rather than one - which
 # is what the Goal asks for and what the endpoint counts. 0 means "one is enough".

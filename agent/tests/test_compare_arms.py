@@ -579,6 +579,11 @@ def test_the_preregistration_exists_and_states_what_it_must():
         "no threshold separates them",                # and why the stage is off, not retuned
         "Cα RMSD, not TM-score",                      # the honest substitution
         "INTEGRITY rows",                             # Amendment 3: what §9's gate may cite
+        # Amendment 4. The endpoint is a rate, so what ends an arm is part of the rule and not
+        # an implementation detail: an arm that hands its allocation back early has a
+        # different denominator, and in the shakedown two of four did.
+        "What ends an arm is the allocation",
+        "stop_on_satisfaction: false",
         "void",                                       # what disqualifies an arm
         "do not retune the cost models",              # A11
         "no-go on the yield comparison",              # the escape hatch

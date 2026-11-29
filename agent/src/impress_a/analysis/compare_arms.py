@@ -337,6 +337,13 @@ class Figures:
     admissions_under_scrutiny: int = 0
     trust_events: dict[str, int] = field(default_factory=dict)
     stagnation_trace: list[int] = field(default_factory=list)
+    #: The cycle at which each DECLARED objective's satisfaction rule first held, earliest
+    #: first, and the earliest of them. Under `stop_on_satisfaction: false` this is the moment the arm
+    #: would have stopped, measured instead of acted on (backlog 94) - so a reader can still
+    #: ask how fast each reasoner believed itself done without the answer having decided how
+    #: much allocation it drew.
+    satisfaction_trace: list[int] = field(default_factory=list)
+    satisfied_at_cycle: int | None = None
     decision_share: float | None = None
     mock_tasks: int = 0
     degraded_events: int = 0
@@ -408,6 +415,14 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
     f.trust_events = _counts(arm.transitions, ("pattern_promoted", "pattern_demoted"))
     f.stagnation_trace = [int(t["stagnant"]) for t in arm.transitions
                           if isinstance(t.get("stagnant"), int)]
+    # Rows naming a DECLARED objective only. A refinement is satisfied and re-opened many
+    # times over an allocation by design, and counting those would make the trace a function
+    # of how long the arm ran rather than of when it believed the Goal met.
+    f.satisfaction_trace = sorted(
+        int(t["cycle"]) for t in arm.transitions
+        if t.get("event") == "spec_satisfied" and isinstance(t.get("cycle"), int)
+        and t.get("declared"))
+    f.satisfied_at_cycle = f.satisfaction_trace[0] if f.satisfaction_trace else None
     f.decision_share = _decision_share(arm)
     f.mock_tasks = sum(1 for row in arm.tasks if row.get("tool") in MOCK_TOOLKIT_TOOLS)
     f.degraded_events = sum(
@@ -543,6 +558,15 @@ class Comparison:
                 lines.append(
                     f"  {c.arm:4s} {c.ratio:6.2f} [{c.low:5.2f}, {c.high:6.2f}]  "
                     f"{c.p_holm:7.3f}  {'WINS' if c.wins else 'no'}")
+        if any(f.satisfied_at_cycle is not None for f in self.figures):
+            # Printed rather than left in the JSON, because it is a DEPENDENT VARIABLE in
+            # production and used to be the stopping rule: the cycle an arm first believed
+            # itself done is the number that decided how much allocation it drew, and four
+            # reasoners disagreeing about it is a finding (backlog 94).
+            lines.append("")
+            lines.append("  first satisfied at cycle: " + ", ".join(
+                f"{f.arm}={'-' if f.satisfied_at_cycle is None else f.satisfied_at_cycle}"
+                for f in self.figures))
         for f in self.figures:
             for note in f.notes:
                 lines.append(f"  [{f.arm}] {note}")

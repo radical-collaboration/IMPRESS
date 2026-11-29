@@ -72,6 +72,14 @@ tool_delivery: real
 # the shipped limit an arm would end about fifteen minutes into a four-hour allocation.
 max_cycles: 6
 stagnation_limit: 7
+
+# The same as production, and for the reason the smoke exists: it rehearses the production
+# procedure, so a knob that only production sets is a knob the smoke never tests. Arms A and D
+# of the 2026-11-28 smoke stopped on "every spec objective satisfied" at cycles 3 and 5, which
+# is the behaviour backlog 94 withdraws - and the smoke is where that withdrawal is observed
+# before four hours are spent on it. The cycle each arm first believes itself done is still
+# recorded, as a `spec_satisfied` transition.
+stop_on_satisfaction: false
 # Ten is the target; the rate is the endpoint. It sets `SatisfactionRule.n` on every BOUNDED
 # objective, so the Spec is satisfied when ten designs clear each bar rather than one - which
 # is what the Goal asks for and what the endpoint counts. 0 means "one is enough".

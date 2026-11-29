@@ -107,6 +107,10 @@ def load_spec(path: str | Path) -> CampaignSpec:
         control_liveness_timeout_s=float(d.get("control_liveness_timeout_s", 0) or 0),
         max_unproductive_runs=int(d.get("max_unproductive_runs", 8)),
         target_front=int(d.get("target_front", 0)),
+        # Default True, which is every existing campaign's behaviour. The arms declare
+        # `false` so the ALLOCATION ends an arm rather than the Spec; see backlog 94 and the
+        # block above `max_cycles` in `campaigns/delta-small-molecule-arms.yaml`.
+        stop_on_satisfaction=bool(d.get("stop_on_satisfaction", True)),
         tool_delivery=d.get("tool_delivery", "any"),
         stages=d.get("stages", []) or [],
         after={k: list(v) for k, v in (d.get("after", {}) or {}).items()},
@@ -676,7 +680,12 @@ async def control_campaign(url: str, campaign_id: str, model: str = "D",
         # numbers stand.
         driver = RolesDriver(goal, pair.specifier, pair.planner,
                              max_turns=obs.max_cycles or 10_000,
-                             max_attempts=obs.max_attempts or 4, concurrency=1)
+                             max_attempts=obs.max_attempts or 4, concurrency=1,
+                             # From the observation for the same reason `max_cycles` is:
+                             # an arm that hands its allocation back when the others do
+                             # not has drawn a different budget, and the difference is not
+                             # the model (backlog 94).
+                             stop_on_satisfaction=obs.stop_on_satisfaction)
         # Started before `conduct` and stopped after it, so the queue is being emptied for
         # exactly as long as there is a reasoner filling it.
         pump = asyncio.create_task(sink.pump()) if sink is not None else None
