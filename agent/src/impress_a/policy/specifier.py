@@ -30,7 +30,7 @@ from typing import Protocol, runtime_checkable
 from ..core.data import DataRegistry
 from ..core.decision import CampaignObservation
 from ..core.goal import Goal
-from ..core.spec import Spec, SpecRevision
+from ..core.spec import SatisfactionRule, Spec, SpecRevision
 
 
 class SpecEvidence:
@@ -51,6 +51,42 @@ class SpecEvidence:
     @property
     def cycle(self) -> int:
         return self.observation.cycle
+
+    def satisfies(self, rule: SatisfactionRule) -> bool:
+        """Whether one objective's rule holds - counted over FEASIBLE DESIGNS, not readings.
+
+        `DataRegistry.satisfies` answers the question a flat list of realized data can
+        answer: how many readings of this metric cleared this bar. That is the wrong unit,
+        and the four-arm smoke showed what it costs. Arm A stopped at cycle 3 on *"every spec
+        objective satisfied"* holding a Pareto front of **0** and a population its own
+        decision prompt described as `{'size': 12, 'live': 0, 'failed': 12}`. Ten of twelve
+        nodes genuinely cleared all three bars *as separate readings*, and not one of them was
+        a design the campaign would hand anybody. The Goal reads *"Design at least ten
+        distinct small-molecule binders meeting every declared threshold"*; it reported
+        success holding none (asteer backlog 93).
+
+        Two things were conflated. **Readings are not designs**: ten nodes each clearing one
+        of three bars satisfies all three bars and produces nothing. And **not every threshold
+        is an objective**: a node reaches the front only by also passing acceptance gates the
+        Spec never lists as objectives - here `metric_in_range[fa_rep]` and
+        `metric_in_range[shape_complementarity]` - so a campaign could clear every *declared
+        objective* and still hold no feasible design.
+
+        `observation.feasible` answers both at once: live nodes clearing every bounded bar and
+        `eligible_for_front`. A rule naming a metric that is not itself an objective still
+        gets its own check against those nodes, so an acceptance-shaped rule is not waved
+        through by feasibility alone.
+
+        **The kinds that are not about a design's quality still go to the registry.** `count`,
+        `artifact_present` and `metric_present` ask what EXISTS rather than what is good
+        enough, and a `metric_present` rule counted over feasible nodes would refuse to
+        acknowledge data that had plainly arrived.
+        """
+        if rule.kind != "metric_in_range" or not rule.is_bounded or rule.metric is None:
+            return self.data.satisfies(rule)
+        hits = [n for n in self.observation.feasible
+                if rule.holds_for_value(n.metric(rule.metric))]
+        return len(hits) >= rule.n
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
         return (f"SpecEvidence(cycle={self.cycle}, realized={len(self.data.realized)}, "
@@ -104,9 +140,14 @@ class BaseSpecifier:
         return SpecRevision()
 
     async def satisfied(self, spec: Spec, ev: SpecEvidence) -> list[str]:
-        """Rule-driven and deterministic: ask the registry, not the model."""
+        """Rule-driven and deterministic: ask the evidence, not the model.
+
+        Through `SpecEvidence.satisfies` rather than `ev.data.satisfies`, which is the whole
+        of asteer backlog 93: a bar is met when enough FEASIBLE DESIGNS clear it, not when
+        enough readings do.
+        """
         out = []
         for obj in spec.open_objectives():
-            if ev.data.satisfies(obj.satisfied_when):
+            if ev.satisfies(obj.satisfied_when):
                 out.append(obj.id)
         return out

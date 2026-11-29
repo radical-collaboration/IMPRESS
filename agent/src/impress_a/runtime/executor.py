@@ -43,7 +43,7 @@ from ..core.decision import (
     RequestHuman,
     ValidationFailure,
 )
-from ..core.pareto import Objective, pareto_front
+from ..core.pareto import Objective, feasible, pareto_front
 from ..core.provenance import ProvenanceLog
 from ..core.qc import QCVerdict
 from ..core.results import RunOutcome, RunState, RunStatus
@@ -660,6 +660,11 @@ class CampaignExecutor:
         gets parity of evidence with the policy without disturbing its cursor."""
         self.touch()
         live = self.tree.live()
+        # `front` is the non-dominated subset of `viable`, so this is the step `pareto_front`
+        # takes internally, hoisted out and reported. The campaign's notion of GOOD ENOUGH,
+        # separated from its notion of BEST - which satisfaction needs and the front cannot
+        # give it, because front membership moves when a better design arrives.
+        viable = feasible(live, self.spec.objectives)
         front = pareto_front(live, self.spec.objectives)
         allnodes = list(self.tree)
         stats = PopulationStats(
@@ -674,7 +679,8 @@ class CampaignExecutor:
         cursor = self._cursor if since is None else max(0, min(since, len(self._absorbed)))
         return CampaignObservation(
             campaign_id=self.spec.campaign_id, cycle=self.cycle, goal=self.spec.goal,
-            objectives=self.spec.objectives, pareto_front=front, population=stats,
+            objectives=self.spec.objectives, pareto_front=front, feasible=viable,
+            population=stats,
             recent=[self.tree.get(nid) for nid in self._absorbed[cursor:]],
             seq=len(self._absorbed),
             # The NARROWED ids, not the registry's. These go straight into model B's prompt
