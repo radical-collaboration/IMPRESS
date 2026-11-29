@@ -50,10 +50,16 @@ T3_THRESHOLDS: tuple[tuple[str, float | None, float | None], ...] = (
     ("ligand_iptm", 0.4, None),
 )
 
-#: Default amino-acid identity above which two designs are the same cluster. The
-#: pre-registration sets this from the smoke, as the 95th percentile of the pairwise identity
-#: of SAME-SEED pairs, so that anything a re-draw of one seed can produce collapses to one
-#: cluster.
+#: Default amino-acid identity above which two designs are the same cluster.
+#:
+#: **`None`: the sequence stage is OFF, by Amendment 3 of 2026-11-29.** Distinctness is the
+#: structural merge alone. A float re-enables the stage, which is what `compare --theta` does,
+#: so the measurement below stays reproducible and a scientist can set the parameter back.
+#:
+#: It was retired on its own record rather than on an argument. Across every arm this project
+#: has ever scored - A, B, C, C's replicate and D - it merged **zero** pairs, and the count of
+#: exact sequences equalled the count of distinct designs in all five. The 0.90 that preceded
+#: it merged nothing either. What follows is the measurement that set it and then ended it.
 #:
 #: **Measured 2026-11-28 from the four-arm smoke** (job array `24732075`), over the 80
 #: LigandMPNN FASTAs on disk read with this module's own `identity`. One seed is drawn once
@@ -69,11 +75,20 @@ T3_THRESHOLDS: tuple[tuple[str, float | None, float | None], ...] = (
 #: was measured on STRUCTURES; at the sequence level the seed is a weak predictor, and
 #: `MAX_CA_RMSD` is doing the work this constant was assumed to do.
 #:
-#: Still frozen at the go/no-go, which has not happened. **Inert until a task publishes its
-#: FASTA**: `compare_arms._sequence_and_structure` finds no `.fa` in the job ledger, which
-#: references only `.pdb`, so every sequence reads as empty and this value changes no count at
-#: any setting - 0.05 included, verified against the smoke.
-THETA = 0.6561
+#: **Why no value works, which is the reason the stage is off rather than retuned.** The two
+#: distributions OVERLAP: same-seed identity reaches 0.814 and different-seed reaches 0.816, so
+#: a threshold low enough to merge a re-draw of one seed also merges designs that share
+#: nothing. The purest same-seed pair this project can produce - jobs `24731776` and
+#: `24741414`, identical command, identical RFD3 seed `941217679` - measured **0.580**, below
+#: the 0.6561 set from the smoke. §4's premise, that "anything a re-draw of one seed can
+#: produce collapses to one cluster", does not hold at the sequence level for this chain.
+#:
+#: `MAX_CA_RMSD` is doing the work this constant was assumed to do, and now says so.
+THETA: float | None = None
+
+#: What `THETA` was, kept so the amendment can be read against the number it retired and so
+#: `--theta 0.6561` reproduces every figure published before 2026-11-29.
+THETA_SMOKE_P95 = 0.6561
 
 #: Cα RMSD (Å) below which two equal-length designs are merged as one structure. Stands in for
 #: the pre-registration's TM >= 0.8, and is NOT the same measure - see the module docstring.
@@ -185,7 +200,8 @@ class Clustering:
     """Distinct designs, and how the count was arrived at."""
 
     clusters: list[list[Design]]
-    theta: float
+    #: `None` when the sequence stage did not run (Amendment 3's default).
+    theta: float | None
     criterion: str
     #: Designs that were merged into another, so the gap between `exact` and `distinct` is
     #: visible rather than inferred.
@@ -200,24 +216,31 @@ class Clustering:
         return self.exact - self.distinct
 
 
-def cluster(designs: list[Design], theta: float = THETA,
+def cluster(designs: list[Design], theta: float | None = THETA,
             structural: Callable[[Design, Design], bool] | None = None) -> Clustering:
-    """Single-linkage clusters at amino-acid identity >= `theta`, then a structural merge.
+    """Single-linkage clusters: a structural merge, and a sequence merge when `theta` is set.
 
     Single linkage, which is the pre-registration's choice and the conservative one for this
     purpose: it merges a chain of near-identical designs that no single pair would merge, so
     it cannot over-count a lineage of small edits.
 
-    `structural` merges two designs the identity test kept apart. Default: equal-length pairs
-    within `MAX_CA_RMSD`, which stands in for the pre-registration's TM >= 0.8 and is not the
-    same measure - `Clustering.criterion` records which ran.
+    **`theta=None` runs the structural merge alone**, which is Amendment 3 and the default.
+    The sequence stage merged zero pairs in every arm ever scored, and no threshold separates
+    same-seed from different-seed pairs here - see `THETA`. A float restores it unchanged.
+
+    `structural` merges two designs the identity test kept apart - or, with the stage off, is
+    the whole of the merge. Default: equal-length pairs within `MAX_CA_RMSD`, which stands in
+    for the pre-registration's TM >= 0.8 and is not the same measure. **`Clustering.criterion`
+    names what actually ran**, which is the point of recording it: a reader of a distinct count
+    should not have to look up a constant to learn that half the stated rule was inert.
     """
-    criterion = "identity"
+    criterion = "identity" if theta is not None else "structural only"
     if structural is None:
         def structural(a: Design, b: Design) -> bool:
             value = ca_rmsd(a.ca, b.ca)
             return value is not None and value <= MAX_CA_RMSD
-        criterion = f"identity>={theta} or ca_rmsd<={MAX_CA_RMSD}A"
+        criterion = (f"ca_rmsd<={MAX_CA_RMSD}A" if theta is None
+                     else f"identity>={theta} or ca_rmsd<={MAX_CA_RMSD}A")
 
     exact = len({d.sequence for d in designs if d.sequence})
     parent = list(range(len(designs)))
@@ -230,7 +253,8 @@ def cluster(designs: list[Design], theta: float = THETA,
 
     for i in range(len(designs)):
         for j in range(i + 1, len(designs)):
-            same = identity(designs[i].sequence, designs[j].sequence) >= theta
+            same = (theta is not None
+                    and identity(designs[i].sequence, designs[j].sequence) >= theta)
             if not same:
                 same = structural(designs[i], designs[j])
             if same:

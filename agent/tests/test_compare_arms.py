@@ -559,15 +559,26 @@ def test_the_preregistration_exists_and_states_what_it_must():
     Each string below is a rule the comparison cannot be run without, and one that would
     otherwise be chosen after the numbers arrived.
     """
-    text = (Path(__file__).resolve().parents[1]
-            / "plans/arms-preregistration.md").read_text()
+    raw = (Path(__file__).resolve().parents[1]
+           / "plans/arms-preregistration.md").read_text()
+    # Matched against whitespace-normalised text, so a rule cannot pass or fail this guard on
+    # where a line happened to wrap. Re-wrapping a paragraph is not a change to a rule, and a
+    # guard that treats it as one teaches people to edit the test.
+    text = " ".join(raw.split())
     for rule in (
         "Distinct T2 designs per billed node-hour",   # the endpoint
         "entirely above 1.3",                         # the decision rule
         "2.2x",                                       # the MDE, stated before the numbers
         "expectation of 0",                           # what C_T3 is expected to be
-        "95th percentile",                            # how theta is set
+        # How distinctness is computed. This read "95th percentile" until Amendment 3, which
+        # withdrew the sequence stage that number set: it merged ZERO pairs in all five arms
+        # ever scored, and the same-seed and different-seed identity distributions overlap, so
+        # no threshold separates them. The entry is replaced rather than deleted - the guard's
+        # job is that the rule is STATED before the numbers arrive, and there is still a rule.
+        "structural merge alone",
+        "no threshold separates them",                # and why the stage is off, not retuned
         "Cα RMSD, not TM-score",                      # the honest substitution
+        "INTEGRITY rows",                             # Amendment 3: what §9's gate may cite
         "void",                                       # what disqualifies an arm
         "do not retune the cost models",              # A11
         "no-go on the yield comparison",              # the escape hatch

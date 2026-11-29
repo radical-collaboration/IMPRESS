@@ -39,6 +39,51 @@ comparison.
 > submitted, which is the only time an amendment is legitimate. Evidence: backlog row 90 and
 > `plans/2026-11-28-section-9-verdicts-episode.md` in the `asteer` checkout.
 
+> **Amendment 3, 2026-11-29.** Two changes to how a result is JUDGED, and nothing to what is
+> run. §4's distinctness drops its sequence stage: distinctness is the structural merge alone,
+> single-linkage at Cα RMSD <= 2.5 Å. And §9's validation gate cites **integrity rows only**;
+> an acceptance row in a `validate-tasks` report is an observation of one draw and may not be
+> cited as a gate result.
+>
+> **On the legitimacy of amending now.** Four arms were submitted on 2026-11-28 under job array
+> `24732075`, and the rule above is that an amendment is legitimate only before the first arm.
+> Those four were declared a **harness shakedown** rather than measurements of this experiment
+> (asteer backlog 103): no figure from them is cited, the primary endpoint is not among them,
+> and §12's go/no-go has not been reached. On that basis the experiment has not begun and this
+> amendment is made before the first arm. **This ruling is not a precedent and is not to be
+> cited as one.** It rests on the scientist's authority over the parameters and over the final
+> evaluation of a relevant ensemble, exercised here on a named occasion; it is not a general
+> rule that a run may be reclassified after the fact.
+>
+> **Why §4 loses its sequence stage.** It has never merged a pair. Across every arm this
+> project has scored - A, B, C, C's replicate `24764028` and D - `merged_by_clustering` is 0
+> and `exact_sequences` equals `distinct_t2` in all five; the 0.90 that preceded `theta` merged
+> nothing either. And no threshold would work, which is why this retires the stage rather than
+> retuning it: the smoke's 100 same-seed pairs (median 0.174, p95 0.6561, max 0.814) and its
+> 3060 different-seed pairs (median 0.115, p95 0.191, max 0.816) **overlap almost entirely**,
+> so a threshold low enough to merge a re-draw of one seed also merges designs that share
+> nothing. The purest same-seed pair this project can produce - jobs `24731776` and `24741414`,
+> identical command, identical RFD3 seed `941217679` - measured **0.580**, below the 0.6561 set
+> from the smoke. This section's premise, that "anything a re-draw of one seed can produce
+> collapses to one cluster", does not hold at the sequence level for this chain. `MAX_CA_RMSD`
+> has been doing the work all along, and the reported `cluster_criterion` now says so. **No
+> published number moves**: all five arms score identically either way, and `compare --theta
+> 0.6561` reproduces every figure dated before today.
+>
+> **Why §9's gate is integrity-only.** Jobs `24731776` and `24741414` ran a byte-identical
+> `validate-tasks` command at the same `prereg_sha` and `spec_sha`. `boltz_predict` passed its
+> acceptance gate in one and failed it in the other - `complex_plddt` 0.825 then 0.576,
+> `ligand_iptm` 0.78 then 0.244 - with every integrity row green in both, because RFD3 is
+> seeded and still does not reproduce coordinates (backlog 102). A single chain is one draw
+> from a distribution, and one draw is not evidence about the chain. The implementation already
+> drew this line - `Row.blocking` has always been integrity-only - so what changes is this
+> text, and the report, which now prints acceptance rows apart from failures and labels them as
+> observations rather than leaving a reader to infer it.
+>
+> **Nothing about the science moves**: not the hypothesis, the tiers, the primary endpoint, the
+> thresholds, the decision rule, the parameters, `replicas`, `max_cycles`, the budgets, or the
+> one varied letter. Evidence: asteer backlog rows 102 and 103, and IMPRESS `8ac294c`.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 
@@ -97,14 +142,21 @@ Across every run this project has recorded, `complex_plddt` is 0.426 / 0.486 / 0
 
 ## 4. Distinctness
 
-Clustered, not counted. Single-linkage clusters at amino-acid identity `>= theta`, then a
-structural merge of equal-length pairs. The exact-identity count is reported beside it as the
-**upper bound**, over the same population, and the gap between the two says how much of a yield
-is re-draws.
+Clustered, not counted. **Amendment 3: single-linkage clusters on the structural merge
+alone** - equal-length pairs within Cα RMSD 2.5 Å. The exact-identity sequence count is
+reported beside it as the **upper bound**, over the same population, and the gap between the
+two says how much of a yield is re-draws.
 
-`theta` is set **from the smoke**, as the 95th percentile of the pairwise identity distribution
-of *same-seed* pairs, so anything a re-draw of one seed can produce collapses to one cluster.
-Default 0.90, frozen at the go/no-go.
+**The sequence stage this section used to run first is withdrawn, on its own record.** It was
+to merge at amino-acid identity `>= theta`, with `theta` set from the smoke as the 95th
+percentile of same-seed pairwise identity, "so anything a re-draw of one seed can produce
+collapses to one cluster". Measured, that premise is false for this chain: same-seed identity
+runs median 0.174 to a maximum of 0.814 and different-seed identity median 0.115 to 0.816, so
+the two distributions overlap and **no threshold separates them**. The purest same-seed pair
+obtainable - jobs `24731776` and `24741414`, identical command, identical RFD3 seed - measured
+0.580. In practice the stage merged **zero** pairs in every arm ever scored, at 0.90 and at
+0.6561 alike. `THETA` is `None` and the stage is off; `compare --theta 0.6561` restores it
+exactly, and all five scored arms give identical counts either way.
 
 G7 measured the over-count this removes: same-seed designs share length exactly, have median
 Cα RMSD 2.4 Å between them, and are never byte-identical - roughly a 3x over-count if unique
@@ -217,9 +269,19 @@ G4+G5 (the thresholds, and which interface `filter_shape` measures) · G7 (a rec
 G1 (`stagnation_limit > max_cycles`, with the characterization tests untouched) · A10 (GPU
 pinning on **both** execution loops, and the budget raised rather than the cost models retuned) ·
 A6 (`impress-a preflight --quick` in the launcher; the deep form once on a login node) ·
-E1/gate 6 · **`impress-a validate-tasks` passing on every Task of the chain** · and
-**`impress-a trust --assert` applied to every arm's ledger** at width 1 and width 4, with a
-reason naming the validation job.
+E1/gate 6 · **`impress-a validate-tasks` passing on every Task of the chain, on its INTEGRITY
+rows** (Amendment 3) · and **`impress-a trust --assert` applied to every arm's ledger** at
+width 1 and width 4, with a reason naming the validation job.
+
+**Integrity, and not acceptance, is what this gate cites.** A validation pass runs the chain
+once and says the Tasks work: the real toolkit ran, every declared output is on disk and
+non-trivial, every declared metric is finite, and measured cost is near declared. It does not
+say the design was good, because one chain is one draw. Jobs `24731776` and `24741414` ran a
+byte-identical command at the same `prereg_sha` and `spec_sha` and disagreed about
+`boltz_predict`'s acceptance - `complex_plddt` 0.825 then 0.576, `ligand_iptm` 0.78 then 0.244 -
+with every integrity row green in both, because RFD3 is seeded and still does not reproduce
+coordinates. An acceptance row in a `validate-tasks` report is therefore an **observation**, is
+printed as one, and may not be cited here or anywhere else as a gate result.
 
 **Blocks production.** A8 (refusal, and no tail truncation) · G8 (instrumentation) · A11 (budget
 sized so gate 5 and the untrusted cap cannot bind - **do not retune the cost models**) · A5
@@ -329,7 +391,8 @@ acceptance gates seen firing on real numbers · `pytest tests -q` green · per-t
 `cost_measured` on 100% of tasks with `cost_measured/cost_estimated` in [0.05, 1.0] for every
 tool - **above 1.0 means a declared figure is below measurement and gate 5 would start refusing
 real work** · `sacct.json`, `seff.txt`, `gpusample.csv` present · harness clean on all four dirs
-with its own suite green · **theta frozen** in a commit · `p_T1 >= 0.6`.
+with its own suite green · **the distinctness rule frozen** in a commit (Amendment 3: `THETA`
+is `None`, structural merge only) · `p_T1 >= 0.6`.
 
 And the tier decision, computed from the 8-sample measurements rather than the one-sample
 baseline:

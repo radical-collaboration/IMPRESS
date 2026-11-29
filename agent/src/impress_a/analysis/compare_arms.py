@@ -376,6 +376,9 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
 
     t2_designs = [d for d in all_designs if tiers[d.key] >= 2]
     t3_designs = [d for d in all_designs if tiers[d.key] >= 3]
+    # `theta` None means the CALLER named none, and then `THETA` decides - which since
+    # Amendment 3 is itself None, so the sequence stage does not run. `compare --theta 0.6561`
+    # restores every figure published before 2026-11-29.
     clustering = cluster(t2_designs, theta if theta is not None else THETA)
     f.distinct_t2 = clustering.distinct
     f.distinct_t3 = cluster(t3_designs, theta if theta is not None else THETA).distinct
