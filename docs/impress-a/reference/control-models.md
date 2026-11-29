@@ -96,9 +96,13 @@ construction-time half. Every field is optional because most models use two or t
 
 `impress-a control` takes the second route (`cli/__init__.py:601`): it passes only `stages`, the
 client, `replicas` and a sink, because a remote driver has no `CampaignSpec` — the campaign's
-bounds arrive as `obs.max_cycles`, `obs.target_front` and `obs.replicas` from the observation
-instead, and a `Goal` is rebuilt from it. Dropping any of those made a remotely driven arm run to
-a different bound from the in-process arms it was being compared with.
+bounds arrive as `obs.max_cycles`, `obs.target_front`, `obs.replicas` and
+`obs.stop_on_satisfaction` from the observation instead, and a `Goal` is rebuilt from it.
+Dropping any of those made a remotely driven arm run to a different bound from the in-process
+arms it was being compared with. The list has grown three times for that reason - `target_front`
+(G11), `max_cycles` (X1), and `stop_on_satisfaction` (asteer backlog 94), which decides whether a
+satisfied Spec ends the campaign or is merely recorded. **Each was found the same way**: an arm
+behaving differently from the arms it is the comparison for, by something that is not the model.
 
 The campaign's **`params:` reaches no reasoner at all** — the executor merges it as defaults under
 the policy's choices (`resolution.md` step 6). A reasoner never has to learn a tool's parameter

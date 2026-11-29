@@ -3,6 +3,28 @@
 **Status:** fixed on `agent/stopping-rules`, **unrun on hardware** · **Evidence:** jobs 23671024,
 23671367 · **Items:** G11, and the C8 annotation it forces
 
+> **Partly superseded, 2026-11-29. What `target_front` counts has changed, and for the arms it
+> no longer stops anything.** Two later findings sit on top of this one and should be read with
+> it.
+>
+> **It counted READINGS, and now it counts DESIGNS** (asteer backlog 93). This document's fix
+> set `SatisfactionRule.n` from the Goal, and `DataRegistry.satisfies` counts rows per metric
+> over the whole population - so ten nodes each clearing one of three bars satisfied all three.
+> Arm A of the 2026-11-28 smoke stopped at cycle 3 on *"every spec objective satisfied"*
+> holding a Pareto front of **zero**. Satisfaction now counts over
+> `CampaignObservation.feasible`: live nodes clearing every bounded bar and eligible for the
+> front.
+>
+> **And for the four arms, satisfaction no longer stops a campaign at all** (backlog 94).
+> `stop_on_satisfaction: false` in both arm specs, because the endpoint is a RATE and an arm
+> that stops early has drawn a different budget. The cycle at which an arm first believes
+> itself done is now recorded as a `spec_satisfied` transition and reported by `impress-a
+> compare` - a dependent variable rather than a stopping rule. The default is unchanged, so
+> every campaign outside the arms still behaves exactly as this document describes.
+>
+> What is NOT superseded is the diagnosis: `target_front` was dead config, two stopping rules
+> disagreed, and the laxer one won.
+
 ## The problem, and the evidence
 
 The second four-arm smoke (job 23671367) ran clean - four arms, exit 0, no crashes - and was

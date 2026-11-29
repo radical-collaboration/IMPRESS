@@ -340,10 +340,14 @@ async def test_the_same_inputs_draw_the_same_numbers_twice(reg):
 
 
 async def test_the_draw_does_not_depend_on_the_qc_schema_or_the_port_names(reg):
-    """The two bugs `_upstream` was taught by, asserted on this chain rather than assumed.
+    """The three bugs `_upstream` was taught by, asserted on this chain rather than assumed.
 
-    An extra field on an upstream's QC report, and an upstream payload arriving under a
-    different key, must both leave every downstream number unchanged.
+    An extra field on an upstream's QC report, an upstream payload arriving under a different
+    key, and an upstream publishing one more OUTPUT PORT must each leave every downstream
+    number unchanged. The third is backlog 101, and it is the one that reached this chain:
+    giving `mock_mpnn_design` the `sequences` port the real tool gained moved `complex_plddt`
+    on the front from 0.858 to 0.818. `tests/test_mock_seed.py` pins the rule on the helper;
+    this pins it on the surrogate a reader would actually change.
     """
     spec = reg.get("mock_mpnn_design")
     params = _defaults(spec)
@@ -368,3 +372,13 @@ async def test_the_draw_does_not_depend_on_the_qc_schema_or_the_port_names(reg):
         tool="mock_mpnn_design", params=params, node_id="n1",
         inputs={"dep0": upstream}, input_ports={}), params)
     assert base["metrics"] == renamed["metrics"]
+
+    with_a_new_port = dict(upstream, outputs={"backbone": "backbone[1]",
+                                              "sequences": "/tmp/r0001_l0.fa"})
+    published = await agent.run(TaskRequest(
+        tool="mock_mpnn_design", params=params, node_id="n1",
+        inputs={"backbone": with_a_new_port},
+        input_ports={"backbone": "backbone"}), params)
+    assert base["metrics"] == published["metrics"], (
+        "one more output port upstream moved this stage's numbers, so adding a port to a "
+        "surrogate still re-baselines the whole chain (backlog 101)")

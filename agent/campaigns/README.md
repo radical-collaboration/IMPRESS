@@ -14,6 +14,14 @@ impress-a run campaigns/mock-small-molecule-binding.yaml --model D
 That finishes in under a second on a laptop. The rest of this file is about what it is for
 and which knobs to turn.
 
+> **Every measured figure below was re-taken on 2026-11-29**, after `_upstream` stopped
+> seeding each mock's draw on port names, metric names and the QC schema (asteer backlog
+> 101). That reseeds the whole chain once: three numbers in this file moved - `--model B`'s
+> front 3 -> 4, experiment 1's `difficulty: 0.55` row, and experiment 3's width-4 front
+> 3 -> 1 - and no coefficient, bar or threshold was touched. If a run of yours disagrees with
+> a table here, the trust ledger is the first thing to check (see below), and the second is
+> whether a surrogate has gained a metric since.
+
 ---
 
 ## 1. What `mock-small-molecule-binding.yaml` mocks
@@ -93,7 +101,7 @@ spec (measured, trust ledger cleared before each):
 
 ```
 --model D   cycles 2   stop: every spec objective satisfied   nodes 2   front 1
---model B   cycles 8   stop: max_cycles=8 reached             nodes 8   front 3
+--model B   cycles 8   stop: max_cycles=8 reached             nodes 8   front 4
 ```
 
 The draws are **deterministic**: the same spec run twice returns the same metrics to the
@@ -161,7 +169,7 @@ Each is a one-line edit to the spec. The before/after is measured, not predicted
 | `difficulty` | cycles | stop | front | failed gates | trust ledger |
 |---|---|---|---|---|---|
 | **0.25** (shipped) | 2 | every spec objective satisfied | 1 | none | `clean` x2 |
-| **0.55** | 1 | every spec objective satisfied | 0 | `metric_in_range[ss_fraction]` **acceptance** | `clean` x1 |
+| **0.55** | 4 | stagnation: front unchanged over 4 informed attempts | 0 | `ss_fraction`, `ligand_confidence`, `complex_plddt` - **all acceptance** | `clean` x3 |
 | **0.70** | 4 | stagnation: front unchanged over 4 informed attempts | 0 | `ss_fraction`, `ligand_confidence`, `shape_complementarity`, `complex_plddt`, `fa_rep` - **all acceptance** | `clean` x3 |
 | **0.85** | - | `CampaignAborted: 3 consecutive all-failed runs` | - | `has_secondary_structure` **integrity**, plus seven acceptance gates | **`failure` x4** |
 
@@ -201,12 +209,15 @@ Change `replicas: 1` to `replicas: 4`.
 | run | cycles | nodes | front | pattern signature | verdicts |
 |---|---|---|---|---|---|
 | `replicas: 1` | 2 | 2 | 1 | `2bc0c4b1bb38885f` | suspect x2 |
-| `replicas: 4` | 2 | 8 | 3 | `dcccc62b0b3ce256` | suspect x8 |
+| `replicas: 4` | 2 | 8 | 1 | `dcccc62b0b3ce256` | suspect x8 |
 
 Two things to notice. **Four lineages, four distinct designs** - `replicas: N` means N
-independent `DesignNode`s with their own seeds, not one design computed four times; the
-front goes from 1 to 3 because there are now genuinely different candidates to be
-non-dominated. And **the signature changed**, so as far as the trust ledger is concerned
+independent `DesignNode`s with their own seeds, not one design computed four times, and the
+eight nodes here carry **seven distinct values of `complex_plddt`** (0.859 to 0.927; one pair
+ties at three decimals). A wider front is *not* what that buys: these designs differ but do
+not trade off against each other, so seven of the eight are dominated and the front stays at
+1. Breadth buys draws, and whether draws become front members is the chain's business.
+And **the signature changed**, so as far as the trust ledger is concerned
 this is a pattern nobody has run: every node comes back `suspect` again even though the
 width-1 pattern had just been promoted. Pattern signatures ignore parameter *values* and
 not graph *shape*, and breadth is shape.

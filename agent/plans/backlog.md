@@ -10,9 +10,18 @@ run, the real Delta chain composes, dry-runs, and passes `impress-a preflight` f
 on Delta. **Four campaigns have completed.** Job 22692304 ran all six stages to `6/6 tasks ok`
 in 2m53s, admitted on the first attempt, every gate passing, terminating with a one-node front and
 all four objectives valued (one lineage, one cycle, one draw - see A1 for what that does not
-cover). Jobs 22726105 and 22728140 reached and held the trusted path. The current baseline is job
-**23815248**: two lineages on the one-engine loop, `12/12 tasks ok`, one GPU per lineage under
-Dragon's placement policy, one telemetry block span per Stage - see **I1**.
+cover). Jobs 22726105 and 22728140 reached and held the trusted path. Job **23815248** ran two
+lineages on the one-engine loop, `12/12 tasks ok`, one GPU per lineage under Dragon's placement
+policy, one telemetry block span per Stage - see **I1**.
+
+**The current baseline is job array `24732075`, 2026-11-28**: the four-arm smoke, four arms
+COMPLETED exit 0, `replicas: 4` on every arm, 5.079 of 16 authorised GPU-h spent. It is the
+first run at the declared width and it closes **A10** - four lineages to four distinct devices,
+evenly, in every cycle of every arm. It is **not** a measurement of the arms: the scientist
+declared it a harness shakedown on 2026-11-29 (asteer backlog 103), so its per-arm figures are a
+record of code that has since changed and may not be cited as findings. What it bought is the
+harness, and five defects that no dry run could have reached - asteer rows 92, 93, 94, 95, 96,
+99, 101 and 102, all of them now fixed or closed.
 
 ---
 
@@ -58,7 +67,9 @@ that moves this item, and it should now surface the real LigandMPNN error instea
   `pass` because the pattern is provisional (`executor.py:245`), which is the interlock working.
   What this run does NOT cover, and what should replace this item on the list: `replicas > 1` has
   never run (A10); and no measurement has superseded a prediction, so calibration is untested.
-  (Promotion has since happened: job 22726105, see A12.)
+  (Promotion has since happened: job 22726105, see A12. **A10 is closed**: job array `24732075`,
+  2026-11-28, ran `replicas: 4` on four arms at once and put four lineages on four distinct
+  devices in every cycle of every one. Calibration is still untested against a measurement.)
 
   **C11 provenance:** the evidence above is jobs 22536706, 22669509, 22692304, 22726105, which ran
   the `/work/hdd` checkout rather than this one. The measurements stand as measurements; what they

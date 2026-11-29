@@ -66,6 +66,18 @@ impress-a validate-tasks campaigns/<spec>.yaml       # run each Task once and ch
 #   hardware. Exits non-zero if any Task fails an INTEGRITY row; an acceptance row that falls
 #   short does not fail it (a weak design is not a broken Task). This is what justifies
 #   `impress-a trust --assert`, whose --reason cites the job id.
+impress-a trust --assert campaigns/<spec>.yaml --replicas 1 --replicas 4 --reason "..."
+#   Grants trust before a run, so no allocation is spent re-earning it on a proven Toolkit.
+#   Asserts EVERY shape the Planner can compose, not just the declared chain: a Planner may
+#   be handed a subset for one call, and that is a different graph with a different
+#   signature. The 2026-11-28 smoke found one - arms B and C dropped `rfd3_design` for a
+#   cycle and ran `11724f84f2ae9ad3` untrusted, with 6% of margin under the scrutiny cap
+#   (backlog 95). A sub-chain's recorded reason says so: `validate-tasks` runs the whole
+#   chain, not its subsets.
+impress-a compare <run-dir>...                       # the four-arm comparison, scored
+#   Takes either the job directory or the campaign directory inside it, because
+#   `delta_gpu_run.sh` splits a run across the two - manifest and sacct above, provenance
+#   below (backlog 99). Exits non-zero when the comparison must not be published.
 #   On Delta: sbatch --partition=gpuA40x4-interactive --time=00:40:00 \
 #                    scripts/delta_validate_tasks.sh campaigns/<spec>.yaml
 impress-a mock-lab                                   # the mock chain across a knob grid, with
@@ -261,8 +273,14 @@ with GPUs 2-3 idle, one telemetry block span per Stage, Dragon up in 4.5 s and d
 lineages produced different metrics, so the independence invariant has now been exercised — at 2,
 not at the declared width of 4. Both nodes failed acceptance gates only, so the front was empty.
 
-Still untested: width 4; a cancel reaching a command already running under Dragon; Dragon's own
-task timeout; a locally hosted reasoner (the `local-dragon` profile names no model yet). And no
+**Width 4 has since run, on four arms at once.** Job array `24732075` (2026-11-28) put four
+lineages on four distinct devices, evenly, in every cycle of every arm - the independence
+invariant at the declared width, which is what backlog A10 was short of. Both backends were
+checked: Dragon is handed `Policy(gpu_affinity=[0..3])` with no `CUDA_VISIBLE_DEVICES` in the
+template env, and the concurrent backend is handed the variable.
+
+Still untested: a cancel reaching a command already running under Dragon; Dragon's own task
+timeout; a locally hosted reasoner (the `local-dragon` profile names no model yet). And no
 measurement has ever superseded a prediction, so the calibration machinery is untested against
 reality.
 

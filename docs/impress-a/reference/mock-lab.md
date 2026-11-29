@@ -245,6 +245,14 @@ what any live Specifier does when it declines to add a refinement objective, and
 one time in three. Backlog **H11** — G14's mechanism with a safety consequence rather than a
 reporting one.
 
+**Narrowed by G14's fix, not closed by it.** Satisfaction now counts feasible designs, so an
+arm whose four lineages all fail an integrity gate has none and cannot report success that
+way. What remains is the half that is about the Specifier rather than the counting: a live
+Specifier that declines to emit a refinement objective leaves nothing open, `Spec.complete()`
+is true, and the campaign ends before the abort rule can fire. That is still H11, and it is
+why `stop_on_satisfaction: false` — the four arms' setting since asteer backlog 94 — is worth
+knowing about here: with it, a satisfied Spec ends nothing and the abort rule is reached.
+
 ### `difficulty` is `operator_only`
 
 `OraclePlanner` shows a live model every tunable parameter with its range and its `trades`
@@ -349,11 +357,21 @@ makes adjacent knob settings look separated when they are not.
 Worth knowing before you read its output, because two of them are defects in the system it
 measures rather than in the surrogate.
 
-1. **`hard` stops on "every spec objective satisfied" with an empty Pareto front.** Not a
+1. **`hard` stopped on "every spec objective satisfied" with an empty Pareto front.** Not a
    bug in the lab. `DataRegistry.ingest` records a task's metrics whatever the QC verdict and
-   `SatisfactionRule` counts those readings, while `core/pareto` correctly refuses a FAIL node
+   `SatisfactionRule` counted those readings, while `core/pareto` correctly refuses a FAIL node
    a place on the front. `f6-stop-vs-front.png` exists to make that gap unmissable. Backlog
    **G14**.
+
+   **FIXED, 2026-11-29** (asteer backlog 93, IMPRESS `8ac294c`). Satisfaction now counts over
+   `CampaignObservation.feasible` — live nodes clearing every bounded bar *and* eligible for
+   the front — rather than over readings. Feasibility rather than front membership,
+   deliberately: the front also applies Pareto domination, so a better design evicts one and a
+   campaign satisfied at cycle 4 could become unsatisfied at cycle 5, and a stop condition that
+   can go back to being unmet is not one. The lab found this on a laptop; **it cost an arm of
+   the 2026-11-28 smoke before it was believed**, where arm A reported success holding a front
+   of zero and a population of `{'size': 12, 'live': 0, 'failed': 12}`. `f6-stop-vs-front.png`
+   is kept as the figure that said so first.
 2. **An aborted campaign's provenance says `reason: completed`.** `hopeless` raises
    `CampaignAborted` and the only durable trace of why is the process's stderr, so
    `collect` derives `aborted` from the exit code instead. Backlog **G15**.
