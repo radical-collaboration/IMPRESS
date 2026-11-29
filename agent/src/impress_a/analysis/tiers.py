@@ -53,8 +53,27 @@ T3_THRESHOLDS: tuple[tuple[str, float | None, float | None], ...] = (
 #: Default amino-acid identity above which two designs are the same cluster. The
 #: pre-registration sets this from the smoke, as the 95th percentile of the pairwise identity
 #: of SAME-SEED pairs, so that anything a re-draw of one seed can produce collapses to one
-#: cluster. 0.90 until that measurement exists.
-THETA = 0.90
+#: cluster.
+#:
+#: **Measured 2026-11-28 from the four-arm smoke** (job array `24732075`), over the 80
+#: LigandMPNN FASTAs on disk read with this module's own `identity`. One seed is drawn once
+#: per arm and never twice within an arm, so same-seed pairs are cross-arm: 24 seeds give
+#: **100 same-seed pairs**, identity 0.036 to 0.814, median 0.174, **p95 = 0.6561**. The 3060
+#: different-seed pairs sit at median 0.115, p95 0.191.
+#:
+#: Two things a reader must know before trusting this number. **The shipped 0.90 merged
+#: nothing** - 0 of 100 same-seed and 0 of 3060 different-seed pairs - so it was not a
+#: conservative default but an inert one. And **0.6561 is not a clean separator**: it merges 5
+#: of 100 same-seed pairs by construction, and also 20 of 3060 different-seed pairs, because
+#: same-seed designs here are only modestly more alike than unrelated ones. G7's 3x over-count
+#: was measured on STRUCTURES; at the sequence level the seed is a weak predictor, and
+#: `MAX_CA_RMSD` is doing the work this constant was assumed to do.
+#:
+#: Still frozen at the go/no-go, which has not happened. **Inert until a task publishes its
+#: FASTA**: `compare_arms._sequence_and_structure` finds no `.fa` in the job ledger, which
+#: references only `.pdb`, so every sequence reads as empty and this value changes no count at
+#: any setting - 0.05 included, verified against the smoke.
+THETA = 0.6561
 
 #: Cα RMSD (Å) below which two equal-length designs are merged as one structure. Stands in for
 #: the pre-registration's TM >= 0.8, and is NOT the same measure - see the module docstring.
