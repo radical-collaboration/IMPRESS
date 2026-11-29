@@ -123,6 +123,58 @@ comparison.
 > Evidence: asteer backlog row 94 and `plans/2026-11-28-arms-smoke-result-episode.md` (finding
 > 3) in the `asteer` checkout.
 
+> **Amendment 5, 2026-11-29, before the first arm.** **Every shape a Planner can reach is
+> asserted, not only the declared chain.** §10's step 2 now enumerates the chains the Planner
+> can compose from the six declared stages and asserts each at every width the campaign can
+> run; §10's own command line changes accordingly, and §11 gains the matching abort row.
+> Nothing about the science moves.
+>
+> **Why.** §13 claims that per-arm trust dirs, seeded identically, mean *"no arm spends
+> allocation re-earning trust on a proven Toolkit"*. In the 2026-11-28 shakedown that held
+> only for the arms that never varied their graph. Arms B and C each had a cycle where the
+> planner dropped `rfd3_design` and re-designed sequences on backbones it already had; that
+> five-tool graph hashes to **`11724f84f2ae9ad3`**, against the two shapes the assertion named
+> - `f5b21d82924fbcd0` at width 1 and `78e730c67750a361` at width 4 - and its ledger reads
+> `seen` then `clean`: **admitted untrusted**, under the interlock's 10%-of-available scrutiny
+> cap. At the moment of admission `spent=6.40`, `available=13.60`, `cap=1.360` against a
+> `need` of `1.28`: a **6% margin**. Under the pre-Amendment-2 budget of 15.0 the cap would
+> have been 0.860 and **arm B would have been refused mid-run**, which §11 lists as an abort.
+> Arms A and D never deviated, so their ledgers stayed byte-identical while B's and C's did
+> not. The interlock was therefore taxing an arm for varying its graph - which is the thing
+> this experiment is measuring.
+>
+> **What is enumerated.** The Planner's own rule rather than a guess at it. A Planner may be
+> handed a SUBSET of the chain for one call, and `ThresholdPlanner._resolve` then seeds from
+> the producers of the ready objectives' targets and, if anything is needed, requires a
+> producer for every ranked objective. So the chain for a subset is `required_closure(ranked,
+> subset)`, and the reachable set is that closure over every subset: **42 chains** for this
+> six-tool chain, which composed at width 1 and width 4 reproduce all three signatures
+> hardware has shown, `11724f84f2ae9ad3` among them. Twenty-one further subsets are
+> composable and not reachable - eighteen omit a ranked producer and are refused by the
+> executor (A8), three carry a tool nothing in them consumes - and asserting those would trust
+> shapes that cannot run.
+>
+> **Widths 1 through 4, not only 1 and 4.** `ThresholdPlanner.replan` answers a `budget` or
+> `interlock` rejection by dropping one lineage at a time, so widths 3 and 2 are reachable by
+> the same route that made this a finding. The budget is sized so neither gate should bind;
+> that is also what was believed about the cap that admitted `11724f84f2ae9ad3`.
+>
+> **What the assertions rest on, stated rather than assumed.** `impress-a validate-tasks`
+> composes the **declared** chain once at width 1 and runs it, so every Task in a sub-chain is
+> proven on this hardware, through these adapters, in this venv - and that sub-chain's own
+> wiring is not. `trust --assert` therefore records a different `asserted_reason` for a
+> sub-chain, naming exactly that gap, because ADR 0003's widened residual risk is carried by
+> that field and an assertion that overstated its evidence would be worse than none.
+>
+> **The cost, on the record.** No composition this Planner can reach now receives the
+> interlock's examination - the forced dry-run, the 10% cap, one-instance-in-flight - so a
+> consistent novel silent failure in a sub-chain would not be caught by it. That is the same
+> trade §13 already took for the declared chain, extended to its subsets on the same evidence,
+> and `admissions-under-scrutiny` remains the secondary endpoint that shows whether it bound.
+>
+> Evidence: asteer backlog row 95 and `plans/2026-11-28-arms-smoke-result-episode.md`
+> (finding 2) in the `asteer` checkout.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 
@@ -362,13 +414,17 @@ sbatch --partition=gpuA40x4-interactive --time=00:40:00 \
        scripts/delta_validate_tasks.sh campaigns/delta-small-molecule-arms-smoke.yaml
 
 # 2. Only once step 1 is clean: assert trust per arm, citing step 1's job id.
+#    Amendment 5: every chain the Planner can narrow to, at every width `replan` can reach.
+#    84 shapes at two widths, 168 at four; the declared chain and the sub-chains carry
+#    different `asserted_reason` text, because validate-tasks ran the whole chain and not
+#    its subsets.
 for M in A B C D; do
   IMPRESS_A_TRUST_DIR=${WORK_DIR}/_trust_arms/${IMPRESS_A_EXPERIMENT}/${M} \
   impress-a trust --assert campaigns/delta-small-molecule-arms-smoke.yaml \
-      --replicas 1 --replicas 4 \
+      --replicas 1 --replicas 2 --replicas 3 --replicas 4 \
       --reason "proven toolkit from examples/small_molecule_binding; validate-tasks job <id> clean"
   IMPRESS_A_TRUST_DIR=${WORK_DIR}/_trust_arms/${IMPRESS_A_EXPERIMENT}/${M} \
-  impress-a trust --list        # must show both shapes as asserted, 0 demotions
+  impress-a trust --list        # every enumerated shape asserted, 0 demotions
 done
 
 # 3. The four arms.
@@ -405,7 +461,9 @@ RMSD 2.4 Å) - so the paired subset is a secondary, lower-variance analysis.
 processes each admit an instance of an untrusted signature, breaking one-instance-in-flight
 *across processes*, and one arm's evidence would subsidise the other three. Each dir is seeded
 identically by `trust --assert`, so no arm spends allocation re-earning trust on a proven
-Toolkit. Three consequences on the record: promotion stops being an experimental outcome (there
+Toolkit. **Amendment 5: that claim held only for an arm that never varied its graph**, and two
+of four did - the sub-chains a Planner can narrow to are now asserted as well, with their
+weaker evidence named in the ledger. Three consequences on the record: promotion stops being an experimental outcome (there
 is nothing to promote for an asserted shape, and `on_clean_run` returns False for a trusted
 record, so no phantom evidence accrues); "cycles to first trusted admission" is dropped as a
 secondary endpoint, replaced by **admissions-under-scrutiny** and **demotions of an asserted
@@ -415,7 +473,9 @@ budget when the signature includes replica multiplicity.
 ## 11. Smoke abort criteria
 
 Stop and fix; do not proceed. Any Task failing an integrity row in step 1 · any arm whose ledger
-does not show both asserted shapes, or shows a demotion of one · any mock-toolkit task · any arm
+does not show EVERY enumerated shape asserted (Amendment 5), or shows a demotion of one ·
+**any admission under scrutiny at all**, which now means the Planner composed a graph the
+enumeration did not predict and the enumeration is wrong · any mock-toolkit task · any arm
 C fallback or directive-less cycle · a control-model log line disagreeing with `manifest.json` ·
 a width-4 run producing fewer than 4 `DesignNode`s, or two lineages with identical metrics · two
 lineages sharing a GPU index · zero finite `interaction_energy` · **any** budget/interlock/

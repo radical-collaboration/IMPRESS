@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import UTC
 from pathlib import Path
 
@@ -564,7 +565,11 @@ def test_the_preregistration_exists_and_states_what_it_must():
     # Matched against whitespace-normalised text, so a rule cannot pass or fail this guard on
     # where a line happened to wrap. Re-wrapping a paragraph is not a change to a rule, and a
     # guard that treats it as one teaches people to edit the test.
-    text = " ".join(raw.split())
+    #
+    # Blockquote markers come off FIRST, and that is not cosmetic: every amendment is a
+    # blockquote, so a rule stated in one carried a stray `>` at each line break and the
+    # normalisation stopped working exactly where the newest rules live.
+    text = " ".join(re.sub(r"(?m)^\s*>\s?", "", raw).split())
     for rule in (
         "Distinct T2 designs per billed node-hour",   # the endpoint
         "entirely above 1.3",                         # the decision rule
@@ -584,6 +589,11 @@ def test_the_preregistration_exists_and_states_what_it_must():
         # different denominator, and in the shakedown two of four did.
         "What ends an arm is the allocation",
         "stop_on_satisfaction: false",
+        # Amendment 5. Which graph shapes are trusted before the run is a rule, not an
+        # operational detail: the shakedown's one deviating shape was admitted untrusted
+        # under the scrutiny cap, which taxes an arm for varying its graph.
+        "Every shape a Planner can reach is asserted",
+        "11724f84f2ae9ad3",
         "void",                                       # what disqualifies an arm
         "do not retune the cost models",              # A11
         "no-go on the yield comparison",              # the escape hatch

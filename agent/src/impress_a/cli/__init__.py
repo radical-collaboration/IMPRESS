@@ -460,23 +460,87 @@ def _git_sha() -> str:
         return ""
 
 
-def _signatures_for(spec: CampaignSpec, widths: list[int]) -> list[tuple[str, list[str], int]]:
-    """The pattern signatures a campaign will actually compose, one per replica width.
+def reachable_chains(spec: CampaignSpec, registry: Registry | None = None) -> list[list[str]]:
+    """Every tool chain a Planner can compose from this campaign's declared stages.
 
-    Computed by composing the campaign's own chain rather than guessed, because the signature
-    is a hash of graph shape and **includes replica multiplicity** - asserting at width 1 does
-    not trust width 4, which is the whole of backlog A10. `--replicas` therefore takes the
-    widths the campaign will run, and a campaign that will fan out to 4 must say so here.
+    **Not just the declared chain.** A Planner may be handed a SUBSET for one call -
+    `ThresholdPlanner.plan(chain=...)` is how the oracle and external planners narrow a
+    cycle - and the shape it then composes is a different graph with a different
+    `pattern_signature`. Arms B and C of the 2026-11-28 shakedown each had a cycle where the
+    planner dropped `rfd3_design` and re-designed sequences on existing backbones; that
+    five-tool graph hashes to `11724f84f2ae9ad3`, which no assertion named, and its ledger
+    reads `seen` then `clean` - **admitted untrusted**, with 6% of margin under the
+    10%-of-available scrutiny cap. Under the pre-Amendment-2 budget arm B would have been
+    refused mid-run, which §11 lists as an abort (backlog 95).
+
+    The enumeration is the Planner's own rule rather than a guess at it.
+    `ThresholdPlanner._resolve` seeds `need` from the producers of the ready objectives'
+    targets and then, *if anything is needed at all*, requires a producer for every one of the
+    campaign's ranked objectives - because a node missing one of those can never be feasible
+    (backlog A8). So the chain for a subset `S` is exactly `required_closure(ranked, S)`, and
+    the reachable set is that closure over every subset of the declared stages. For the
+    production chain of six that is 42 distinct chains, and composing them reproduces all
+    three signatures hardware has actually shown: `f5b21d82…` at width 1, `78e730c6…` at width
+    4, and `11724f84…`.
+
+    The 21 further subsets that are merely *composable* are deliberately absent, for one of
+    two reasons. **18 omit a producer of a ranked objective**, so the executor refuses the
+    graph outright (A8) and asserting it would trust a shape that cannot run. **3 carry a tool
+    nothing in them consumes** - the declared chain without `packmin` keeps `rfd3_design`, and
+    nothing left wants a bare backbone, because `fastrelax` wants the packed complex `packmin`
+    builds - so `require` never reaches it and the Planner composes the shorter chain that IS
+    enumerated. `tests/test_reachable_shapes.py` checks every exclusion has one of those two
+    reasons, which is what would catch this drifting from the Planner.
+    """
+    from itertools import combinations
+
+    from ..tools.view import view_of
+
+    view = view_of(registry if registry is not None else Registry().load(),
+                   list(spec.stages) or None)
+    declared = [t for t in spec.stages if t in view]
+    ranked = [o.name for o in spec.objectives]
+    seen: dict[tuple[str, ...], None] = {}
+    for size in range(1, len(declared) + 1):
+        for subset in combinations(declared, size):
+            chain, _wiring = view.required_closure(ranked, list(subset))
+            if chain:
+                seen.setdefault(tuple(chain), None)
+    return [list(c) for c in sorted(seen, key=lambda c: (len(c), c))]
+
+
+#: Appended to the `--reason` of a chain that is not the campaign's declared one. Backlog 95's
+#: second half: `impress-a validate-tasks` runs the DECLARED chain once at width 1, so every
+#: Task in a sub-chain has been executed and checked on this hardware - but that sub-chain's
+#: own wiring has not. Asserting it claims the Tasks are sound, not that this composition has
+#: ever run, and the ledger is where a later reader will look for the difference.
+SUBCHAIN_EVIDENCE = (
+    "; SUB-CHAIN of the declared chain, not itself executed by validate-tasks: that run "
+    "composes the whole chain once at width 1, so every Task here is proven on this hardware "
+    "and this composition is not")
+
+
+def _signatures_for(spec: CampaignSpec, widths: list[int]
+                    ) -> list[tuple[str, list[str], int, bool]]:
+    """Every (signature, tools, width, is_declared_chain) this campaign can compose.
+
+    Computed by composing rather than guessed, because the signature is a hash of graph shape
+    and **includes replica multiplicity** - asserting at width 1 does not trust width 4, which
+    is the whole of backlog A10. `--replicas` takes the widths the campaign will run, and both
+    the width and the chain have to be enumerated: the shakedown found an unasserted shape on
+    each axis, G13 on width and 95 on chain.
     """
     reg = Registry().load()
     composer = Composer(reg)
+    declared = [t for t in spec.stages if t]
     out = []
-    for width in widths:
-        intent = ExperimentIntent(goal=spec.goal, stages=list(spec.stages),
-                                  params=dict(spec.params), replicas=width)
-        graph = composer.compose(intent, run_label="trust-assert")
-        tools = sorted({n.tool for n in graph.nodes.values()})
-        out.append((graph.pattern_signature(), tools, width))
+    for chain in reachable_chains(spec, reg):
+        for width in widths:
+            intent = ExperimentIntent(goal=spec.goal, stages=list(chain),
+                                      params=dict(spec.params), replicas=width)
+            graph = composer.compose(intent, run_label="trust-assert")
+            tools = sorted({n.tool for n in graph.nodes.values()})
+            out.append((graph.pattern_signature(), tools, width, chain == declared))
     return out
 
 
@@ -518,10 +582,21 @@ def trust(spec_path: str | None, do_assert: bool, revoke: str | None, reason: st
             print("  that campaign declares no stages, so there is no chain to assert")
             return 1
         sha = _git_sha()
-        for sig, tools, width in _signatures_for(spec, widths):
-            led.assert_trusted(sig, tools, reason=reason, by=os.environ.get("USER", ""),
-                               git_sha=sha)
-            print(f"  asserted {sig}  replicas={width}  ({', '.join(tools)})")
+        shapes = _signatures_for(spec, widths)
+        for sig, tools, width, is_declared in shapes:
+            # The justification differs between the declared chain and a sub-chain, and the
+            # ledger is the only place a later reader can find out which it was looking at.
+            # An assertion that overstated its evidence would be worse than no assertion:
+            # `asserted_reason` is what ADR 0003's widened residual risk is carried by.
+            led.assert_trusted(sig, tools,
+                               reason=reason if is_declared else reason + SUBCHAIN_EVIDENCE,
+                               by=os.environ.get("USER", ""), git_sha=sha)
+            print(f"  asserted {sig}  replicas={width}  "
+                  f"{'declared chain' if is_declared else f'sub-chain x{len(tools)}'}  "
+                  f"({', '.join(tools)})")
+        sub = sum(1 for *_, is_declared in shapes if not is_declared)
+        print(f"\n  {len(shapes)} shape(s): {len(shapes) - sub} on the declared chain, "
+              f"{sub} on a sub-chain a Planner can narrow to (backlog 95)")
         print(f"  reason: {reason}")
         if sha:
             print(f"  git:    {sha}")
