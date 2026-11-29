@@ -647,3 +647,128 @@ def test_a_real_tool_publishes_the_fasta_this_module_reads(tmp_path):
     assert sequence == "WYWY", (
         "the declared ProteinSequence port did not yield the FASTA's best record; "
         f"got {sequence!r}")
+
+
+# ---------------------------------------------------------------------------
+# The LAUNCHER's layout, which §12's first row had never been run against.
+# ---------------------------------------------------------------------------
+#
+# `scripts/delta_gpu_run.sh` makes one directory per job and puts the campaign one level
+# inside it:
+#
+#     <jobid>_<campaign>/              manifest.json  sacct.json  campaign.log  slurm.out
+#     <jobid>_<campaign>/<cid>-<M>/    provenance/  jobs/
+#
+# No single path satisfies both halves, and `load_arm` read whichever half it was handed.
+# Against the four smoke arms as they sat on disk that produced FIVE blocking failures -
+# "no arm records its git commit / seed salt / campaign spec / pre-registration" and "no arm
+# ran the control model 'D'" - with every one of those facts recorded in a file one level up.
+# The one-variable guard, whose job is to stop two things being measured at once, failed OPEN
+# into a block: the right direction for the wrong reason, and indistinguishable from a
+# genuinely unlabelled run. See asteer backlog 99.
+
+
+def _delta_job(tmp_path, job_id, *, model, campaign_dir=None, **kw):
+    """One arm in the launcher's own layout: manifest in the job dir, provenance below it."""
+    inner = _arm(tmp_path, f"{job_id}_inner", model=model, **kw)
+    job = tmp_path / f"{job_id}_delta-small-molecule-arms"
+    campaign = job / (campaign_dir or f"delta-small-molecule-arms-{model}")
+    campaign.parent.mkdir(parents=True, exist_ok=True)
+    inner.rename(campaign)
+    for moved in ("manifest.json", "sacct.json"):
+        if (campaign / moved).is_file():
+            (campaign / moved).rename(job / moved)
+    # What the launcher also leaves beside the campaign, and what must not be mistaken for it.
+    (job / "runinfo").mkdir()
+    (job / "work").mkdir()
+    (job / "campaign.log").write_text("...\n")
+    manifest = json.loads((job / "manifest.json").read_text())
+    manifest["job_id"] = job_id
+    (job / "manifest.json").write_text(json.dumps(manifest))
+    return job
+
+
+def test_an_arm_in_the_launchers_own_layout_is_read_whole(tmp_path):
+    """The defect, as one assertion: the manifest is one level up from the provenance."""
+    job = _delta_job(tmp_path, "24737216", model="B",
+                     designs={("r0001", 0): PASSING, ("r0001", 1): PASSING})
+
+    assert not (job / "provenance").exists(), "the fixture is not the launcher's layout"
+    assert (job / "manifest.json").is_file()
+
+    arm = load_arm(job)
+    assert arm.model == "B", (
+        "the model read as '?', so the control arm cannot be identified and the "
+        "one-variable guard blocks a comparison whose facts are all on disk")
+    assert arm.manifest["git_sha"] and arm.manifest["seed_salt"]
+    assert arm.tasks, "provenance one level down was not found"
+    assert arm.allocation.source == "sacct", "sacct.json sits beside the manifest, not below"
+    assert arm.allocation.nodes == 1
+
+
+def test_either_handle_reads_the_same_arm(tmp_path):
+    """Pointed at the campaign dir OR the job dir, the figures must not move.
+
+    Resolving rather than relocating is what keeps runs already on disk readable - the smoke's
+    four arms among them - and a resolver that answered differently depending on which half
+    you named would be two readers of one run.
+    """
+    job = _delta_job(tmp_path, "24737448", model="C",
+                     designs={("r0001", 0): PASSING, ("r0001", 1): PASSING})
+    campaign = next(d for d in job.iterdir() if (d / "provenance").is_dir())
+
+    from_job, from_campaign = score(load_arm(job)), score(load_arm(campaign))
+    assert from_job.model == from_campaign.model == "C"
+    assert (from_job.draws, from_job.t2, from_job.distinct_t2) == \
+           (from_campaign.draws, from_campaign.t2, from_campaign.distinct_t2)
+    assert from_job.t2_per_node_hour == from_campaign.t2_per_node_hour
+
+
+def test_arm_c_is_identified_although_its_directory_does_not_say_so(tmp_path):
+    """`impress-a serve` names its tree `<campaign_id>` with NO `-C` suffix.
+
+    So arm C's model is not in any path, and the manifest is the only thing that says which
+    arm it was - which is why this is fixed by finding the manifest and not by parsing a
+    directory name. A run named after its campaign is still a named arm.
+    """
+    job = _delta_job(tmp_path, "24737448", model="C",
+                     campaign_dir="delta-small-molecule-arms-smoke",
+                     designs={("r0001", 0): PASSING})
+
+    arm = load_arm(job)
+    assert "-C" not in str(arm.root), "the fixture is not arm C's real layout"
+    assert arm.model == "C"
+
+
+def test_four_arms_in_the_launchers_layout_publish(tmp_path):
+    """End to end, and the guard that used to block now passes for the right reason."""
+    jobs = [_delta_job(tmp_path, f"2473700{i}", model=m,
+                       campaign_dir="delta-small-molecule-arms-smoke" if m == "C" else None,
+                       designs={("r0001", n): PASSING for n in range(k)})
+            for i, (m, k) in enumerate((("A", 1), ("B", 2), ("C", 2), ("D", 3)))]
+
+    result = compare([load_arm(j) for j in jobs])
+    assert result.blocked == [], f"still blocked: {result.blocked}"
+    assert result.publishable
+    assert {f.model for f in result.figures} == {"A", "B", "C", "D"}
+    assert [f.job_id for f in result.figures] == [
+        "24737000", "24737001", "24737002", "24737003"], \
+        "the report names a run by its job id; four arms of one array share a dir prefix"
+    assert any(c.arm for c in result.contrasts), "no contrast against the control"
+
+    # And the report says which arm is which, which it could not when every row read `2473`.
+    report = result.report()
+    assert "24737000" in report and "24737003" in report
+
+
+def test_a_directory_that_is_neither_half_is_still_read_and_still_blocks(tmp_path):
+    """An unlabelled run must stay distinguishable from a layout we failed to resolve.
+
+    This is the case the old behaviour could not tell apart from the smoke's: a run with no
+    manifest anywhere really does fail the one-variable guard, and it must keep failing it.
+    """
+    empty = tmp_path / "nothing-here"
+    empty.mkdir()
+    arm = load_arm(empty)
+    assert arm.manifest == {} and arm.model == "?"
+    assert one_variable_guard([arm]), "a run with no manifest must still block"

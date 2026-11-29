@@ -115,24 +115,75 @@ class Arm:
         return str(self.manifest.get("model") or "?")
 
 
+def _layout(root: Path) -> tuple[Path, Path]:
+    """`(campaign dir, job dir)` from whichever of the two a caller handed us.
+
+    **No single path satisfies both halves of a Delta run, and §12's first row had never been
+    run against one** (backlog 99). `scripts/delta_gpu_run.sh` makes one directory per job:
+
+        <jobid>_<campaign>/              manifest.json  sacct.json  campaign.log  slurm.out
+        <jobid>_<campaign>/<cid>-<M>/    provenance/  jobs/
+
+    So the job dir has the manifest and no `provenance/`, and the campaign dir has
+    `provenance/` and no manifest. `load_arm` read the one path it was handed and found half
+    the run whichever half that was. Against the four smoke arms as they sat on disk that
+    produced **five blocking failures** - *"no arm records its git commit / seed salt /
+    campaign spec / pre-registration"* and *"no arm ran the control model 'D'"* - with every
+    one of those facts recorded, in a file one level up. The one-variable guard, whose job is
+    to stop two things being measured at once, **failed open into a block**: the right
+    direction for the wrong reason, and indistinguishable from a genuinely unlabelled run.
+
+    Resolving rather than relocating, because runs already on disk stay readable either way
+    and the launcher is not the only thing that writes one of these. The campaign dir is the
+    one holding `provenance/`; the job dir is the one holding `manifest.json`; a directory
+    holding both is both, which is what `IMPRESS_A_RUN_ROOT` produces on a laptop.
+
+    **Arm C cannot be fixed by naming instead.** `impress-a serve` names its tree
+    `<campaign_id>` with no `-C` suffix, so the model is not in the path and `manifest.json`
+    is the only thing that says which arm it was.
+    """
+    if (root / "provenance").is_dir():
+        job = root if (root / "manifest.json").is_file() else root.parent
+        return root, job
+    if (root / "manifest.json").is_file():
+        # A job dir. Exactly one child carries the campaign; `runinfo/` (Dragon's) and `work/`
+        # (tool workdirs) are its siblings and hold no `provenance/`.
+        below = sorted(d for d in root.iterdir()
+                       if d.is_dir() and (d / "provenance").is_dir())
+        if len(below) > 1:
+            # Named rather than guessed at. One job directory holding two campaigns is not a
+            # layout this launcher produces, and picking one silently would report an arm
+            # built from half of each.
+            log.warning("%s holds %d campaign directories (%s); reading %s",
+                        root, len(below), ", ".join(d.name for d in below), below[0].name)
+        if below:
+            return below[0], root
+    # Neither half is identifiable. Read it as handed and let the guards say what is missing.
+    return root, root
+
+
 def load_arm(root: Path | str, name: str | None = None) -> Arm:
-    """One arm from its run directory. Missing files are absent, never fatal."""
+    """One arm from its run directory. Missing files are absent, never fatal.
+
+    Takes **either** the job directory or the campaign directory inside it; see `_layout`.
+    """
     root = Path(root)
-    prov = root / "provenance"
+    campaign, job = _layout(root)
+    prov = campaign / "provenance"
     arm = Arm(
         name=name or root.name,
-        root=root,
-        manifest=json.loads((root / "manifest.json").read_text())
-        if (root / "manifest.json").is_file() else {},
+        root=campaign,
+        manifest=json.loads((job / "manifest.json").read_text())
+        if (job / "manifest.json").is_file() else {},
         tasks=_jsonl(prov / "tasks.jsonl"),
         results=_jsonl(prov / "results.jsonl"),
         graphs=_jsonl(prov / "graphs.jsonl"),
         stages=_jsonl(prov / "stages.jsonl"),
         transitions=_jsonl(prov / "transitions.jsonl"),
         decisions=_jsonl(prov / "decisions.jsonl"),
-        ledger=_jsonl(root / "jobs" / "ledger.jsonl"),
+        ledger=_jsonl(campaign / "jobs" / "ledger.jsonl"),
     )
-    arm.allocation = _allocation(root, arm.manifest)
+    arm.allocation = _allocation(job, arm.manifest)
     return arm
 
 
@@ -314,6 +365,10 @@ class Figures:
 
     arm: str
     model: str
+    #: The job id from the manifest. What every document in this project calls a run by, and
+    #: what the report prints - a run directory's name is `<jobid>_<campaign>`, so four arms
+    #: of one array share a prefix and are indistinguishable truncated to a column.
+    job_id: str = ""
     draws: int = 0
     t1: int = 0
     t2: int = 0
@@ -371,7 +426,8 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
     """Every published figure for one arm."""
     from .tiers import THETA
 
-    f = Figures(arm=arm.name, model=arm.model)
+    f = Figures(arm=arm.name, model=arm.model,
+                job_id=str(arm.manifest.get("job_id") or ""))
     all_designs = designs_of(arm, chain)
     f.draws = len(all_designs)
     f.cycles = len({row.get("cycle") for row in arm.tasks if row.get("cycle") is not None})
@@ -543,20 +599,34 @@ class Comparison:
     def publishable(self) -> bool:
         return not self.blocked and all(f.publishable for f in self.figures)
 
+    @staticmethod
+    def _tag(f: Figures) -> str:
+        """How a run is named in the report: its job id, or its directory if it has none.
+
+        A run directory is `<jobid>_<campaign>`, so four arms of one array share a prefix and
+        were indistinguishable in a four-character column - every row of the smoke's table
+        read `2473`. The job id is what the backlog, the episode docs and `sacct` all call a
+        run by, and it is in the manifest this now finds (backlog 99).
+        """
+        return f.job_id or f.arm[-10:]
+
     def report(self) -> str:
-        lines = ["arm  model  draws   T1   T2   T3  distinct  GPU-h/T2  T2/node-h  "
+        by_arm = {f.arm: f for f in self.figures}
+        lines = ["model       job  draws   T1   T2   T3  distinct  GPU-h/T2  T2/node-h  "
                  "time-to-10th"]
         for f in self.figures:
             lines.append(
-                f"{f.arm[:4]:4s} {f.model:>5s} {f.draws:6d} {f.t1:4d} {f.t2:4d} {f.t3:4d} "
-                f"{f.distinct_t2:9d}  {_num(f.gpu_hours_per_t2):>8s}  "
+                f"{f.model:>5s} {self._tag(f):>10s} {f.draws:6d} {f.t1:4d} {f.t2:4d} "
+                f"{f.t3:4d} {f.distinct_t2:9d}  {_num(f.gpu_hours_per_t2):>8s}  "
                 f"{_num(f.t2_per_node_hour):>9s}  {_censored(f):>12s}")
         if self.contrasts:
             lines.append("")
             lines.append(f"contrast vs {self.control}: rate ratio [95% CI]  p(Holm)  verdict")
             for c in self.contrasts:
+                f = by_arm.get(c.arm)
+                tag = f"{f.model} {self._tag(f)}" if f is not None else c.arm
                 lines.append(
-                    f"  {c.arm:4s} {c.ratio:6.2f} [{c.low:5.2f}, {c.high:6.2f}]  "
+                    f"  {tag:>16s} {c.ratio:6.2f} [{c.low:5.2f}, {c.high:6.2f}]  "
                     f"{c.p_holm:7.3f}  {'WINS' if c.wins else 'no'}")
         if any(f.satisfied_at_cycle is not None for f in self.figures):
             # Printed rather than left in the JSON, because it is a DEPENDENT VARIABLE in
@@ -565,11 +635,11 @@ class Comparison:
             # reasoners disagreeing about it is a finding (backlog 94).
             lines.append("")
             lines.append("  first satisfied at cycle: " + ", ".join(
-                f"{f.arm}={'-' if f.satisfied_at_cycle is None else f.satisfied_at_cycle}"
+                f"{f.model}={'-' if f.satisfied_at_cycle is None else f.satisfied_at_cycle}"
                 for f in self.figures))
         for f in self.figures:
             for note in f.notes:
-                lines.append(f"  [{f.arm}] {note}")
+                lines.append(f"  [{f.model} {self._tag(f)}] {note}")
         for reason in self.blocked:
             lines.append(f"  BLOCKED: {reason}")
         return "\n".join(lines)

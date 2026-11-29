@@ -502,7 +502,9 @@ acceptance gates seen firing on real numbers · `pytest tests -q` green · per-t
 `cost_measured` on 100% of tasks with `cost_measured/cost_estimated` in [0.05, 1.0] for every
 tool - **above 1.0 means a declared figure is below measurement and gate 5 would start refusing
 real work** · `sacct.json`, `seff.txt`, `gpusample.csv` present · harness clean on all four dirs
-with its own suite green · **the distinctness rule frozen** in a commit (Amendment 3: `THETA`
+**as the launcher wrote them, with no staging** (backlog 99: `impress-a compare` takes either
+the job directory or the campaign directory inside it, and a run that has to be rearranged
+before it can be read is a run whose figures nobody can reproduce) with its own suite green · **the distinctness rule frozen** in a commit (Amendment 3: `THETA`
 is `None`, structural merge only) · `p_T1 >= 0.6`.
 
 And the tier decision, computed from the 8-sample measurements rather than the one-sample
