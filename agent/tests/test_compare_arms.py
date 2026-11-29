@@ -573,3 +573,51 @@ def test_the_preregistration_exists_and_states_what_it_must():
         "no-go on the yield comparison",              # the escape hatch
     ):
         assert rule in text, f"the pre-registration does not state: {rule!r}"
+
+
+# ---------------------------------------------------------------------------
+# The ledger contract these fixtures assume, asserted against the REAL specs.
+# ---------------------------------------------------------------------------
+
+def test_a_real_tool_publishes_the_fasta_this_module_reads(tmp_path):
+    """`_arm` synthesises a `sequences` port, so every clustering test above passes whether
+    or not any real tool writes one. For the whole of this project's history none did.
+
+    `ligandmpnn_design` published its packed `.pdb` and nothing else, so
+    `_sequence_and_structure` found no `.fa` in the ledger, every sequence read as `""`,
+    `identity("", "")` is `0.0`, nothing merged, and `distinct` was the exact count at any
+    `theta`. Measured on the four-arm smoke (job array `24732075`): `--theta 0.05`, which
+    would collapse every design into one cluster, left `distinct` at `0/2/2/3` - identical
+    to `0.90`. Published distinct counts were over-counts by roughly the 3x G7 measured.
+    See asteer backlog row 100.
+
+    Asserted at the SEAM - the real spec against the port name this module reads - because
+    asserting at the half is exactly what hid it. The same lesson as H8.
+    """
+    from impress_a.analysis.compare_arms import Arm, _sequence_and_structure
+    from impress_a.core.types import ArtifactType
+    from impress_a.tools.registry import Registry
+
+    spec = Registry().load().get("ligandmpnn_design")
+    ports = [p for p, s in spec.outputs.items() if s.type is ArtifactType.PROTEIN_SEQUENCE]
+    assert ports, (
+        "ligandmpnn_design declares no ProteinSequence output, so its FASTA never reaches "
+        f"the job ledger and no design has a sequence to cluster. Declared: "
+        f"{ {p: s.type.value for p, s in spec.outputs.items()} }")
+
+    # The port NAME is half the contract: `_sequence_and_structure` walks every output of a
+    # matching task and takes whichever is a `.fa`, so what actually has to hold is that the
+    # declared port carries a readable FASTA path. Prove it end to end rather than by name.
+    fa = tmp_path / "backbone_0.fa"
+    fa.write_text(">tpl\nAAAA\n>cand, overall_confidence=0.9\nWYWY\n")
+    arm = Arm(name="x", root=tmp_path, manifest={},
+              tasks=[{"run": "r0001", "lineage": 0, "task": "l0_s1_ligandmpnn_design"}],
+              results=[], graphs=[], stages=[], transitions=[], decisions=[],
+              ledger=[{"job_id": "r0001", "outcome": {"run_id": "r0001", "tasks": [
+                  {"task_id": "l0_s1_ligandmpnn_design",
+                   "outputs": {ports[0]: {"path": str(fa)}}}]}}])
+    design = Design(run="r0001", lineage=0, metrics={}, tools=set(CHAIN))
+    sequence, _ = _sequence_and_structure(arm, design)
+    assert sequence == "WYWY", (
+        "the declared ProteinSequence port did not yield the FASTA's best record; "
+        f"got {sequence!r}")
