@@ -38,17 +38,22 @@ to *work on* it: commands, invariants that must not be broken, and behaviours th
 ./scripts/dev_setup.sh           # once: creates .venv and installs BOTH projects editable
 source .venv/bin/activate        # do NOT use system Python - see "Environment" below
 # ...BUT this .venv is Python 3.10 and `impress_a.core.artifacts` imports `datetime.UTC`, so the
-# suite fails AT COLLECTION under it. Measured 2026-11-24: the sibling `asteer` project's 3.13
-# venv runs it, 927 tests collected, exit 0, in ~13 min -- group K's MD tests load DCD
-# trajectories through OpenMM, which is where the time goes. The "~19s" this file used to claim
-# predates group K.
+# suite fails AT COLLECTION under it. Use the sibling `asteer` project's 3.13 venv. What the
+# suite COSTS and what it leaves FAILING are properties of the shell you run it in, not of the
+# suite: read "Three suite floors" below before trusting any single number. The figure this file
+# used to carry here -- "927 collected, exit 0, ~13 min", 2026-11-24 -- is stale in both halves.
 
 ruff check src tests                                 # reports; never rewrites. Ceiling: ZERO
 
 # From the REPOSITORY ROOT, shared with IMPRESS (see "What is shared" above):
 #   tox -e lint     ruff over BOTH packages, each under its own table; must leave the tree clean
 #   tox -e docs     build the site and fail on a broken link or a missing nav target
-pytest tests -q                                      # the whole local tier, no allocation (~13 min: see below)
+pytest tests -q                                      # the whole local tier, no allocation
+pytest tests -q -m "not slow"                        # ...without group K's five real-MD tests
+pytest tests -q -m slow                              # ...ONLY those five. 10 m 38 s on a laptop
+#   with AmberTools; skipped for free without $AMBERHOME. They are deliberately NOT deselected
+#   by default (backlog 107): they are the only end-to-end check of the MD pipeline, and they
+#   are 10 of the suite's 73 minutes, so the mark is not what makes it slow.
 pytest tests/test_validation.py -q                   # one file
 pytest tests -q -k interlock                         # by name
 pytest tests/test_campaign.py::test_lying_tool_is_caught_by_qc -q
@@ -93,6 +98,43 @@ impress-a run campaigns/mock-stabilize.yaml --model D
 ```
 
 Without the editable install, prefix with `PYTHONPATH=src` and use `python -m impress_a`.
+
+### Three suite floors, and the shell is what selects between them
+
+**A count with no shell beside it is not a floor.** Group K is gated on `$AMBERHOME/bin/tleap`,
+and `AMBERHOME` is set by `delta_env_setup.sh` on Delta **and by the developer's own profile on a
+laptop** — so there are three conditions, not the two the Delta note used to imply, and the
+laptop is *not* the no-AmberTools one. Every figure below is measured, with the commit and the
+date:
+
+| shell | AmberTools | result | when |
+|---|---|---|---|
+| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **9 failed, 955 passed, 13 skipped**, 1 h 02 m 37 s · `-m slow`: **5 passed**, 10 m 38 s · plain `pytest tests -q`: **does not reliably complete** | 2026-11-30, `fefffe3` |
+| Delta login node | none; group K **skips** | **955 passed, 5 failed, 16 skipped**, ~2 m 35 s | 2026-11-29, `86c7301` |
+| Delta compute node, `delta_env_setup.sh` **sourced** | **26** | **955 passed, 11 failed, 10 skipped**, 10 m 48 s | job `24782240` |
+
+**Run it on a compute node, not a login node.** At load 47–62 the same suite reached 46% in over
+40 minutes. `sbatch -A <project>-delta-gpu --partition=gpuA40x4-interactive --time=01:00:00`, and
+put `--output` on `/work/nvme`: a job's `/tmp` is node-local and its log dies with the allocation.
+
+**Treat the failing NAMES as the floor, never the totals** — the names differ by shell, which is
+the whole point of the table. Known and pre-existing: `test_full_chain` and `test_three_campaigns`
+assert no-GPU-no-Dragon and a `dragon` module is resident from an earlier test in the same session;
+`test_real_toolkits::test_every_real_adapter_recovers_its_inputs_by_port`; and two in
+`test_tier1_loop`. Only with the Delta environment sourced: four in `test_placement` and one in
+`test_remote_session` read the ambient `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS`
+that `delta_env_setup.sh:170-172` pins to 1 — **non-hermetic, not regressions**, and all 23 pass
+once those are cleared (backlog 105) — and
+`test_md_params::test_parameterising_alr_reproduces_the_committed_artifact`, which is a real
+AmberTools-26 difference (backlog 106) and **passes under AT22 on the laptop**, which is how that
+was established.
+
+**On the laptop only, and not yet understood** (backlog 113): `test_http_adapter` ×2 and
+`test_remote_session` ×3 fail in **10 s** with a clean tree, and
+`test_campaign.py::test_a_truncated_chain_does_not_count_toward_stagnation` **stalls** — one run
+sat 51 minutes on 50 s of CPU in `ep_poll` with 16 of 18 threads in `futex_do_wait`, while the
+same test passed in another run of the same commit. **The process catches `SIGTERM` and ignores
+it**, so `timeout` reports 124 and the run carries on: use `timeout -s KILL`.
 
 ### Environment
 

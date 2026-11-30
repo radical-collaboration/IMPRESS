@@ -84,6 +84,14 @@ where = ["src"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Group K's five tests drive real antechamber/tleap and real OpenMM, so they cost minutes rather
+# than milliseconds. They are NOT deselected by default: each is already gated on $AMBERHOME and
+# `openmm` at the same line as the mark, so a machine without AmberTools skips them for free, and
+# a machine with it has nothing else that checks the MD pipeline end to end. `-m "not slow"` is
+# the opt-out, and that is the whole reason the mark is declared here (backlog 107).
+markers = [
+  "slow: real antechamber/tleap or OpenMM work - minutes, and skipped without $AMBERHOME",
+]
 
 # Ruff resolves the NEAREST pyproject.toml with a [tool.ruff] table, walking upwards. Without
 # this table it walked up to IMPRESS's own, which sets `fix = true` - so the documented
