@@ -28,6 +28,18 @@ by nothing.
   `agent/` and they go silently untracked.
 - **The two pytest configurations stay separate.** `toolkits/*/tools/*/tests/` holds gate fixtures
   rather than collectible tests, so a merged `testpaths` would start trying to collect them.
+- **A laptop cannot price anything, and Delta's configuration is the reference.** Taken by the
+  user 2026-11-30 (`asteer` `plans/2026-11-30-hpc-only-determination.md`). Delta's configuration
+  — **its `OMP`/`MKL`/`OPENBLAS_NUM_THREADS=1` exports included** — is representative of the
+  eventual HPC execution and is to be treated that way, not edited around. A development laptop
+  has **no useful compute parity** with Delta's CPU cores, so a figure measured on one is not weak
+  evidence about Delta; it is evidence about a different machine. **This repo holds the
+  declarations that rule is about**: every `cost_model` and `resources` block under `toolkits/`,
+  and the `budget`/`spending_limit` of every spec under `campaigns/`. Before changing one, check
+  the tracker: eleven rows are marked `HPC ONLY`
+  (`asteer` `plans/BACKLOG.md#hpc-only`), scoped to the part of each that cannot be *decided*
+  here. Writing a refusal, a validator or a test against such a figure is still laptop work —
+  choosing the figure is not.
 
 **Read `README.md` first** for what IMPRESS-A is and how it fits together. This file covers what you need
 to *work on* it: commands, invariants that must not be broken, and behaviours that are easy to get wrong.
