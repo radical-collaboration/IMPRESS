@@ -175,6 +175,41 @@ comparison.
 > Evidence: asteer backlog row 95 and `plans/2026-11-28-arms-smoke-result-episode.md`
 > (finding 2) in the `asteer` checkout.
 
+> **Amendment 6, 2026-11-29, before the first arm.** **Production runs step 1 rather than
+> inheriting it**, and the commit it must match is its own validation job's, not the smoke's.
+> §10's production paragraph is the only text that moves. Nothing about the science moves -
+> not the hypothesis, the tiers, the primary endpoint, the thresholds, the distinctness rule,
+> the decision rule, the parameters, `replicas`, `max_cycles`, the budgets, or the one varied
+> letter.
+>
+> **Why the old clause could not be satisfied by anything.** It read *"`git rev-parse HEAD`
+> must match the smoke"*, and it was written when the smoke and production were expected to be
+> the same code three days apart. Amendments 3, 4 and 5 are each a commit made after the smoke
+> arms ran, so the clause as written forbids the document that carries it. It was never met
+> even inside the smoke: the arms ran at `ab1056d` and the validation job they cite,
+> `24741414`, ran at `6a62cfe`. A condition that nothing has ever satisfied is not a control,
+> and tightening it is cheaper than arguing about it.
+>
+> **What replaces it, and it is stronger.** `git rev-parse HEAD` must match **the validation
+> job this run's trust assertion cites**, and `git status --porcelain -uno` must be empty. The
+> clause's purpose was that no Task executes in an arm at a commit where no one ran it; naming
+> the validation job says exactly that, and naming the smoke only said it by accident.
+> Production therefore **re-runs step 1** against `delta-small-molecule-arms.yaml` instead of
+> citing the smoke's job - 4.5 minutes on one interactive node, against 64 GPU-h of arms, which
+> is not a price worth reasoning around.
+>
+> **The old sentence's factual claim survives, and was checked rather than assumed.** Between
+> `6a62cfe` (the smoke's validation job) and `d051557` the only files under `tools/`, `exec/`
+> or `compose/` to change are `mock_agents.py` and `mock_smb_agents.py`; no real adapter and no
+> execution path moved. The two specs differ only in `campaign_id`, `max_cycles`,
+> `stagnation_limit` and `budget` - the stages, parameters, `replicas` and objectives are
+> identical, which is what "identical science" has always meant here. So the smoke's job would
+> have been a defensible citation. It is simply no longer the one being made.
+>
+> Evidence: job `24779275`, `d0515571`, `delta-small-molecule-arms.yaml`, exit 0, six Tasks,
+> **zero failing integrity rows**. Its one acceptance shortfall - `metric_in_range[fa_rep]` on
+> `fastrelax` - is printed as an observation under Amendment 3 and is not a gate result.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 
@@ -445,11 +480,15 @@ argparse kill arm C at launch with the other three already queued. Nothing here 
 submission, which is what keeps one submit time and one priority across the four arms.
 
 **Production** is the same three steps against `delta-small-molecule-arms.yaml`, with
-`--time=04:00:00` and a fresh `IMPRESS_A_EXPERIMENT`. 16 node-h / **64 GPU-h**. The trust
+`--time=04:00:00` and a fresh `IMPRESS_A_EXPERIMENT`. 16 node-h / **64 GPU-h**. ~~The trust
 assertion is repeated against the production spec, because the signature is computed at that
 spec's own declared width - but it cites the **smoke's** validation job, since nothing about the
 Tasks changed between them. `git rev-parse HEAD` must match the smoke and
-`git status --porcelain -uno` must be empty.
+`git status --porcelain -uno` must be empty.~~ **Amendment 6:** step 1 is **run**, not
+inherited - against the production spec, at the commit the arms will run. The trust assertion
+is repeated against that spec because the signature is computed at its own declared width, and
+it cites **that** job. `git rev-parse HEAD` must match the validation job the assertion cites,
+and `git status --porcelain -uno` must be empty.
 
 **One shared seed salt** across all four arms, deliberately: G7 measured the seed as the
 dominant variance component (same-seed median TM 0.82 against 0.28 across seeds), so sharing it
