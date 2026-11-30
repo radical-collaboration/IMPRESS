@@ -852,7 +852,12 @@ def compare_command(dirs: list[str], control: str = "D", theta: float | None = N
         Path(json_out).write_text(
             json.dumps({"figures": [dataclasses.asdict(f) for f in result.figures],
                         "contrasts": [dataclasses.asdict(c) for c in result.contrasts],
-                        "blocked": result.blocked}, indent=2, default=str) + "\n")
+                        "blocked": result.blocked,
+                        # Section 6's flags ride in the JSON as well as the report, because
+                        # the export is what a later reader has (backlog 110).
+                        "flagged": result.flagged,
+                        "co_residency": dataclasses.asdict(result.co)},
+                       indent=2, default=str) + "\n")
         print(f"  figures: {json_out}")
     if not result.publishable:
         print("\n  NOT PUBLISHABLE - see the reasons above")

@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 
 from impress_a.analysis.compare_arms import (
+    CO_RESIDENCY_H,
+    co_residency,
     compare,
     load_arm,
     mde,
@@ -67,19 +69,33 @@ def _task(run, lineage, tool, metrics=None, qc="pass", started=0.0, finished=1.0
 
 def _arm(tmp_path, name, *, designs, nodes=1, elapsed_h=4.0, gpus=4, model="D",
          git_sha="abc123", seed_salt="exp-1", campaign_path="campaigns/arms.yaml",
-         prereg_sha="pre1", transitions=(), extra_tasks=(), sacct=True, sequences=None):
-    """A synthetic arm directory. `designs` is `{(run, lineage): metrics}`."""
+         prereg_sha="pre1", transitions=(), extra_tasks=(), sacct=True, sequences=None,
+         job_id=None, start_epoch=None, sacct_jobs=None):
+    """A synthetic arm directory. `designs` is `{(run, lineage): metrics}`.
+
+    `job_id` goes in the manifest **and** in the single `sacct` record, which is the shape
+    the launcher writes. `sacct_jobs` replaces the record list outright, for the array case
+    where one arm's file holds every task of the array (backlog 109).
+    """
     root = tmp_path / name
     (root / "provenance").mkdir(parents=True)
     (root / "jobs").mkdir(parents=True)
-    (root / "manifest.json").write_text(json.dumps({
-        "model": model, "nodes": nodes, "gpus_per_node": gpus, "git_sha": git_sha,
-        "git_dirty": False, "seed_salt": seed_salt, "campaign_path": campaign_path,
-        "prereg_sha": prereg_sha}))
+    manifest = {"model": model, "nodes": nodes, "gpus_per_node": gpus, "git_sha": git_sha,
+                "git_dirty": False, "seed_salt": seed_salt, "campaign_path": campaign_path,
+                "prereg_sha": prereg_sha}
+    if job_id:
+        manifest["job_id"] = str(job_id)
+    (root / "manifest.json").write_text(json.dumps(manifest))
     if sacct:
-        (root / "sacct.json").write_text(json.dumps({
-            "jobs": [{"allocation_nodes": nodes,
-                      "time": {"elapsed": int(elapsed_h * 3600)}}]}))
+        if sacct_jobs is None:
+            record = {"allocation_nodes": nodes,
+                      "time": {"elapsed": int(elapsed_h * 3600)}}
+            if job_id:
+                record["job_id"] = int(job_id)
+            if start_epoch:
+                record["time"]["start"] = float(start_epoch)
+            sacct_jobs = [record]
+        (root / "sacct.json").write_text(json.dumps({"jobs": sacct_jobs}))
 
     rows, ledger = [], []
     for i, ((run, lineage), metrics) in enumerate(sorted(designs.items())):
@@ -772,3 +788,178 @@ def test_a_directory_that_is_neither_half_is_still_read_and_still_blocks(tmp_pat
     arm = load_arm(empty)
     assert arm.manifest == {} and arm.model == "?"
     assert one_variable_guard([arm]), "a run with no manifest must still block"
+
+
+# ---------------------------------------------------------------------------
+# Backlog 109 and 110: the allocation belongs to the arm, and the arms' starts
+# are a number the harness owes the reader. Both found while packaging the
+# production export, and both fixed BEFORE the next run rather than after.
+# ---------------------------------------------------------------------------
+
+#: The four arms' real elapsed times, job array `24782594`, from each arm's own `sacct.json`
+#: (the export episode's table). The control is the arm whose `SLURM_JOB_ID` **is** the
+#: array's base id, so its file holds all four records and `jobs[0]` is arm A's.
+PROD_ELAPSED = {"24783094": 14413, "24783468": 14430, "24788238": 14402, "24782594": 14402}
+
+#: Starts as recorded: 21:25:38 / 21:40:39 / 23:14:38 / 23:15:38 CST on 2026-11-29, as unix
+#: epochs. A and B together, then C and D together 1 h 49 m after A - so the END-TO-END
+#: spread section 6 reads against is A to D, 1 h 50 m.
+PROD_STARTS = {"24783094": 1_796_009_138, "24783468": 1_796_010_039,
+               "24788238": 1_796_015_678, "24782594": 1_796_015_738}
+
+
+def _prod_records():
+    """`sacct --json`'s shape for the array, every task in one file."""
+    return [{"job_id": int(jid), "allocation_nodes": 1,
+             "time": {"elapsed": elapsed, "start": PROD_STARTS[jid]}}
+            for jid, elapsed in PROD_ELAPSED.items()]
+
+
+def _distinct(n):
+    """`n` designs with pairwise-dissimilar sequences, so each is its own T2 cluster."""
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    return {("r0001", i): "".join(alphabet[(i * 7 + j * 3) % 20] for j in range(40))
+            for i in range(n)}
+
+
+def test_an_arm_is_not_scored_on_another_arms_allocation(tmp_path):
+    """The array's base id returns every task, and `jobs[0]` was another arm's record.
+
+    `sacct -j ${SLURM_JOB_ID}` is written inside the job, and for exactly one task per array
+    - the one whose id is the array's base - it returns the whole array. In production that
+    was the control: four records, `jobs[0]` arm A's `gpub085` at 14413 s, against D's own
+    14402 s. The figure moved 0.08% and no verdict with it, which is luck: the four arms ran
+    within 28 s of each other and promotion cycles will not.
+    """
+    seqs = _distinct(22)
+    root = _arm(tmp_path, "arms-prod", designs={k: PASSING for k in seqs},
+                sequences=seqs, nodes=1, job_id="24782594",
+                sacct_jobs=_prod_records())
+    arm = load_arm(root)
+
+    assert arm.allocation.source == "sacct"
+    assert arm.allocation.elapsed_h == pytest.approx(14402 / 3600, abs=1e-6), \
+        "the control must be scored on its own 14402 s, not on arm A's 14413 s"
+
+    f = score(arm, CHAIN)
+    assert f.distinct_t2 == 22, "22 pairwise-distinct designs is 22 clusters"
+    # 22 / 4.00056 h = 5.4992, against 22 / 4.00361 h = 5.4951 read from the wrong record.
+    assert f.t2_per_node_hour == pytest.approx(5.4992, abs=5e-4)
+    assert f.t2_per_node_hour != pytest.approx(5.4951, abs=5e-4)
+
+
+def test_several_sacct_records_and_no_match_is_reported_rather_than_guessed(tmp_path):
+    """An unknown allocation is `None`, which is this module's own standing rule.
+
+    Picking one of four records is what backlog 109 was; picking none and saying so is the
+    fix. The message has to name the id looked for, or the next reader cannot tell this from
+    a missing file.
+    """
+    arm = load_arm(_arm(tmp_path, "mismatch", designs={("r0001", 0): PASSING},
+                        job_id="24999999", sacct_jobs=_prod_records()))
+
+    assert arm.allocation.gpu_hours is None, "four records, none ours: no figure"
+    assert "24999999" in arm.allocation.source and "no record" in arm.allocation.source
+    f = score(arm, CHAIN)
+    assert f.gpu_hours_per_t2 is None and f.t2_per_node_hour is None
+
+
+def test_one_sacct_record_is_still_read_with_no_id_to_match(tmp_path):
+    """Every single-job run, and three arms of every array, have exactly one record.
+
+    The file is written inside the job, so a lone record cannot be a different job's - the
+    array case is precisely the case with more than one. This is the fixture every other test
+    in this file uses, and it must not have become unreadable.
+    """
+    arm = load_arm(_arm(tmp_path, "single", designs={("r0001", 0): PASSING}, elapsed_h=4.0))
+
+    assert arm.allocation.source == "sacct"
+    assert arm.allocation.elapsed_h == pytest.approx(4.0)
+    assert arm.allocation.gpu_hours == pytest.approx(16.0), "1 node x 4 gpus x 4 h"
+
+
+def test_the_co_residency_spread_is_printed_and_flagged_past_thirty_minutes(tmp_path):
+    """Section 6's flag row, computed instead of worked by hand a day later.
+
+    Production's starts were 1 h 49 m apart. The flag fires, the spread is printed in the
+    report in hours and minutes - because 1.82 h is not what a pre-registered +/- 30 min
+    reads against - and the line names each arm's offset from the earliest.
+    """
+    seqs = {("r0001", 0): "AAAA"}
+    arms = [
+        load_arm(_arm(tmp_path, "a", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="A", job_id="24783094", start_epoch=PROD_STARTS["24783094"])),
+        load_arm(_arm(tmp_path, "d", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="D", job_id="24782594", start_epoch=PROD_STARTS["24782594"])),
+    ]
+    co = co_residency(arms)
+    assert co.unknown == []
+    assert co.spread_h == pytest.approx(6600 / 3600, abs=1e-6), "1 h 50 m, A to D"
+    assert co.flagged, f"a spread of {co.spread_h:.2f} h is past the {CO_RESIDENCY_H} h row"
+
+    result = compare(arms)
+    report = result.report()
+    assert "1 h 50 m" in report, report
+    assert any("not co-resident" in flag for flag in result.flagged)
+    assert "FLAGGED:" in report and "BLOCKED:" not in report
+
+
+def test_arms_that_shared_a_window_are_not_flagged(tmp_path):
+    """29 minutes apart is inside the pre-registered band, and must stay unflagged.
+
+    The bound is the pre-registration's, not this module's judgement, so the test pins both
+    sides of it rather than only the firing side.
+    """
+    seqs = {("r0001", 0): "AAAA"}
+    arms = [
+        load_arm(_arm(tmp_path, "a2", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="A", job_id="1", start_epoch=1_796_009_138)),
+        load_arm(_arm(tmp_path, "d2", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="D", job_id="2", start_epoch=1_796_009_138 + 29 * 60)),
+    ]
+    result = compare(arms)
+
+    assert not co_residency(arms).flagged
+    assert not any("not co-resident" in flag for flag in result.flagged)
+    assert "co-residency: start spread 29 m" in result.report()
+
+
+def test_a_flag_is_not_a_block(tmp_path):
+    """Section 6 says *flagged*; `blocked` means unpublishable. Merging them loses both.
+
+    A flagged comparison still publishes - with the flag beside the verdicts - and the two
+    rows of section 6 that really do void an arm are the ones already in `blocked`.
+    """
+    seqs = {("r0001", 0): "AAAA"}
+    arms = [
+        load_arm(_arm(tmp_path, "a3", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="A", job_id="1", start_epoch=1_796_009_138)),
+        load_arm(_arm(tmp_path, "d3", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="D", job_id="2", start_epoch=1_796_009_138 + 3 * 3600)),
+    ]
+    result = compare(arms)
+
+    assert result.flagged, "three hours apart is flagged"
+    assert result.publishable, "a flag must not void a publishable comparison"
+    assert result.blocked == []
+
+
+def test_an_arm_with_no_start_is_named_rather_than_silently_dropped(tmp_path):
+    """A spread over two of four arms is not the experiment's spread.
+
+    An arm whose record has no start is listed, and the report says so, because a flag that
+    narrowed its own input without saying would be worse than no flag at all.
+    """
+    seqs = {("r0001", 0): "AAAA"}
+    arms = [
+        load_arm(_arm(tmp_path, "a4", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="A", job_id="1", start_epoch=1_796_009_138)),
+        load_arm(_arm(tmp_path, "d4", designs={("r0001", 0): PASSING}, sequences=seqs,
+                      model="D", job_id="2")),
+    ]
+    co = co_residency(arms)
+    result = compare(arms)
+
+    assert co.spread_h is None and co.unknown == ["d4"]
+    assert any("unchecked" in flag for flag in result.flagged)
+    assert "no start for d4" in result.report()
