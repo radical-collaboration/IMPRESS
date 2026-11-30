@@ -21,17 +21,22 @@ import types
 import pytest
 
 from impress_a.compose.composer import Composer
+from impress_a.compose.validate import SiteCaps
 from impress_a.core.decision import ExperimentIntent
+from impress_a.core.pareto import Direction, Objective
 from impress_a.exec.backend import COMPUTE, make_engine
 from impress_a.exec.launch import Launcher
 from impress_a.exec.resources import (
     KILL_GRACE_S,
+    THREAD_VARS,
     Placement,
     placement_for,
     thread_caps,
     thread_share,
+    warn_if_the_environment_displaced_the_share,
 )
 from impress_a.exec.stage import StageExecutor
+from impress_a.manager import CampaignManager, CampaignSpec
 from impress_a.tools._subprocess import SubprocessError, run_cmd
 from impress_a.tools.agent import TaskAgent
 from impress_a.tools.registry import Registry
@@ -111,9 +116,82 @@ def test_a_dragon_cpu_stage_on_one_host_carries_no_policy(fake_dragon):
 
 
 def test_an_operator_who_exported_a_cap_keeps_it(monkeypatch):
+    """The documented rule, asserted on every variable rather than one.
+
+    It is asserted on all four because `delta_env_setup.sh:170-172` exports THREE of them, so a
+    test that only checks `OMP_NUM_THREADS` cannot tell the rule from the shell. Whether this
+    rule should hold at all is backlog 105's open decision - which is exactly why it has a test:
+    changing it then fails here instead of quietly changing a cluster's performance.
+    """
     monkeypatch.setenv("OMP_NUM_THREADS", "16")
     caps = thread_caps(2)
-    assert caps["OMP_NUM_THREADS"] == "16" and caps["MKL_NUM_THREADS"] == "2"
+    assert caps["OMP_NUM_THREADS"] == "16", "the operator's value"
+    assert [caps[v] for v in THREAD_VARS if v != "OMP_NUM_THREADS"] == ["2", "2", "2"], \
+        "and ours everywhere they did not export"
+    assert caps["OMP_WAIT_POLICY"] == "PASSIVE"
+
+
+def test_an_exported_cap_is_reported_rather_than_silently_winning(monkeypatch, caplog):
+    """The campaign logs the share it computed; this is the line that says it did not get it.
+
+    Reproduces Delta: `delta_env_setup.sh` exports three of the four as 1 and `delta_gpu_run.sh`
+    inherits the submitting shell through `--export=ALL`, so production's log read "8 thread(s)
+    per CPU-bound command" over a run whose Rosetta stages each had one, with nothing in between
+    (backlog 105).
+    """
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "1")
+    with caplog.at_level("WARNING", logger="impress_a.exec.resources"):
+        displaced = warn_if_the_environment_displaced_the_share(8)
+
+    assert displaced == {"OMP_NUM_THREADS": ("1", "8"),
+                         "MKL_NUM_THREADS": ("1", "8"),
+                         "OPENBLAS_NUM_THREADS": ("1", "8")}, \
+        "both numbers, so a reader does not have to recompute the share"
+    assert "NUMEXPR_NUM_THREADS" not in displaced, "not exported, so not displaced"
+    records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(records) == 1, "once per campaign, not once per command"
+    msg = records[0].getMessage()
+    assert "OMP_NUM_THREADS=1 not 8" in msg and "backlog 105" in msg
+
+
+def test_the_share_standing_unopposed_says_nothing(caplog):
+    """A clean shell must not produce a warning - the conftest guarantees the clean shell."""
+    with caplog.at_level("WARNING", logger="impress_a.exec.resources"):
+        assert warn_if_the_environment_displaced_the_share(8) == {}
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+class _Idle:
+    name = "idle"
+
+    async def conduct(self, session):
+        await asyncio.sleep(3600)
+
+
+async def test_a_campaign_whose_share_was_displaced_says_so_when_it_starts(tmp_path, monkeypatch,
+                                                                           caplog):
+    """The call site, not just the function: a real `Executor.start()` under Delta's exports.
+
+    `start()` already logged the share it computed; the point of 105 is that a reader of a
+    production log had no way to learn the children did not get it.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    spec = CampaignSpec(campaign_id="t-caps", goal="g",
+                        objectives=[Objective(name="sc_rmsd", direction=Direction.MIN, max=3.0)],
+                        budget={"gpu_hours": 1.0, "cpu_hours": 1.0}, max_cycles=1,
+                        site=SiteCaps(gpu_api="cuda", gpus_per_node=1), backend="concurrent",
+                        backend_config={"workers": 1}, root=str(tmp_path),
+                        trust_root=str(tmp_path / "trust"))
+    mgr = CampaignManager(spec, _Idle(), Registry().load())
+    with caplog.at_level("INFO", logger="impress_a.exec.resources"):
+        await mgr.executor.start()
+        await mgr.executor.shutdown()
+
+    displaced = [r for r in caplog.records
+                 if r.levelname == "WARNING" and "displaced the thread share" in r.getMessage()]
+    assert len(displaced) == 1, "once, at start, and not once per command"
+    assert "OMP_NUM_THREADS=1 not " in displaced[0].getMessage()
 
 
 def test_the_thread_share_divides_the_allocation_not_the_node(monkeypatch):

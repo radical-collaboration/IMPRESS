@@ -60,7 +60,7 @@ from ..core.spec import (
 from ..core.tree import CampaignTree, DesignNode, NodeStatus
 from ..exec.dispatch import ExecutionResults
 from ..exec.ledger import JobLedger
-from ..exec.resources import thread_share
+from ..exec.resources import thread_share, warn_if_the_environment_displaced_the_share
 from ..exec.stage import StageExecutor, command_slots
 from ..exec.task_ledger import TaskLedger
 from ..tools.registry import Registry
@@ -1734,6 +1734,9 @@ class CampaignExecutor:
         threads = thread_share(self.cpu_share, self.spec.concurrency, self.spec.replicas)
         log.info("placement: %d thread(s) per CPU-bound command (%s)", threads,
                  f"{self.cpu_share} cores granted" if self.cpu_share else "from the cgroup")
+        # ...and say so when that share is not what the children will actually get. Once per
+        # campaign, here, because this is the one place that knows the computed number (105).
+        warn_if_the_environment_displaced_the_share(threads)
         hosts = tuple(str(n["id"]) for n in self.topology if n.get("id"))
         self.dispatcher = StageExecutor(self.flow, self.reg, self.spec.backend,
                                         gpus_per_node=self.spec.site.gpus_per_node,

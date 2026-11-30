@@ -121,10 +121,15 @@ put `--output` on `/work/nvme`: a job's `/tmp` is node-local and its log dies wi
 the whole point of the table. Known and pre-existing: `test_full_chain` and `test_three_campaigns`
 assert no-GPU-no-Dragon and a `dragon` module is resident from an earlier test in the same session;
 `test_real_toolkits::test_every_real_adapter_recovers_its_inputs_by_port`; and two in
-`test_tier1_loop`. Only with the Delta environment sourced: four in `test_placement` and one in
-`test_remote_session` read the ambient `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS`
-that `delta_env_setup.sh:170-172` pins to 1 — **non-hermetic, not regressions**, and all 23 pass
-once those are cleared (backlog 105) — and
+`test_tier1_loop`. Only with the Delta environment sourced: five read the ambient
+`OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS` that `delta_env_setup.sh:170-172` pins
+to 1 — **non-hermetic, not regressions**, and the suite therefore failed for following this file's
+own first instruction. **`tests/conftest.py` clears those keys** (backlog 105), so the
+**four in `test_placement`** are fixed: that file is **15 passed from a clean shell and 15 with
+the three exported**, the same 15. The fifth, in `test_remote_session`, **is not attributable on a
+laptop**, where that file fails the same 3 tests either way (backlog 113) — so **a sourced Delta
+run should now read 7 failed, not 11**, or 6 if the fifth was a cap. That is the prediction which
+confirms it. And
 `test_md_params::test_parameterising_alr_reproduces_the_committed_artifact`, which is a real
 AmberTools-26 difference (backlog 106) and **passes under AT22 on the laptop**, which is how that
 was established.

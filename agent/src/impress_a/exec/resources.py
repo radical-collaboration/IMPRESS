@@ -15,11 +15,14 @@ notebook never need it installed.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..tools.spec import ResourceShape
+
+log = logging.getLogger(__name__)
 
 #: The variables that hold a CPU-bound child to its share of threads. The same five the
 #: reference pipeline sets, for the same measured reason: uncapped, one tool took about 30
@@ -43,9 +46,44 @@ def thread_caps(threads: int) -> dict[str, str]:
     environment, which every child then inherited; it is per command now, which also stops one
     workflow's caps leaking into its siblings under an enclosing manager.
     """
+    return {k: os.environ.get(k, v) for k, v in _intended_caps(threads).items()}
+
+
+def _intended_caps(threads: int) -> dict[str, str]:
+    """What we would set, before the environment is consulted. Split out so the two callers
+    cannot drift: `thread_caps` applies the operator rule to this, and
+    `warn_if_the_environment_displaced_the_share` reports where that rule bit."""
     caps = {v: str(max(1, threads)) for v in THREAD_VARS}
     caps["OMP_WAIT_POLICY"] = "PASSIVE"
-    return {k: os.environ.get(k, v) for k, v in caps.items()}
+    return caps
+
+
+def warn_if_the_environment_displaced_the_share(threads: int) -> dict[str, tuple[str, str]]:
+    """Report, once, which thread variables an exported value has taken from us.
+
+    `thread_caps` lets an operator's exported value win, on purpose. **Nothing said so.** A
+    campaign logged the share it computed and then every CPU-bound child ran at whatever the
+    shell exported, with no line anywhere between the two - and on Delta that is 1:
+    `delta_env_setup.sh` exports three of these and `delta_gpu_run.sh` does not source it but
+    inherits the submitting shell through `--export=ALL`. So a production log reads
+    "8 thread(s) per CPU-bound command" over a run whose Rosetta stages each had one, and the
+    campaign's own sizing (backlog C9) had no effect on that cluster at all.
+
+    Returns `{var: (what the environment imposed, what we computed)}`, empty when nothing was
+    displaced. Which value SHOULD win is backlog 105's open decision and is not decided here:
+    this makes the displacement visible under either answer.
+    """
+    ours = _intended_caps(threads)
+    got = thread_caps(threads)
+    displaced = {k: (got[k], v) for k, v in ours.items() if got[k] != v}
+    if displaced:
+        log.warning(
+            "placement: the environment displaced the thread share on %s - %s. This campaign's "
+            "own sizing has NO effect on those variables (backlog 105); an exported cap wins by "
+            "design, and `cost_measured` still bills each tool's declared `resources.cores`.",
+            ", ".join(sorted(displaced)),
+            "; ".join(f"{k}={t} not {o}" for k, (t, o) in sorted(displaced.items())))
+    return displaced
 
 
 def thread_share(ncpu: int | None, concurrency: int, replicas: int) -> int:
