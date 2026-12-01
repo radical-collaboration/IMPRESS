@@ -121,7 +121,7 @@ date:
 
 | shell | AmberTools | result | when |
 |---|---|---|---|
-| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **9 failed, 955 passed, 13 skipped**, 1 h 02 m 37 s · `-m slow`: **5 passed**, 10 m 38 s · plain `pytest tests -q`: **does not reliably complete** | 2026-11-30, `fefffe3` |
+| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **9 failed, 971 passed, 13 skipped**, 1 h 02 m 21 s · `-m slow`: **5 passed**, 10 m 38 s · plain `pytest tests -q`: **does not reliably complete** | 2026-12-01, backlog 108 · the **same 9 names** as `fefffe3`, and 955 → 971 is 16 tests added by backlog 105 and 108 |
 | Delta login node | none; group K **skips** | **955 passed, 5 failed, 16 skipped**, ~2 m 35 s | 2026-11-29, `86c7301` |
 | Delta compute node, `delta_env_setup.sh` **sourced** | **26** | **955 passed, 11 failed, 10 skipped**, 10 m 48 s | job `24782240` |
 

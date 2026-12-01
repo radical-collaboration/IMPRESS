@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Container, Iterable
 from typing import TYPE_CHECKING, Any
 
 from ..core.qc import GateOutcome, GateResult, QCReport
@@ -109,6 +109,43 @@ def evaluate(spec: ToolSpec, out: dict[str, Any]) -> QCReport:
         qc.add(r.model_copy(update={"gate": f"{r.gate} ({r.role})"})
                if seen[r.gate] > 1 else r)
     return qc
+
+
+def acceptance_bars_not_run(specs: Iterable[ToolSpec],
+                            measured: Container[str]) -> dict[str, list[str]]:
+    """Tool id -> the acceptance-gated metrics that tool would have judged, and nobody did.
+
+    `evaluate` runs a tool's OWN gates over that tool's OWN payload, inside
+    `TaskAgent.post_process`, and there is no campaign-level gate list anywhere. So a stage
+    that does not run contributes no gates, `QCReport.verdict` stays at its `PASS` default
+    and `add` can only ever move it to FAIL - a gate on an absent metric does not fail, it
+    does not exist. In production, arm B's cycle 19 ran four of a declared six and scored
+    `qc=pass` with `ss_fraction`, `overall_confidence` and `ligand_confidence` absent, which
+    are exactly the bars the two dropped stages carried (backlog 108). `analysis.tiers`
+    already refuses that lineage and scores it tier 0; this is what lets `qc` agree with it.
+
+    Pass the specs of the stages that did NOT run. Three narrowings, each the difference
+    between a diagnostic and a nuisance:
+
+    - **Acceptance bars only.** `tier_of` demands every declared metric; this asks the
+      narrower question - a *gate* that never fired. A metric nothing gates costs a design
+      nothing, the same rule `_could_reach_the_front` applies to unconstrained objectives.
+    - **A metric already in `measured` is not reported**, whoever produced it. The claim is
+      that the bar was never faced, and a bar whose metric is present was faceable.
+    - **A metric in `metrics_when` is skipped**: conditional on a parameter, never promised
+      unconditionally, so its absence proves nothing - `boltz_predict`'s three affinity
+      figures are the case that field exists for. No spec shipped here rides an acceptance
+      gate on a conditional metric, so this guard costs nothing today and is here so it
+      cannot start lying later.
+    """
+    out: dict[str, list[str]] = {}
+    for spec in specs:
+        bars = [m for g in spec.qc_gates
+                if g.role == "acceptance" and (m := (g.params or {}).get("metric"))
+                and m not in measured and m not in spec.metrics_when]
+        if bars:
+            out[spec.id] = sorted(dict.fromkeys(bars))
+    return out
 
 
 @gate("output_present")

@@ -45,7 +45,7 @@ from ..core.decision import (
 )
 from ..core.pareto import Objective, feasible, pareto_front
 from ..core.provenance import ProvenanceLog
-from ..core.qc import QCVerdict
+from ..core.qc import GateOutcome, GateResult, QCVerdict
 from ..core.results import RunOutcome, RunState, RunStatus
 from ..core.session import CampaignStopped, SubmissionRejected
 from ..core.spec import (
@@ -63,6 +63,7 @@ from ..exec.ledger import JobLedger
 from ..exec.resources import thread_share, warn_if_the_environment_displaced_the_share
 from ..exec.stage import StageExecutor, command_slots
 from ..exec.task_ledger import TaskLedger
+from ..tools.gates import acceptance_bars_not_run
 from ..tools.registry import Registry
 from ..tools.view import view_of
 from .reviewer import StageReviewer
@@ -732,6 +733,26 @@ class CampaignExecutor:
             qc = results.qc_for(task_ids)
             if scrutiny.mark_suspect and qc.verdict is not QCVerdict.FAIL:
                 qc.mark_suspect("provisional composition pattern - not yet trusted")
+            # A gate whose metric was never produced does not FAIL - it does not exist, so
+            # a lineage that skipped stages scored `pass` on bars nothing had judged
+            # (backlog 108). Recorded as `NOT_RUN`, which `add` carries without touching the
+            # verdict or `integrity_ok`, so the trust ledger counts exactly what it did
+            # before; the verdict moves through `mark_suspect`, which is rankable and
+            # flagged. `analysis.tiers` already scores this lineage tier 0 - this is the
+            # half of the system that disagreed with it.
+            metrics = results.metrics_for(task_ids)
+            unjudged = self._acceptance_bars_not_run(
+                {graph.nodes[t].tool for t in task_ids}, metrics)
+            for tool, bars in sorted(unjudged.items()):
+                for m in bars:
+                    qc.add(GateResult(gate=f"metric_in_range[{m}]",
+                                      outcome=GateOutcome.NOT_RUN, role="acceptance",
+                                      observed=None, detail=f"{tool} not in this lineage"))
+            if unjudged:
+                qc.mark_suspect(
+                    "declared stages not in this lineage: "
+                    + ", ".join(f"{t} ({', '.join(bars)} never judged)"
+                                for t, bars in sorted(unjudged.items())))
             node.qc = qc
             # `DesignNode.artifacts` has existed since the first prototype and was
             # never populated, so there was no way to get from a node on the Pareto
@@ -744,7 +765,7 @@ class CampaignExecutor:
             # where it came from: `outranks` compares authority, so a later assay can
             # supersede an ML prediction only if the prediction says it is one.
             reporters = results.reporters_for(task_ids)
-            for k, v in results.metrics_for(task_ids).items():
+            for k, v in metrics.items():
                 tool = reporters.get(k, "")
                 node.properties[k] = Property(
                     name=k, value=v,
@@ -758,7 +779,12 @@ class CampaignExecutor:
             self._log("results", {"node": node.id, "cycle": turn,
                                   "run": decision_id, "lineage": lineage,
                                   "qc": qc.verdict.value, "failed_gates": qc.failed(),
-                                  "metrics": results.metrics_for(task_ids)})
+                                  # `failed()` reports FAIL rows only, and a bar that never
+                                  # ran is not one. Written here because this file is the
+                                  # evidence channel for how often the declared chain and
+                                  # the composed one disagree, which is 114's measurement.
+                                  **({"not_run": unjudged} if unjudged else {}),
+                                  "metrics": metrics})
         return made
 
     def _note_progress(self, rec: RunRecord) -> bool:
@@ -966,6 +992,28 @@ class CampaignExecutor:
         if not wanted:
             return []
         return sorted(wanted - self._producible_metrics(graph))
+
+    def _acceptance_bars_not_run(self, ran: set[str],
+                                 measured: dict[str, float]) -> dict[str, list[str]]:
+        """Bars the DECLARED chain carries that this lineage never faced. Backlog 108.
+
+        The third question in this group, and the one nothing asked: `_could_reach_the_front`
+        and `_objectives_without_a_producer` both read objectives, which prune and rank. An
+        acceptance GATE is neither - it is a bar a tool holds its own output to, declared in
+        that tool's spec and evaluated only by that tool's agent. A stage that never ran
+        therefore judges nothing, and its bars are not failed but absent.
+
+        The baseline is `self.spec.stages`, the campaign's declared chain, which is the same
+        baseline `_declared_stages_not_planned` compares a Stage against. No declared chain,
+        no claim: a campaign that declared none asked for no particular sequence, and
+        inferring one from whatever ran is how a diagnostic starts inventing its own
+        evidence. That the declared chain is the only baseline either check has, while three
+        objects carry a chain and the one a Specifier revises carries none, is backlog 114 -
+        deferred, and this method is its evidence rather than its answer.
+        """
+        if not (absent := [t for t in self.spec.stages if t not in ran]):
+            return {}
+        return acceptance_bars_not_run([self.reg.get(t) for t in absent], measured)
 
     def _apply_campaign_defaults(self, intent: ExperimentIntent) -> ExperimentIntent:
         """Fill in what the campaign declares and the policy did not ask about.
