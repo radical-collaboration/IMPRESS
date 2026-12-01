@@ -121,7 +121,7 @@ date:
 
 | shell | AmberTools | result | when |
 |---|---|---|---|
-| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **9 failed, 971 passed, 13 skipped**, 1 h 02 m 21 s · `-m slow`: **5 passed**, 10 m 38 s · plain `pytest tests -q`: **does not reliably complete** | 2026-12-01, backlog 108 · the **same 9 names** as `fefffe3`, and 955 → 971 is 16 tests added by backlog 105 and 108 |
+| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **3 failed, 981 passed, 13 skipped**, **2 m 24 s** (reproduced at 144.60 / 144.92 / 146.81 s) · plain `pytest tests -q`: **3 failed, 986 passed**, 12 m 54 s · `-m slow`: **5 passed**, 10 m 38 s | 2026-12-01, backlog 113 · **was 9 failed and 1 h 02 m 21 s until one `await`**: six failures and **3597.34 s** of that hour were a submission crashing before the engine existed, and the hour itself was one campaign's 3600 s `Idle` sleep waited out in full |
 | Delta login node | none; group K **skips** | **955 passed, 5 failed, 16 skipped**, ~2 m 35 s | 2026-11-29, `86c7301` |
 | Delta compute node, `delta_env_setup.sh` **sourced** | **26** | **955 passed, 11 failed, 10 skipped**, 10 m 48 s | job `24782240` |
 
@@ -146,12 +146,21 @@ confirms it. And
 AmberTools-26 difference (backlog 106) and **passes under AT22 on the laptop**, which is how that
 was established.
 
-**On the laptop only, and not yet understood** (backlog 113): `test_http_adapter` ×2 and
-`test_remote_session` ×3 fail in **10 s** with a clean tree, and
-`test_campaign.py::test_a_truncated_chain_does_not_count_toward_stagnation` **stalls** — one run
-sat 51 minutes on 50 s of CPU in `ep_poll` with 16 of 18 threads in `futex_do_wait`, while the
-same test passed in another run of the same commit. **The process catches `SIGTERM` and ignores
-it**, so `timeout` reports 124 and the run carries on: use `timeout -s KILL`.
+**The laptop had six failures of its own and they are gone, from one `await`** (backlog
+113). `test_http_adapter` ×2, `test_remote_session` ×3 and
+`test_campaign::test_control_plane_drives_runs_by_id` all came from `CampaignExecutor.submit` not
+awaiting `_started` — the readiness event backlog **89** added for exactly this and wired into
+`submit_stage` alone, so an `ExperimentIntent` over the control plane still met
+`dispatcher is None`. **89's note that the concurrent backend starts too fast to reach that
+window is false on a loaded machine**: these three hit it every run at `workers: 3`.
+
+**What is still open on the laptop** is the stall:
+`test_campaign.py::test_a_truncated_chain_does_not_count_toward_stagnation` once sat 51 minutes on
+50 s of CPU in `ep_poll` with 16 of 18 threads in `futex_do_wait`, while passing in another run of
+the same commit. It has **not** recurred in the four runs since the fix, and four clean runs do
+not retire a non-deterministic symptom. **The process catches `SIGTERM` and ignores it**, so
+`timeout` reports 124 while the run carries on: use `timeout -s KILL`, and read the dot count
+rather than the exit code.
 
 ### Environment
 

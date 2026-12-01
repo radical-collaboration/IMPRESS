@@ -34,6 +34,7 @@ from impress_a.compose.validate import SiteCaps
 from impress_a.control.http import ControlPlaneClient, ControlPlaneServer
 from impress_a.control.plane import InProcessControlPlane
 from impress_a.control.session import RemoteSession
+from impress_a.core.decision import ExperimentIntent
 from impress_a.core.session import CampaignStopped, SubmissionRejected
 from impress_a.core.spec import Stage, TaskMapping
 from impress_a.core.goal import Goal
@@ -128,6 +129,57 @@ async def test_a_submission_arriving_before_the_engine_waits_for_it(reg, tmp_pat
         ex.request_stop("test over")
         with contextlib.suppress(Exception):
             await asyncio.wait_for(run, timeout=60)
+
+
+async def test_an_intent_arriving_before_the_engine_waits_for_it_too(reg, tmp_path):
+    """The twin of the test above, on the OTHER admission path - backlog 113.
+
+    Backlog 89 added `_started` and wired it into `submit_stage`. `submit` never awaited it,
+    so an `ExperimentIntent` over the plane still reached `_dispatch` and raised
+    `AttributeError: 'NoneType' object has no attribute 'submit'` on a `dispatcher` that did
+    not exist yet. **89's reading that the concurrent backend starts too fast to reach the
+    window is not true on a loaded machine**: three tests in this suite hit it every run on a
+    laptop, against `workers: 3`, which is how it was found.
+
+    No sleep is used to make the window small. The intent is submitted while `dispatcher` is
+    provably None and `_started` provably unset, which is the whole of the race.
+    """
+    spec = _spec("early-intent", tmp_path)
+    mgr = CampaignManager(spec, _Idle(), reg)
+    ex = mgr.executor
+    assert ex.dispatcher is None and not ex._started.is_set()
+
+    early = asyncio.create_task(ex.submit(ExperimentIntent(goal="g", stages=CHAIN, replicas=1)))
+    await asyncio.sleep(0.05)
+    assert not early.done(), "the submission must WAIT for the engine, not crash on it"
+    assert ex._inflight == {}, "nothing may be booked before the engine exists"
+
+    run = asyncio.create_task(mgr.run())
+    try:
+        run_id = await asyncio.wait_for(early, timeout=60)
+        assert run_id, "an intent admitted after the wait comes back with its id"
+        assert ex._started.is_set()
+    finally:
+        ex.request_stop("test over")
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(run, timeout=60)
+
+
+async def test_a_stopped_campaign_refuses_rather_than_waiting_for_an_engine(reg, tmp_path):
+    """The `_halt` check stays AHEAD of the readiness wait, and that ordering is the test.
+
+    A campaign that has stopped will never build a dispatcher, so a submission that waited on
+    `_started` would wait forever - the readiness wait turning a loud refusal into a hang,
+    which is the trade 89 refused at the pump for the same reason.
+    """
+    spec = _spec("stopped", tmp_path)
+    ex = CampaignManager(spec, _Idle(), reg).executor
+    ex.request_stop("over before it began")
+    assert not ex._started.is_set()
+
+    with pytest.raises(CampaignStopped):
+        await asyncio.wait_for(
+            ex.submit(ExperimentIntent(goal="g", stages=CHAIN, replicas=1)), timeout=5)
 
 
 async def test_a_backend_that_refuses_a_graph_leaves_nothing_in_flight(reg, tmp_path):

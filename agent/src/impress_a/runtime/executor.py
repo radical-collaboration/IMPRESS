@@ -1319,6 +1319,13 @@ class CampaignExecutor:
         self.touch()
         if self._halt.is_set():
             raise CampaignStopped(self._stop_reason or "campaign has ended")
+        # For the reason `submit_stage` gives, and backlog 89 found on hardware: an engine
+        # that does not exist yet is a different thing from one that is paused. 89 added
+        # `_started` for exactly this and wired it into the Stage path only, so the intent
+        # path kept meeting `dispatcher is None` at `_dispatch` - which is three of the nine
+        # laptop failures on backlog 113, and 89's reading that the concurrent backend starts
+        # too fast to reach the window is simply not true on a loaded machine.
+        await self._started.wait()
         await self._await_resume()
         if self.spec.max_runs and self.run_seq >= self.spec.max_runs:
             self.request_stop(f"max_runs={self.spec.max_runs} reached")

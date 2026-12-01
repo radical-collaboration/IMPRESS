@@ -286,6 +286,29 @@ class ControlPlaneServer:
         raise KeyError(req.path)
 
 
+def _answer_or_fault(call: str, response: Any) -> dict[str, Any]:
+    """The body, unless the server faulted - in which case raise rather than return it.
+
+    Synchronous admission has two legitimate answers and they are both bodies: accepted with
+    an id (202), and refused with a gate and a reason (409). A **500 is neither**, and handing
+    one back as a dict is how `AttributeError: 'NoneType' object has no attribute 'submit'`
+    reached a caller as `KeyError: 'run_id'` three lines later and cost backlog 113 an hour of
+    looking in the wrong place. 4xx passes through untouched: those are the plane's own
+    answers and a caller is meant to read them.
+
+    `infer` raises on >= 400 and `record_reasoning` returns a structured reason; this is the
+    third case - the answers are structured, the faults are not.
+    """
+    if response.status_code >= 500:
+        try:
+            detail = response.json().get("error", "")
+        except Exception:                                   # noqa: BLE001 - a fault's body
+            detail = (response.text or "")[:200]
+        raise RuntimeError(f"{call}: the control plane faulted "
+                           f"({response.status_code}): {detail}")
+    return dict(response.json())
+
+
 class ControlPlaneClient:
     """A `CampaignControlPlane` that happens to live at the other end of a socket.
 
@@ -373,8 +396,9 @@ class ControlPlaneClient:
     # -- runs ---------------------------------------------------------------
     async def submit_stage(self, campaign_id: str,
                            stage: dict[str, Any]) -> dict[str, Any]:
-        return (await self._c.post(f"/campaigns/{campaign_id}/stages",
-                                   json=stage)).json()
+        return _answer_or_fault(
+            "submit_stage",
+            await self._c.post(f"/campaigns/{campaign_id}/stages", json=stage))
 
     async def publish_spec(self, campaign_id: str,
                            payload: dict[str, Any]) -> dict[str, Any]:
@@ -383,8 +407,9 @@ class ControlPlaneClient:
 
     async def submit_run(self, campaign_id: str,
                          intent: dict[str, Any]) -> dict[str, Any]:
-        return (await self._c.post(f"/campaigns/{campaign_id}/runs",
-                                   json=intent)).json()
+        return _answer_or_fault(
+            "submit_run",
+            await self._c.post(f"/campaigns/{campaign_id}/runs", json=intent))
 
     async def list_runs(self, campaign_id: str,
                         state: str | None = None) -> list[dict[str, Any]]:
