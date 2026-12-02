@@ -314,6 +314,14 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
                           ("liganchor_propose", "n_engaged_atoms"),
                           ("rfd3_steered_design", "ss_fraction"),
                           ("rfd3_steered_design", "n_resamples"),
+                          # E3's single-pass generator, at `rfd3_design`'s OWN number and for
+                          # the reason just given about two arms: `asd-smb-delta.yaml` and
+                          # `delta-small-molecule.yaml` are meant to be read against each
+                          # other, and an arm with a different acceptance bar is a different
+                          # population (EI.31). Its `conditioning_applied` gate is deliberately
+                          # NOT here: a lost instruction is a broken wiring, so it is integrity
+                          # and the pattern's trust takes the hit (decision 0013).
+                          ("rfd3_anchored_design", "ss_fraction"),
                           ("fastrelax", "total_score"),
                           ("fastrelax", "fa_rep"),
                           ("fastrelax", "interaction_energy"),

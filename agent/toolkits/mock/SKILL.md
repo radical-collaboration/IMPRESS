@@ -72,10 +72,19 @@ catch a dispatcher that keyed inputs positionally - a node with two typed inputs
 composition and mis-wires at runtime, silently, because a positional scan returns whichever
 dependency comes first. Use it whenever a test needs a real branch rather than a chain.
 
-The ASD design chain, stage for stage as the real one will be:
+The ASD design chain, stage for stage as the real one will be, in its two generator variants:
 
-    mock_liganchor_propose -> mock_rfd3_steered_design -> mock_preorg_score ->
+    mock_liganchor_propose -> mock_rfd3_anchored_design -> mock_preorg_score ->
     mock_affdelta_score
+
+    mock_liganchor_propose -> mock_rfd3_steered_design  -> mock_preorg_score ->
+    mock_affdelta_score
+
+**The two differ in that one stage and nothing else**, which is what makes them an arm pair
+(EI.31). `mock_rfd3_anchored_design` is the single pass: it renders the spec through the real
+renderer and draws a backbone, reporting the seven provenance counts and no FK metric, because
+one pass has no population to resample. `mock_rfd3_steered_design` wraps that same rendering in
+the real Tier-1 loop.
 
 `mock_liganchor_propose` is Model A: a ligand graph becomes the sampler's anchoring
 instruction. The `AnchorSpec` it emits declares the **classifier-free-guidance** channel

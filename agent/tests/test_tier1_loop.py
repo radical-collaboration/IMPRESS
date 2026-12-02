@@ -1171,3 +1171,211 @@ def test_the_twin_renders_the_target_through_the_real_renderer():
     qc = impress_gates.evaluate(_spec(MOCK, "mock_rfd3_steered_design"), out)
     assert not [g for g in qc.gates if g.outcome is GateOutcome.FAIL], [
         g.gate for g in qc.gates if g.outcome is GateOutcome.FAIL]
+
+
+# ---------------------------------------------------------------------------
+# rfd3_anchored_design -- the single pass (E3)
+# ---------------------------------------------------------------------------
+#
+# **What makes this tool worth its own section is what it does NOT do.** It is the steered
+# tool's rendering with the FK loop removed, so almost everything above already covers the
+# interesting half; what is new, and what these pin, is the three places the two tools must
+# differ by exactly one thing each: `partial_t` is `None` so `length` survives, no FK metric is
+# reported because one pass has no population, and the container invocation is literally the
+# control arm's (`tests/test_real_toolkits.py` holds that one, because that is where `run_cmd`
+# is faked).
+
+ANCHORED = "rfd3_anchored_design"
+MOCK_ANCHORED = "mock_rfd3_anchored_design"
+
+
+def _anchored_req(tool: str, anchor: dict, **params):
+    return TaskRequest(tool=tool,
+                       params={"input_spec_path": str(ALR_JSON), **params},
+                       inputs=_upstream(anchor),
+                       input_ports={"anchor_spec": "anchor_spec"}, node_id="n1")
+
+
+@needs_alr
+def test_the_anchored_tool_keeps_length_where_the_steered_one_drops_it():
+    """Criterion 4, and the one decision in this episode that went against a written note.
+
+    Backlog C8 records RFD3 rejecting `partial.input` together with `length`, measured in a
+    SIBLING example (job 21928556). This project's own evidence says the opposite: production
+    ran `rfd3_design` on this very file, which carries both, for 912 draws across job array
+    24782594 without one such failure. The anchored arm must differ from that control arm in
+    ONE thing -- the anchor -- so it renders at `partial_t=None` and `length` survives.
+
+    The assertion is deliberately made against the STEERED render in the same test: if C8 is
+    ever settled the other way, this is the line that has to be argued with rather than a
+    constant someone edits.
+    """
+    kept, kept_counts = rs.render_input_spec(_template(), _anchor(), partial_t=None)
+    dropped, dropped_counts = rs.render_input_spec(_template(), _anchor(), partial_t=0.4)
+    assert kept["partial"]["length"] == "70-170"
+    assert "length" not in dropped["partial"]
+    assert (kept_counts["length_dropped"], dropped_counts["length_dropped"]) == (0, 1)
+
+
+@needs_alr
+def test_the_anchored_tool_refuses_an_unwired_anchor_by_name_in_tool_and_twin():
+    """Without the anchor this tool is `rfd3_design` with a longer name, and it says so.
+
+    `compose/validate.py:79`-`:81` is a literal `pass` for an unsatisfied required input on a
+    node with no dependencies, so a graph that forgot the edge composes cleanly -- the agent is
+    the only thing that can refuse it.
+    """
+    for cls, toolkit, tool in (
+        (rs.RFD3AnchoredDesignAgent, DESIGN, ANCHORED),
+        (mock_asd.MockRFD3AnchoredDesignAgent, MOCK, MOCK_ANCHORED),
+    ):
+        agent = cls(spec=_spec(toolkit, tool))
+        req = TaskRequest(tool=tool, params={"input_spec_path": str(ALR_JSON)}, node_id="n1")
+        with pytest.raises(rs.SteeringRefused, match="anchor_spec"):
+            asyncio.run(agent.run(req, agent.parameterize(req)))
+
+
+@needs_alr
+def test_the_anchored_tool_refuses_an_empty_input_spec_path_in_tool_and_twin():
+    """Target identity is campaign-supplied: RFD3 has no guidance CLI override, so WHICH file
+    this points at is the only thing that selects guided from unguided."""
+    for cls, toolkit, tool in (
+        (rs.RFD3AnchoredDesignAgent, DESIGN, ANCHORED),
+        (mock_asd.MockRFD3AnchoredDesignAgent, MOCK, MOCK_ANCHORED),
+    ):
+        agent = cls(spec=_spec(toolkit, tool))
+        req = TaskRequest(tool=tool, params={"input_spec_path": ""},
+                          inputs=_upstream(_anchor()),
+                          input_ports={"anchor_spec": "anchor_spec"}, node_id="n1")
+        with pytest.raises(rs.SteeringRefused, match="input_spec_path"):
+            asyncio.run(agent.run(req, agent.parameterize(req)))
+
+
+@needs_alr
+def test_the_anchored_tool_refuses_zero_conditioning_before_it_looks_for_the_container(
+        monkeypatch):
+    """The ordering IS the point, not the refusal.
+
+    A run that conditioned on nothing completes and reports success -- M0's measured failure
+    (items 26, 29) -- and the check costs nothing, so it has to fire before the GPU is reached.
+    `$FOUNDRY_SIF_PATH` is SET here deliberately: if the conditioning check came second, this
+    test would get a container error instead, which is the regression it exists to catch.
+    """
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    agent = rs.RFD3AnchoredDesignAgent(spec=_spec(DESIGN, ANCHORED))
+    anchor = dict(_anchor())
+    anchor["engaged_atoms"] = []
+    anchor["cfg_features"] = {k: {} for k in anchor.get("cfg_features", {})}
+    req = _anchored_req(ANCHORED, anchor)
+    with pytest.raises(rs.SteeringRefused) as exc:
+        asyncio.run(agent.run(req, agent.parameterize(req)))
+    assert "unconditioned" in str(exc.value) or "burial" in str(exc.value)
+
+
+@needs_alr
+def test_the_anchored_tool_names_the_twin_when_there_is_no_container(monkeypatch):
+    """The same courtesy the steered tool extends, pointing at the right twin -- and it reports
+    what DID work, so an off-cluster run is a rendering check rather than a dead end.
+
+    **`$FOUNDRY_SIF_PATH` is cleared explicitly rather than assumed absent**, and the first
+    version of this test did assume it: `delta_env_setup.sh` SETS that variable, so on a Delta
+    compute node the agent went on to the container and the test failed for the environment
+    rather than the code. The neighbouring steered test
+    (`test_the_real_agent_renders_before_it_refuses_so_the_message_is_useful`) has the same
+    assumption and the same failure, which is a pre-existing finding this one must not join.
+    """
+    monkeypatch.delenv("FOUNDRY_SIF_PATH", raising=False)
+    agent = rs.RFD3AnchoredDesignAgent(spec=_spec(DESIGN, ANCHORED))
+    with pytest.raises(rs.SteeringRefused) as exc:
+        asyncio.run(agent.run(_anchored_req(ANCHORED, _anchor()),
+                              agent.parameterize(_anchored_req(ANCHORED, _anchor()))))
+    message = str(exc.value)
+    assert "FOUNDRY_SIF_PATH" in message
+    assert MOCK_ANCHORED in message
+    assert "atoms conditioned" in message
+
+
+@needs_targets
+def test_the_anchored_twin_reports_the_tools_own_provenance_counts():
+    """The twin renders through the REAL renderer, so these are the tool's numbers.
+
+    Index 1 is the three-level target, which is the only fixture that exercises
+    `burial_levels_written` and `partial_folded` as anything but zero.
+    """
+    agent = mock_asd.MockRFD3AnchoredDesignAgent(spec=_spec(MOCK, MOCK_ANCHORED))
+    req = _anchored_req(MOCK_ANCHORED, _target_anchor(1))
+    out = asyncio.run(agent.run(req, agent.parameterize(req)))
+    metrics = out["metrics"]
+    assert metrics["burial_levels_written"] == 30.0
+    assert metrics["template_atoms_known"] == 30.0
+    assert metrics["conditioning_applied"] == 6.0
+    assert metrics["partial_folded"] == 0.0
+    # The whole point of this tool's `partial_t`: the control arm's template keeps its length.
+    assert metrics["length_dropped"] == 0.0
+    assert set(rs.ANCHORED_PROVENANCE_METRICS) <= set(metrics)
+    qc = impress_gates.evaluate(_spec(MOCK, MOCK_ANCHORED), out)
+    assert not [g for g in qc.gates if g.outcome is GateOutcome.FAIL], [
+        g.gate for g in qc.gates if g.outcome is GateOutcome.FAIL]
+
+
+@needs_targets
+def test_the_anchored_twin_renders_what_the_tool_would_hand_the_container():
+    """Atom for atom. The twin carries the rendered spec so this can be asserted without
+    re-rendering it, which would only prove the renderer agrees with itself."""
+    agent = mock_asd.MockRFD3AnchoredDesignAgent(spec=_spec(MOCK, MOCK_ANCHORED))
+    req = _anchored_req(MOCK_ANCHORED, _target_anchor(1))
+    rendered = asyncio.run(agent.run(req, agent.parameterize(req)))["rendered_input_spec"]
+    expected, _ = rs.render_input_spec(_template(), _target_anchor(1), partial_t=None, tier=1)
+    assert _lists(rendered["partial"]) == _lists(expected["partial"])
+    assert rendered["partial"].get("extra", {}).get("itgt", {}).get("selection_uid"), (
+        "the target's identity has to survive into the file RFD3 is given, or a corpus row "
+        "cannot be matched to the manifest entry it came from"
+    )
+
+
+def test_the_anchored_tool_declares_no_fk_parameter_and_no_fk_metric():
+    """One pass has no population, so reporting `ess_mean` would let a laptop campaign satisfy
+    a steering objective the real tool cannot produce. `partial_t` is excluded for a second
+    reason: it is what decides whether `length` survives, and that is the one thing this arm
+    must not differ from the control arm on."""
+    fk_names = {"ess_mean", "n_resamples", "reward_terminal", "particle_diversity"}
+    fk_params = {"partial_t", "n_particles", "n_restarts", "fk_potential", "fk_tau",
+                 "ess_collapse_threshold", "tier"}
+    for toolkit, tool in ((DESIGN, ANCHORED), (MOCK, MOCK_ANCHORED)):
+        spec = _spec(toolkit, tool)
+        assert not fk_names & set(spec.metrics), tool
+        assert not fk_params & set(spec.parameters), tool
+
+
+def test_the_anchored_twin_diverges_from_its_tool_only_on_the_pattern_and_the_device():
+    """The same single divergence the steered pair is held to, pinned for this pair too."""
+    real, twin = _spec(DESIGN, ANCHORED), _spec(MOCK, MOCK_ANCHORED)
+    assert (real.pattern.value, real.resources.gpus) == ("P1", 1)
+    assert (twin.pattern.value, twin.resources.gpus) == ("P2", 0)
+    assert set(real.parameters) <= set(twin.parameters), (
+        f"the twin is missing {sorted(set(real.parameters) - set(twin.parameters))}")
+    assert set(real.inputs) == set(twin.inputs)
+    assert set(real.outputs) == set(twin.outputs)
+    assert set(real.metrics) <= set(twin.metrics)
+    assert twin.toolkit == "mock" and twin.id != real.id
+
+
+def test_the_anchored_tool_carries_the_control_arms_own_floors():
+    """EI.31: an arm refused by a floor the other arm does not have is not a comparison.
+
+    The acceptance bar, the integrity floor and the walltime are `rfd3_design`'s, and the
+    `conditioning_applied` integrity gate is the ONE addition -- which the control arm cannot
+    have, because it has no anchor to lose.
+    """
+    control = _spec(REPO / "toolkits" / "rfd3", "rfd3_design")
+    anchored = _spec(DESIGN, ANCHORED)
+    assert anchored.resources.walltime_s == control.resources.walltime_s
+    assert anchored.cost_model.cost == control.cost_model.cost
+
+    def bars(spec):
+        return {g.params["metric"]: (g.role, g.params.get("min"))
+                for g in spec.qc_gates if g.id == "metric_in_range"}
+
+    assert bars(control)["ss_fraction"] == bars(anchored)["ss_fraction"]
+    assert set(bars(anchored)) - set(bars(control)) == {"conditioning_applied"}
+    assert bars(anchored)["conditioning_applied"][1] == 1

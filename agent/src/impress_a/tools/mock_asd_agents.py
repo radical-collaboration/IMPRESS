@@ -367,6 +367,82 @@ class MockAffDeltaScoreAgent(_MockScoreAgent):
         return {"dg_corrected": dg}, {"dg_corrected": sigma}
 
 
+class MockRFD3AnchoredDesignAgent(TaskAgent):
+    """Twin of `rfd3_anchored_design`: the REAL rendering, a drawn backbone.
+
+    **The real tool's off-cluster half IS the rendering**, so that half is not faked:
+    `render_input_spec` runs here exactly as it does in the tool, at `partial_t=None` and
+    `tier=1`, and the seven provenance counts this twin reports are therefore the tool's own
+    numbers rather than a stand-in for them. What is faked is the one thing that needs a GPU
+    inside the Foundry container -- the denoising pass -- whose output quality is drawn from
+    `mock_rfd3_design`'s calibration through `mock_backbone_metrics`.
+
+    **It reports no FK metrics, and that is the point.** `ess_mean`, `n_resamples`,
+    `reward_terminal` and `particle_diversity` describe a population being resampled; this tool
+    makes one pass and has no population. A twin that reported them would let a laptop campaign
+    satisfy a steering objective the real tool cannot produce -- this project's recurring
+    failure class, not a convenience.
+    """
+
+    async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
+        import json  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+
+        from .asteer_design_agents import (  # noqa: PLC0415
+            ANCHORED_PROVENANCE_METRICS,
+            SteeringRefused,
+            anchor_from,
+            render_input_spec,
+        )
+
+        anchor = anchor_from(req)
+        if not anchor:
+            raise SteeringRefused(
+                f"{self.spec.id}: the `anchor_spec` input is unwired or empty, and nothing "
+                "upstream checks it (compose/validate.py:79-:81). It comes from "
+                "liganchor_propose, and without it this is `mock_rfd3_design`."
+            )
+        template_path = str(params.get("input_spec_path") or "").strip()
+        if not template_path:
+            raise SteeringRefused(
+                f"{self.spec.id}: no `input_spec_path`. Guided versus unguided is selected by "
+                "WHICH file this points at, so it is target identity and must be supplied "
+                "even on a laptop -- the rendering is real code here."
+            )
+        spec, counts = render_input_spec(
+            json.loads(Path(template_path).read_text()), anchor,
+            # The TOOL's values, not this twin's own defaults: `partial_t=None` keeps `length`,
+            # and one pass is tier 1 by construction.
+            partial_t=None,
+            buried_threshold=float(params.get("buried_threshold", 0.3)),
+            emit_cfg_features=bool(params.get("emit_cfg_features", False)),
+            tier=1,
+            emit_partial_burial=bool(params.get("emit_partial_burial", True)),
+        )
+        if counts["conditioning_applied"] < 1:
+            # The tool's third refusal, at the same place in the sequence: before anything is
+            # billed, because a run that conditioned on nothing reports success (items 26, 29).
+            raise SteeringRefused(
+                f"{self.spec.id}: {counts['conditioning_requested']} atoms were requested and "
+                "none reached the input spec, so this run would diffuse unconditioned while "
+                "reporting success."
+            )
+
+        r = _rng((self.spec.id, sorted(params.items()), req.node_id))
+        n = int(params.get("num_designs", 1))
+        metrics = {name: float(counts[name]) for name in ANCHORED_PROVENANCE_METRICS}
+        metrics.update(mock_backbone_metrics(r, float(params.get("difficulty", 0.25)), n))
+        return {
+            "result": self.spec.id,
+            "count": n,
+            "outputs": {"backbone": f"anchored[{n}d]"},
+            "metrics": metrics,
+            # Not a declared output port: carried so a test can assert the rendered spec
+            # without re-rendering it, as the steered twin does.
+            "rendered_input_spec": spec,
+        }
+
+
 class MockRFD3SteeredDesignAgent(TaskAgent):
     """Twin of `rfd3_steered_design`: the REAL Tier-1 loop, a fake denoiser and a fake scorer.
 

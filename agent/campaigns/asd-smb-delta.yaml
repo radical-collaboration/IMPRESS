@@ -1,0 +1,177 @@
+# THE ASD DESIGN CHAIN, ON REAL TOOLS. The counterpart `asd-smb-mock.yaml` has promised since
+# EI.5 and names in four places; it exists as of E3.
+#
+#   impress-a run campaigns/asd-smb-delta.yaml --model D
+#
+# It is also what `campaign_manager`'s design workflow is pointed at with `--design-spec`, which
+# is the whole reason it is written now: until it existed the outer loop could point at a mock
+# chain or at `delta-small-molecule.yaml`, and the second of those has NO anchor edge and no
+# surrogate client -- it is the control arm, not this.
+#
+# WHAT IT IS, IN ONE LINE. `liganchor_propose` emits Model A's anchor set for a NAMED interface
+# target; `rfd3_anchored_design` renders that anchor's burial partition into the committed
+# input spec and makes one RFD3 pass over the result; the five middle stages are upstream's own
+# bridge from a backbone to a scored complex; `preorg_score` asks Model B about the pocket.
+#
+# WHAT IT IS NOT. It is NOT steered: no FK, no particles, no resampling. The steered campaign
+# differs from this file in EXACTLY ONE STAGE -- `rfd3_steered_design` in place of
+# `rfd3_anchored_design` -- and that tool refuses until the Tier-1 CLI denoiser exists (backlog
+# 134). Keeping the two files one stage apart is EI.31's rule: an arm refused by a floor the
+# other arm does not have is not a comparison.
+#
+# TARGET: ALR, a sulfonated azo-dye ligand, from the original IMPRESS project's
+# small_molecule_binding example. **The ligand resname is the literal `A:R`, never `ALR`** --
+# RFD3 misresolves the bare three-letter code because `ALR` is an unrelated compound's CCD
+# entry, and the colon is a deliberate, verified workaround. `ALR` is correct everywhere the MD
+# build touches, and neither name may be normalised into the other.
+campaign_id: asd-smb-delta
+goal: "Design a small-molecule binder anchored on a named interface target, scored for pocket
+       preorganisation by Model B"
+
+backend: dragon
+backend_config: {}
+# The three timeouts are `delta-small-molecule.yaml`'s, for its measured reasons: rhapsody's
+# Dragon backend builds Batch() synchronously with no await points, so a stall there blocks the
+# event loop entirely until the walltime is spent; and `flow.shutdown()` has hung after the
+# science was done (job 22491438, ~64 GPU-hours spent on a teardown). Abandoning a stuck
+# teardown is safe -- results are already durable in provenance and the ledger.
+backend_startup_timeout_s: 600
+backend_startup_heartbeat_s: 30
+backend_shutdown_timeout_s: 300
+control_liveness_timeout_s: 120
+
+# Gate 6: refuse any graph containing a tool from the `mock` toolkit. A mock chain completes
+# `8/8 tasks ok` with plausible metrics on a GPU allocation and says nothing about the designs
+# being invented -- so a mock run on real hardware does not merely waste the allocation, it
+# produces numbers a reader would act on. A gate rather than the guard wrapper, because
+# `--no-guard` must not be able to switch off "is this real".
+tool_delivery: real
+
+max_cycles: 20
+stagnation_limit: 4
+site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
+budget:
+  gpu_hours: 40.0
+  cpu_hours: 200.0
+
+# EIGHT STAGES. The first two are this project's own; the middle five are upstream's bridge,
+# stage for stage as `delta-small-molecule.yaml` runs them; the last is Model B's client.
+#
+# BOLTZ IS LAST ON PURPOSE: an independent prediction AFTER the Rosetta physics gates, so
+# agreement between the two is the campaign's strongest signal. Running Rosetta on a Boltz
+# output inverts that logic (toolkits/boltz/SKILL.md).
+#
+# AND THE MIDDLE IS NOT ABBREVIATED. Dropping `fastrelax` or `filter_shape` "because three
+# stages look like enough bridge" was measured on the mock chain and emptied the front:
+# `filter_shape` is what reports `shape_complementarity`, which `boltz_predict` inherits, so a
+# chain shortened for convenience changes a QUALITY METRIC and not just the runtime.
+#
+# `affdelta_score` IS DELIBERATELY ABSENT, and this is the one place this chain is shorter than
+# the mock one. `_ScoreAgent` raises `StreamUnavailable` rather than scoring against the wrong
+# model; Model C trains on `dg_corrected`, whose only source is the ABFE labeler, which is
+# unimplemented (backlog 132) -- so C is never promoted and including this stage would fail
+# every chain. It is added the day `abfe_label` can produce a label, not before.
+stages: [liganchor_propose, rfd3_anchored_design,
+         ligandmpnn_design, packmin, fastrelax, filter_shape, boltz_predict,
+         preorg_score]
+
+params:
+  liganchor_propose:
+    ligand_params_path: "data/alr/ALR.params"
+    # A CEILING, not a target: a ligand may have fewer donors and acceptors than this, and on
+    # `ALR.params` it has exactly ten.
+    max_anchor_atoms: 6
+    # THE INTERFACE TARGET, NAMED (backlog 123). Without these two the anchor is derived from
+    # the ligand alone and is identical for every design in every campaign -- which is the
+    # state the production run measured: 432 design inputs carrying ONE partition of `A:R`.
+    #
+    # Ends in `_path`, so impress-a resolves it against THIS FILE'S directory, exactly as it
+    # does `input_spec_path` (`cli/__init__.py:64`). Writing `campaigns/data/...` here produces
+    # `campaigns/campaigns/data/...`, which is backlog item 41 and cost four runs once.
+    #
+    # Index 0 is `alr_fixture_as_published`, whose partition IS the committed template's: 14
+    # buried, 0 partial, 16 exposed, reproduced from `ALR_binder_design.json`'s own two lists.
+    # The first real run therefore renders the lists the control arm already ran, through the
+    # target path rather than the placeholder -- **the wiring moves and the conditioning does
+    # not**, which is what makes the first run readable against production's 912 draws. Index 1
+    # is the three-level case (8 / 6 / 16) and is the first thing to vary once that holds.
+    interface_target_path: "data/alr/alr_targets.json"
+    target_index: 0
+
+  rfd3_anchored_design:
+    # Target identity. RFD3 has no scaffold or guidance CLI override -- guided versus unguided
+    # is selected entirely by WHICH file this points at. This tool RENDERS this file rather
+    # than handing it over: the anchor's partition replaces the template's `select_buried` /
+    # `select_exposed`, and the render is written into the task workdir. The committed file is
+    # never edited, and a test asserts that.
+    input_spec_path: "data/alr/ALR_binder_design.json"
+    # `delta-small-molecule.yaml`'s two, unchanged, because the invocation is the same one:
+    # `rfd3_invoke` is shared and a divergence here would be a divergence in the container
+    # call. `num_designs` stays at 1 for the reason the control arm's does -- the adapter keeps
+    # `cif_models[0]`, so raising it pays N times for one design until backlog G2's sidecar
+    # metric NAMES are confirmed against a real out_dir.
+    num_designs: 1
+    diffusion_steps: 50
+    # `emit_partial_burial` is left at its default of TRUE and the default is the decision
+    # (backlog 123, the user's, 2026-12-02). At `target_index: 0` there are no partially buried
+    # atoms to write, so this run cannot measure backlog 125 -- whether RFD3's `build()` keeps
+    # `select_partially_buried` -- and the first index-1 run is what does.
+
+  # --- upstream's bridge, exactly as the control arm runs it ------------------------------
+  ligandmpnn_design:
+    fixed_residues: "A16"
+  packmin:
+    ligand_params_path: "data/alr/ALR.params"
+  fastrelax:
+    ligand_params_path: "data/alr/ALR.params"
+  filter_shape:
+    ligand_params_path: "data/alr/ALR.params"
+  boltz_predict:
+    ligand_smiles: "COc1cc(S(=O)(=O)[O-])c(C)cc1/N=N/c1c(O)ccc2cc(S(=O)(=O)[O-])ccc12"
+
+  preorg_score:
+    # Carried into the CON-5 request so a score can be traced back to the campaign that asked
+    # for it -- which is the whole attribution story at M1, and the thing a shared stream makes
+    # necessary. `pocket_selection` is left empty: the whole pocket, because narrowing it is a
+    # scientific choice nobody has made.
+    design_campaign_id: "asd-smb-delta"
+
+# Breadth comes from REPLICAS -- N independent lineages, one DesignNode each -- not from each
+# tool's internal sampling, which the adapters discard all but the first of.
+#
+# `target_index` IS NOT A PER-REPLICA KNOB and must not become one. Particles conditioned on
+# different targets are not exchangeable, so putting them in one population would be target
+# selection wearing inference's clothes (backlog 121's FK determination, backlog 10). Two
+# targets means two campaigns, which is `itgt`'s own rule: one target per campaign.
+replicas: 4
+concurrency: 1
+
+# A STAGE WHOSE METRICS NO OBJECTIVE NAMES IS NEVER PLANNED, AND NOTHING SAYS SO. Measured
+# 2026-11-20 on the mock chain: appending two scoring stages with the objectives unchanged
+# submitted two tasks, reported `2/2 tasks ok`, `qc=pass` and `every spec objective satisfied`,
+# and ran neither new stage. That is backlog item 42, and it is why `induced_fit_risk` below is
+# load-bearing: it is the deepest metric in this chain, so naming it is what pulls every stage
+# up to `preorg_score` into the plan. Drop that one line and this silently becomes a two-stage
+# campaign that reports success.
+objectives:
+  # Model A's. `min: 2` matches the tool's own acceptance gate rather than undercutting it: a
+  # one-atom anchor set can never reach the front, so a looser bound would only mislead.
+  - {name: n_engaged_atoms,      direction: maximize, min: 2}
+  # DID MODEL A'S INSTRUCTION SURVIVE. `min: 1` is the same number the tool's integrity gate
+  # carries, and it is an objective as well as a gate because the failure it guards is silent:
+  # a run conditioned on nothing completes and reports success (M0, items 26, 29). Maximising
+  # it is honest -- more of the anchor reaching the spec is the thing being asked for.
+  - {name: conditioning_applied, direction: maximize, min: 1}
+  # Upstream's four, at `delta-small-molecule.yaml`'s own thresholds, copied rather than
+  # softened: a chain with easier bars than the control arm teaches the wrong thing about when
+  # a design passes, and these two campaigns are meant to be read against each other.
+  - {name: total_score,           direction: minimize}
+  - {name: shape_complementarity, direction: maximize, min: 0.55}
+  - {name: complex_plddt,         direction: maximize, min: 0.5}
+  - {name: ligand_iptm,           direction: maximize, min: 0.4}
+  # MODEL B'S, AND THE DEEPEST METRIC IN THE CHAIN. A penalty -- a pocket that must reorganise
+  # to bind -- so minimise. **No `min`/`max`, deliberately.** `induced_fit_risk` is a declared
+  # composite with a declared scale and no ground truth anywhere (decision L2), and it is what
+  # the outer loop promotes on (`campaign.yaml`'s `score_key`, backlog 112 -> 115). A bound
+  # here would be a number this project invented, used to stop a campaign.
+  - {name: induced_fit_risk,      direction: minimize}

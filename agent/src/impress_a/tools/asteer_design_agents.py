@@ -36,7 +36,7 @@ from asteer.contracts import FKConfig, PotentialKind
 from asteer.contracts.surrogate import SurrogateRequest, SurrogateResponse
 from asteer.fk_sampler import SAMPLER_KIND
 
-from ._subprocess import input_path
+from ._subprocess import input_path, workdir_for
 from .agent import TaskAgent, TaskRequest
 
 __all__ = [
@@ -1213,8 +1213,8 @@ class NoCandidateModels(RuntimeError):
 def candidate_models(work: Path) -> list[Path]:
     """The `.cif.gz` files in `work` that carry a sidecar `*_model_*.json`, sorted.
 
-    **The same discovery rule as `rfd3_design`, copied rather than imported, and the reason it
-    cannot be loosened is a measurement.** RFD3 writes its *trajectories* as `.cif.gz` too
+    **The discovery rule `rfd3_design` itself uses, and the reason it cannot be loosened is a
+    measurement.** RFD3 writes its *trajectories* as `.cif.gz` too
     (`*_denoised_model_*`, `*_noisy_model_*`), and `denoised` sorts BEFORE a design's own name —
     so `sorted(work.glob("*.cif.gz"))[0]` picked a multi-frame trajectory and handed it
     downstream as the backbone. Upstream measured that on job 22536706: a 5.7 MB `backbone_0.pdb`
@@ -1222,10 +1222,12 @@ def candidate_models(work: Path) -> list[Path]:
     computed on the stack. The sidecar is the discriminator: rfd3 writes one for every design and
     none for a trajectory.
 
-    It is copied and not imported because upstream's copy is eleven lines inline in
-    `RFD3DesignAgent.run` (`rfd3_agents.py:262`–`:271`) rather than a function. The citation is
-    the link; `_sidecar_metrics` and `secondary_structure_fraction`, which *are* functions, are
-    imported.
+    **This used to be a copy, and the import now runs the other way.** Until E3 the same eleven
+    lines sat inline in `RFD3DesignAgent.run`, and this function cited them by line number — a
+    citation that had gone stale by about sixty lines, which is the argument against the form.
+    `rfd3_agents.rfd3_invoke` now calls `backbone_metrics`, so there is one definition and two
+    callers; `_sidecar_metrics` is still imported *from* `rfd3_agents`, function-locally in
+    `backbone_metrics`, because that direction would otherwise be a module-scope cycle.
 
     A directory holding `.cif.gz` and no sidecar at all is **refused**, not guessed at — picking
     one would be a guess at which of them is a design.
@@ -1358,6 +1360,113 @@ class RFD3SteeredDesignAgent(TaskAgent):
             "inside the container is M2's. It refuses rather than returning particles, because "
             "this tool's output is what the entire steered arm is read from."
         )
+
+
+#: The renderer's provenance counts, in the order a record reports them. Every one is an edit
+#: this tool made to TARGET IDENTITY, or a statement about which source the target came from,
+#: so a run's own record has to carry it rather than a log line somewhere -- the rule
+#: `mock_tier1_metrics` states for the twin. `tier` is excluded for the same reason it is there:
+#: it is a parameter the campaign set, not something measured.
+ANCHORED_PROVENANCE_METRICS = (
+    "conditioning_requested",
+    "conditioning_applied",
+    "length_dropped",
+    "template_lists_overridden",
+    "burial_levels_written",
+    "partial_folded",
+    "template_atoms_known",
+)
+
+
+class RFD3AnchoredDesignAgent(TaskAgent):
+    """One RFD3 pass over a spec Model A's anchor was written into. No FK, no restarts.
+
+    **This is the generator the anchored chain has been missing**, and it is a composition
+    rather than new science: `render_input_spec` (pure, and since backlog 123 the `/2` verbatim
+    renderer) writes the target's partition into the campaign's template, and
+    `rfd3_agents.rfd3_invoke` -- the invocation that ran 912 production draws as job array
+    `24782594` -- runs the container over the result. Nothing here resamples; turning this into
+    the steered arm is backlog 134 and it is one function, not one campaign.
+
+    **`partial_t` is `None`, deliberately, so `length` survives.** The parameter's only effect in
+    the renderer is to drop `length` from the `partial` block, for the reason backlog C8 records:
+    RFD3's validator rejected `partial.input` together with `length` in a sibling example (job
+    `21928556`). This project's own evidence says the opposite -- production ran `rfd3_design` on
+    `ALR_binder_design.json`, which carries both, for 912 draws -- and matching production is
+    what keeps this arm ONE stage away from the control instead of two. The contradiction is a
+    finding, not a thing settled here.
+
+    **Four refusals, each by name**, and the third is why it is cheap to be careful: it fires
+    before the container is reached, so a run that would diffuse unconditioned costs nothing
+    rather than a GPU-hour and a success report (items 26, 29).
+    """
+
+    async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
+        import os  # noqa: PLC0415
+
+        from .rfd3_agents import rfd3_invoke  # noqa: PLC0415
+
+        anchor = anchor_from(req)
+        if not anchor:
+            raise SteeringRefused(
+                f"{self.spec.id}: the `anchor_spec` input is unwired or empty. It comes from "
+                "liganchor_propose, and `compose/validate.py:79`-`:81` is a literal `pass` for "
+                "an unsatisfied required input on a node with no dependencies -- so a graph "
+                "that forgot the edge composes cleanly and would diffuse unconditioned while "
+                "reporting success. Without it this tool is `rfd3_design` with a longer name."
+            )
+        template_path = str(params.get("input_spec_path") or "").strip()
+        if not template_path:
+            raise SteeringRefused(
+                f"{self.spec.id}: no `input_spec_path`. RFD3 has no scaffold or guidance CLI "
+                "override -- guided versus unguided is selected entirely by WHICH file this "
+                "points at -- so this is target identity and must be campaign-supplied."
+            )
+        template = json.loads(Path(template_path).read_text())
+        spec, counts = render_input_spec(
+            template, anchor,
+            # NOT a parameter, and not 0.4 either. See the class docstring: `partial_t`'s only
+            # effect here is dropping `length`, and the control arm keeps it.
+            partial_t=None,
+            buried_threshold=float(params.get("buried_threshold", 0.3)),
+            emit_cfg_features=bool(params.get("emit_cfg_features", False)),
+            tier=1,
+            emit_partial_burial=bool(params.get("emit_partial_burial", True)),
+        )
+        if counts["conditioning_applied"] < 1:
+            raise SteeringRefused(
+                f"{self.spec.id}: {counts['conditioning_requested']} atoms were requested and "
+                "none reached the input spec, so this run would diffuse unconditioned while "
+                "reporting success -- the failure M0 measured (items 26, 29)."
+            )
+        foundry = os.environ.get("FOUNDRY_SIF_PATH")
+        if not foundry:
+            raise SteeringRefused(
+                f"{self.spec.id}: $FOUNDRY_SIF_PATH is unset, so there is no RFD3 to drive. "
+                f"The input spec rendered cleanly ({counts['conditioning_applied']} of "
+                f"{counts['conditioning_requested']} atoms conditioned). Use "
+                "`mock_rfd3_anchored_design` for laptop runs -- it is `toolkit: mock`, so "
+                "`tool_delivery: real` refuses it."
+            )
+
+        # The RENDERED spec, not the campaign's template, is what the container is given -- and
+        # it is written beside the run rather than over the committed file, which is target
+        # identity and belongs to the repo.
+        work = workdir_for(req, "rfd3_anchored")
+        rendered = work / f"anchored_{Path(template_path).name}"
+        rendered.write_text(json.dumps(spec, indent=4))
+
+        out = await rfd3_invoke(
+            req, params, spec_path=str(rendered), image=foundry,
+            walltime_s=float(self.spec.resources.walltime_s),
+            workdir_tag="rfd3_anchored",
+            # The structures are still beside the TEMPLATE, not beside the render.
+            source_dir=Path(template_path).resolve().parent)
+        out.pop("work", None)
+        out["metrics"] = dict(out.get("metrics") or {}) | {
+            name: float(counts[name]) for name in ANCHORED_PROVENANCE_METRICS
+        }
+        return out
 
 
 def mock_tier1_metrics(run: Tier1Run, counts: dict[str, int]) -> dict[str, float]:

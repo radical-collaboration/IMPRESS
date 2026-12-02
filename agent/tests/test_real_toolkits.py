@@ -2383,3 +2383,210 @@ def test_every_adapter_refusal_in_the_package_is_exercised_by_one_of_the_above()
         f"{len(_REQUIRED_ENV) + len(_REQUIRED_PORT)} covered above: a refusal was added or "
         "removed without a case here. Add it to _REQUIRED_ENV or _REQUIRED_PORT."
     )
+
+
+# ---------------------------------------------------------------------------
+# rfd3_anchored_design -- one invocation, two callers (E3)
+# ---------------------------------------------------------------------------
+
+
+def _alr_anchor():
+    """Model A's artifact for this repo's own ligand, through the real builder."""
+    from impress_a.tools.asteer_design_agents import anchor_spec_from_params
+
+    params_file = pathlib.Path(__file__).resolve().parents[1] / "campaigns/data/alr/ALR.params"
+    if not params_file.exists():
+        pytest.skip("this repo's committed ALR params are missing")
+    return anchor_spec_from_params(params_file).as_artifact()
+
+
+async def test_the_anchored_tool_and_the_control_arm_build_the_same_container_call(
+        reg, monkeypatch, tmp_path):
+    """**The claim this episode is named for, and the only place it can be made.**
+
+    E3's whole argument is "one invocation, two callers": `rfd3_design` and
+    `rfd3_anchored_design` differ in WHICH spec they hand the container and in nothing else.
+    EI.31 is why that has to stay literally true rather than approximately -- the steered arm
+    was once refused by a floor the control arm did not have, and an arm comparison is readable
+    only when one thing differs. Two functions that agree today are not one thing.
+
+    So: run both, strip the two arguments that are allowed to differ (`inputs=`, `out_dir=`),
+    and require the rest of the argv to be identical token for token.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "campaigns" / "data"
+    data.mkdir(parents=True)
+    template = data / "ALR_binder_design.json"
+    template.write_text(json.dumps(json.loads(
+        (pathlib.Path(__file__).resolve().parents[1]
+         / "campaigns/data/alr/ALR_binder_design.json").read_text())))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    seen: list[list[str]] = []
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        seen.append(list(cmd))
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    shared = {"input_spec_path": str(template), "num_designs": 3, "diffusion_steps": 42,
+              "seed": 7}
+    anchor = _alr_anchor()
+    for tool, inputs, ports in (
+        ("rfd3_design", {}, {}),
+        ("rfd3_anchored_design",
+         {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+         {"anchor_spec": "anchor_spec"}),
+    ):
+        agent = reg.agent_for(tool)(reg.get(tool))
+        req = TaskRequest(tool=tool, node_id=f"r0001:r0_s0_{tool}",
+                          inputs=inputs, input_ports=ports)
+        params = agent.parameterize(TaskRequest(
+            tool=tool, node_id=req.node_id, params=dict(shared),
+            inputs=inputs, input_ports=ports))
+        await agent.run(req, params)
+
+    assert len(seen) == 2
+    def skeleton(cmd):
+        return [a for a in cmd
+                if not a.startswith(("inputs=", "out_dir=", "--bind"))
+                and not a.startswith(str(tmp_path))]
+
+    control, anchored = seen
+    assert skeleton(control) == skeleton(anchored), (
+        "the anchored arm must reach the container through the control arm's own invocation; "
+        "every Hydra override, the image and the apptainer flags are shared"
+    )
+    assert "diffusion_batch_size=3" in anchored and "seed=7" in anchored
+
+
+async def test_the_anchored_tool_resolves_its_scaffold_against_the_template_not_the_render(
+        reg, monkeypatch, tmp_path):
+    """**The defect this seam has and `rfd3_design` cannot.**
+
+    The anchored tool hands over a spec RENDERED into the task workdir, and the template's
+    `input` is relative to the TEMPLATE's folder. Resolving it against the render's own parent
+    -- which is what `_inputs_with_absolute_paths` does by default, correctly, for every other
+    caller -- would silently build an absolute path into a scratch directory holding no
+    structures, and the failure would surface from inside rfd3 as a missing file rather than as
+    anything about the move. The same mistake in the bind is IMPRESS 3c7c67d exactly: the
+    container sees nothing and every input JSON raises FileNotFoundError.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "campaigns" / "data" / "alr"
+    (data / "input_pdbs").mkdir(parents=True)
+    (data / "input_pdbs" / "scaffold-with-ALR.pdb").write_text("ATOM\n")
+    template = data / "ALR_binder_design.json"
+    template.write_text(json.dumps(json.loads(
+        (pathlib.Path(__file__).resolve().parents[1]
+         / "campaigns/data/alr/ALR_binder_design.json").read_text())))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.setenv("WORK_DIR", str(tmp_path / "nvme"))
+    (tmp_path / "nvme").mkdir()
+    monkeypatch.chdir(tmp_path / "nvme")
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        captured["cmd"] = list(cmd)
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    anchor = _alr_anchor()
+    wiring = {"inputs": {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+              "input_ports": {"anchor_spec": "anchor_spec"}}
+    agent = reg.agent_for("rfd3_anchored_design")(reg.get("rfd3_anchored_design"))
+    req = TaskRequest(tool="rfd3_anchored_design", node_id="r0001:r0_s0_anchored", **wiring)
+    params = agent.parameterize(TaskRequest(
+        tool="rfd3_anchored_design", node_id=req.node_id,
+        params={"input_spec_path": str(template)}, **wiring))
+    await agent.run(req, params)
+
+    cmd = captured["cmd"]
+    staged = next(a for a in cmd if a.startswith("inputs="))[len("inputs="):]
+    rendered = json.loads(pathlib.Path(staged).read_text())
+    scaffold = rendered["partial"]["input"]
+    assert scaffold == str(data / "input_pdbs" / "scaffold-with-ALR.pdb"), scaffold
+    assert pathlib.Path(scaffold).exists(), (
+        "resolved against the render's own folder, this path would not exist")
+
+    bound = {cmd[i + 1].split(":")[0] for i, a in enumerate(cmd) if a == "--bind"}
+    assert str(data.resolve()) in bound, "the structures' tree has to reach the container"
+
+    # The committed target identity is never edited: the render is a new file beside the run.
+    assert json.loads(template.read_text())["partial"]["input"] == \
+        "input_pdbs/scaffold-with-ALR.pdb"
+    assert pathlib.Path(staged).resolve() != template.resolve()
+
+
+async def test_the_anchored_tool_writes_the_anchor_into_the_spec_the_container_gets(
+        reg, monkeypatch, tmp_path):
+    """Rendering it is not enough: the rendered file is what has to reach `inputs=`.
+
+    `length` is asserted present on purpose -- this arm renders at `partial_t=None` so that it
+    differs from the control arm (912 production draws on this exact template) in the anchor
+    and nothing else. See the episode's decision 3 and backlog C8.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "data"
+    (data / "input_pdbs").mkdir(parents=True)
+    (data / "input_pdbs" / "scaffold-with-ALR.pdb").write_text("ATOM\n")
+    template = data / "ALR_binder_design.json"
+    source = json.loads((pathlib.Path(__file__).resolve().parents[1]
+                         / "campaigns/data/alr/ALR_binder_design.json").read_text())
+    template.write_text(json.dumps(source))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.chdir(tmp_path)
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        captured["cmd"] = list(cmd)
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    anchor = _alr_anchor()
+    wiring = {"inputs": {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+              "input_ports": {"anchor_spec": "anchor_spec"}}
+    agent = reg.agent_for("rfd3_anchored_design")(reg.get("rfd3_anchored_design"))
+    req = TaskRequest(tool="rfd3_anchored_design", node_id="r0001:r0_s0_anchored", **wiring)
+    params = agent.parameterize(TaskRequest(
+        tool="rfd3_anchored_design", node_id=req.node_id,
+        params={"input_spec_path": str(template)}, **wiring))
+    out = await agent.run(req, params)
+
+    staged = next(a for a in captured["cmd"]
+                  if a.startswith("inputs="))[len("inputs="):]
+    rendered = json.loads(pathlib.Path(staged).read_text())["partial"]
+    engaged = set(anchor["engaged_atoms"])
+    written = {n for key in ("select_buried", "select_exposed", "select_partially_buried")
+               for n in str((rendered.get(key) or {}).get("A:R") or "").split(",") if n}
+    assert engaged <= written, "Model A's instruction has to be IN the file rfd3 is handed"
+    assert rendered["length"] == "70-170", (
+        "`partial_t` is None here so `length` survives -- the control arm ran 912 draws on "
+        "this template with it (job array 24782594)")
+
+    # An out_dir with no models at all is the quiet `count: 0` the `output_present` gate
+    # catches, carried through the extraction unchanged.
+    assert out["count"] == 0
+    assert out["metrics"]["conditioning_applied"] == float(len(engaged))

@@ -1,0 +1,118 @@
+# ONE RFD3 PASS OVER THE SPEC MODEL A'S ANCHOR WAS WRITTEN INTO. No FK, no restarts, no
+# resampling -- a third tool, not a mode of either of the other two.
+#
+# WHY IT IS A SEPARATE TOOL AND NOT A FLAG ON `rfd3_design`. The anchor is an INPUT PORT here
+# and `rfd3_design` is a root with no inputs at all; a flag would mean a root that sometimes has
+# a dependency, which the composer cannot type-check. Keeping `rfd3_design` untouched is also
+# what keeps the unsteered control arm a control: EI.31's lesson is that an arm refused by a
+# floor the other arm does not have is not a comparison.
+#
+# WHAT IT IS FOR. Until this existed the anchored chain had every part but the one that runs:
+# `liganchor_propose` emits the anchor, `render_input_spec` writes the interface target's
+# partition into the input spec verbatim (backlog 123, IMPRESS c38ef3b), and `preorg_score` asks
+# Model B about the result -- but the only consumer of a rendered spec was
+# `rfd3_steered_design`, which refuses unconditionally because the Tier-1 CLI denoiser does not
+# exist (backlog 134). This tool is the single pass that needs no new container code.
+id: rfd3_anchored_design
+toolkit: asteer_design
+version: "0.1"
+# P1 and it means it: the denoiser runs on a GPU inside the Foundry container, exactly as
+# `rfd3_design`'s does, through the same invocation.
+pattern: P1
+entry: impress_a.tools.asteer_design_agents.RFD3AnchoredDesignAgent
+# `rfd3_design`'s 900s, NOT `rfd3_steered_design`'s 1800s. One pass is one pass; the steered
+# tool's doubled budget is for `(1 + n_restarts)` of them.
+resources: {gpus: 1, cores: 8, walltime_s: 900}
+gpu_portability: {cuda: proven, hip: unproven, sycl_xpu: unproven}
+inputs:
+  # Model A's anchor set, from `liganchor_propose`. `Parameterized`, per item 31's decision.
+  #
+  # NOTHING UPSTREAM CHECKS THAT THIS ARRIVED. `compose/validate.py:79`-`:81` is a literal
+  # `pass` for an unsatisfied required input on a node with no dependencies, so a graph that
+  # forgot the edge composes cleanly and would diffuse unconditioned while reporting success.
+  # The agent refuses instead -- without the anchor this tool is `rfd3_design` with a longer
+  # name, and saying so is cheaper than discovering it from a campaign's metrics.
+  anchor_spec: {type: Parameterized}
+outputs:
+  backbone: {type: Backbone}
+parameters:
+  # --- `rfd3_design`'s four, with the same meanings, because the same `rfd3_command` reads
+  # --- three of them. A divergence here would be a divergence in the invocation.
+  #
+  # Target identity, campaign-supplied. RFD3 has no scaffold or guidance CLI override --
+  # guided versus unguided is selected entirely by WHICH file this points at -- so this is
+  # never composer-tuned. This tool RENDERS that file rather than handing it over: the anchor's
+  # burial partition replaces the template's lists, and the render is written into the task
+  # workdir. The committed file is never edited.
+  input_spec_path: {type: str, default: "",
+                    trades: "which target and which diffusion mode; not a tunable"}
+  # STAYS AT 1 for the same reason `rfd3_design`'s does: the adapter keeps `cif_models[0]`, and
+  # selecting among several designs needs the sidecar's metric NAMES confirmed against a real
+  # out_dir (backlog G2's remaining half). Raising it pays N times for one design.
+  num_designs: {type: int, default: 1, min: 1, max: 64, trades: "coverage vs GPU-hours"}
+  diffusion_steps: {type: int, default: 50, min: 20, max: 200, trades: "quality vs wall-clock"}
+  seed: {type: int, default: null, min: 0, max: 2147483647,
+         trades: "per-lineage draw; replicas are only independent if this is honoured"}
+
+  # --- the renderer's three. `partial_t` is NOT among them, deliberately: see the agent.
+  #
+  # Above this RASA target an atom goes to `select_exposed`, at or below it to `select_buried`.
+  # **Read only for an `asteer.anchor_spec/1` anchor** -- the deterministic placeholder's float
+  # channel. A `/2` anchor carries `itgt`'s own three-way partition and is written verbatim,
+  # with no threshold anywhere near it (backlog 123).
+  buried_threshold: {type: float, default: 0.3, min: 0.0, max: 1.0,
+                     trades: "how much of Model A's anchor set is asked to be buried; /1 anchors
+                              only"}
+  # ON BY DEFAULT, matching `rfd3_steered_design`, and the asymmetry of the two risks is the
+  # reason: an UNKNOWN key meets `extra="forbid"` and is a loud parse error, while a DROPPED one
+  # conditions on less than it asked for. Folding `partial` away is a measured loss every time
+  # -- a generated target put 15 of 30 atoms there (backlog 121). Off folds `partial` into
+  # `select_exposed` (asking for LESS burial than the target wanted, the conservative direction)
+  # and reports the loss as `partial_folded`. Whether `build()` keeps the key is backlog 125,
+  # and THIS TOOL IS WHAT MEASURES IT: it is the first thing that will hand a `/2` render to a
+  # real container.
+  emit_partial_burial: {type: bool, default: true,
+                        trades: "`itgt`'s third burial level verbatim against a key whose
+                                 survival through RFD3's build() is unmeasured (backlog 125)"}
+  # OFF BY DEFAULT AND THAT IS THE POINT, same as the steered tool. The CFG trio's key spelling
+  # is unverified -- the source spec writes `active donor` with a space in two places and
+  # `active_donor` elsewhere -- and a wrong key is item 26 exactly: the run completes
+  # conditioned on nothing and reports success. The burial channel reaches RFD3 through
+  # `select_buried`/`select_exposed` instead, which are in the documented key list.
+  emit_cfg_features: {type: bool, default: false,
+                      trades: "the unverified CFG channel beside the verified burial one"}
+# The six `rfd3_design` reports, plus the SEVEN provenance counts the renderer returns.
+#
+# WHY THE COUNTS ARE METRICS AND NOT LOG LINES. Each is an edit this tool made to TARGET
+# IDENTITY, or a statement about which source the target came from. `conditioning_applied` is
+# the one that says Model A's instruction survived; `template_lists_overridden` says how many of
+# the committed file's hand-written lists were replaced; `partial_folded` says how many atoms
+# lost their burial level; `length_dropped` is 0 here and is reported anyway, because a zero
+# that is measured is different from a number nobody looked at. `tier` is excluded: it is a
+# parameter, not a measurement -- the same rule `mock_tier1_metrics` states.
+metrics: [ss_fraction, num_models, ca_deviation, ligand_clashes,
+          helix_fraction, sheet_fraction,
+          conditioning_requested, conditioning_applied, length_dropped,
+          template_lists_overridden, burial_levels_written, partial_folded,
+          template_atoms_known]
+qc_gates:
+  - {id: output_present, params: {key: result}}
+  # The integrity floor, `rfd3_design`'s: a design with no secondary structure is a noodle,
+  # whatever else it scores. Not a quality threshold.
+  - {id: has_secondary_structure, params: {min_ss_fraction: 0.3}}
+  - {id: metrics_reported, params: {metrics: [ss_fraction, num_models, conditioning_applied]}}
+  # THE ONE GATE `rfd3_design` CANNOT HAVE, and the reason this tool exists. A run that
+  # conditioned on nothing is M0's measured failure (items 26, 29): it completes, it reports
+  # success, and it is an unsteered design wearing a steered run's label. INTEGRITY, not
+  # acceptance -- "the tool did not do what it was asked" rather than "the result is poor".
+  - {id: metric_in_range, params: {metric: conditioning_applied, min: 1}}
+  # Acceptance (backlog G4), `rfd3_design`'s own floor: upstream's `PROD` requires a designed
+  # backbone to be mostly structured. Identical to the control arm's ON PURPOSE -- EI.31 is the
+  # episode where a floor on one arm and not the other destroyed the comparison.
+  - {id: metric_in_range, role: acceptance, params: {metric: ss_fraction, min: 0.5}}
+# `rfd3_design`'s MEASURED figure (job 22684607: 145.7s = 0.0405 h, declared 0.1 to keep ~2x
+# headroom), and it is carried over rather than re-estimated because this is the same container,
+# the same template and the same single pass -- the rendering is a JSON write. That is also what
+# keeps this spec off the HPC-ONLY list: no number here was invented on a laptop. It moves when
+# `rfd3_design`'s moves, and it should move with it.
+cost_model: {unit: invocation, cost: {gpu_hours: 0.1}}

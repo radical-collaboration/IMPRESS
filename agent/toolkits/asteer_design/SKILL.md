@@ -1,8 +1,15 @@
 # asteer_design Toolkit
 
-This project's own design-chain tools, all four of them: `liganchor_propose` (Model A's
-anchor emitter), `rfd3_steered_design` (the steered generator), and `preorg_score` and
-`affdelta_score`, the clients onto ROME's resident surrogate streams.
+This project's own design-chain tools, all five of them: `liganchor_propose` (Model A's
+anchor emitter), `rfd3_anchored_design` and `rfd3_steered_design` (the two generators that
+consume the anchor), and `preorg_score` and `affdelta_score`, the clients onto ROME's resident
+surrogate streams.
+
+**Two generators and not one, because they differ in exactly one thing.**
+`rfd3_anchored_design` is a single RFD3 pass over the rendered spec; `rfd3_steered_design` wraps
+that same pass in FK Tier 1 and refuses until the CLI denoiser exists (backlog 134). Keeping
+them apart is what lets a campaign swap one stage and change one variable -- EI.31 is the
+episode where a floor present on one arm and absent on the other destroyed the comparison.
 
 ## Purpose
 
@@ -17,6 +24,7 @@ Models B and C and these are thin clients over that seam (CON-6).
 | Tool | Model | Serves |
 |---|---|---|
 | `liganchor_propose` | **A**, the anchor emitter | the ligand's Rosetta params file becomes the anchoring channel. A placeholder rule today; a trained `LigAnchor` head from round 2 (ROME item 8), resident from M4 |
+| `rfd3_anchored_design` | — | one RFD3 pass over the spec `render_input_spec` writes Model A's anchor into: the target's burial partition replaces the template's lists and the render goes to the container. **The shortest live path** -- no FK, no restarts, no new container code. It is also what first measures backlog 125, whether `build()` keeps `select_partially_buried` |
 | `rfd3_steered_design` | — | FK Tier 1: K particles, score the finished designs through B, resample under `G = exp(λ·r)`, re-noise with `partial_t`, re-denoise. The **only** tool here that needs a GPU, and the only one that needs the Foundry container |
 | `preorg_score` | **B**, `pocket_preorg` | the FK potential `asteer.fk` consumes, once per particle per resampling event — the one surrogate that must be resident from M2 |
 | `affdelta_score` | **C**, `aff_delta` | the corrected ΔG and the bound item 14 ranks on; a GP posterior update, so it may be fitted inside a task until its call rate justifies residency (M4) |
@@ -29,8 +37,17 @@ lets the chain be reordered or extended without retyping it.
 
 The design chain, with the two stages that exist marked:
 
-    liganchor_propose -> rfd3_steered_design -> preorg_score -> affdelta_score
-    [this toolkit]        [this toolkit]          [this toolkit]  [this toolkit]
+    liganchor_propose -> rfd3_anchored_design -> preorg_score -> affdelta_score
+    [this toolkit]        [this toolkit]           [this toolkit]  [this toolkit]
+
+and the steered variant, which differs in that one stage and nothing else:
+
+    liganchor_propose -> rfd3_steered_design  -> preorg_score -> affdelta_score
+
+`campaigns/asd-smb-delta.yaml` is the first of these written against real tools. It stops at
+`preorg_score` on purpose: `affdelta_score` raises `StreamUnavailable` rather than scoring
+against the wrong model, and Model C is never promoted while `abfe_label` is unimplemented
+(backlog 132), so including it would fail every chain.
 
 `preorg_score` before `affdelta_score` because B's risk score is what item 14 gates ABFE
 acquisition on, so a design is scored for preorganisation before it is ranked on affinity.
@@ -50,9 +67,15 @@ task that asked it a question.
 | Tool | Declared |
 |---|---|
 | `liganchor_propose` | 0.01 cpu-hours |
+| `rfd3_anchored_design` | **0.1 gpu-hours** |
 | `rfd3_steered_design` | **1.5 gpu-hours** |
 | `preorg_score` | 0.01 cpu-hours |
 | `affdelta_score` | 0.01 cpu-hours |
+
+`rfd3_anchored_design`'s figure is `rfd3_design`'s, carried over rather than re-estimated:
+same container, same template, same single pass, and the rendering is a JSON write. Job 22684607
+measured 145.7 s = 0.0405 h and the declaration keeps ~2x headroom. It should move when
+`rfd3_design`'s moves.
 
 `rfd3_steered_design`'s figure is arithmetic over somebody else's measurement: 8 particles
 over 4 denoising passes against `rfd3_design`'s measured 0.0405 h per pass is ~1.3 GPU-h, and

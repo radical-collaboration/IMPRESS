@@ -310,11 +310,14 @@ def test_every_tool_in_the_toolkit_is_mentioned_in_its_skill_md(registry):
     staged = sorted(yaml.safe_load(f.read_text())["id"]
                     for f in (TOOLKITS / "mock" / "tools").glob("*/spec.yaml"))
     assert our_tool_ids(), "a toolkit with no tools proves nothing about gate 6"
-    assert len(staged) == 18, (
-        f"{len(staged)} specs staged in toolkits/mock/, not 18. H9 merged our six into "
+    assert len(staged) == 19, (
+        f"{len(staged)} specs staged in toolkits/mock/, not 19. H9 merged our six into "
         "impress-a's twelve; a change to that count is a toolkit arriving or leaving, which "
         "is worth noticing here rather than in a SKILL.md diff"
     )
+    # 18 until 2026-12-02. E3 added `mock_rfd3_anchored_design`, the twin of the single-pass
+    # generator, and this assertion did exactly what its own comment says it is for: the count
+    # moved and a human had to say why rather than a SKILL.md diff going unread.
     for tool_id in staged:
         assert tool_id in text, f"SKILL.md does not mention {tool_id!r}"
 
