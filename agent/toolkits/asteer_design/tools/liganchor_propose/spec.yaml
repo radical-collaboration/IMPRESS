@@ -35,7 +35,31 @@ parameters:
                        trades: "which ligand is anchored; the resname inside may be the literal
                                 A:R rather than ALR -- never 'clean up' the colon"}
   max_anchor_atoms: {type: int, default: 6, min: 1, max: 32,
-                     trades: "anchor coverage vs how much of the pocket is constrained"}
+                     trades: "anchor coverage vs how much of the pocket is constrained; IGNORED
+                              when interface_target_path is set, because a target's selection is
+                              the thing being varied and truncating it would undo that"}
+  # WHERE THE INTERFACE TARGET COMES IN (backlog 123). Empty is the deterministic placeholder --
+  # rank `ligand_params_path` by |partial charge| -- which is what every campaign to date used,
+  # and which gives every design in a campaign the SAME anchor set. `render_input_spec`
+  # overwrites the template's own burial lists from this anchor, so the anchor is the only place
+  # a varied target can enter the steered path at all.
+  #
+  # The file is `targets.json` as `itgt sample --out <dir>` writes it: a list of
+  # `InterfaceTarget.to_dict()`. Read as JSON, so impress-a does not import `itgt` -- the
+  # coupling between the two repos is a format and not a package.
+  interface_target_path: {type: str, default: "",
+                          trades: "which interface target is anchored; empty means the
+                                   deterministic placeholder, which is one target for the whole
+                                   campaign"}
+  # TWO SELECTORS, EXACTLY ONE OF THEM SET, AND NO FIRST-ENTRY DEFAULT. Reusing one entry of a
+  # varied manifest without saying so is how one partition came to be reused across every
+  # campaign; a manifest of one target needs neither.
+  target_uid: {type: str, default: "",
+               trades: "which target, by `provenance.selection_uid` (16 chars, or a prefix of at
+                        least 8); stable across processes because it hashes the selection"}
+  target_index: {type: int, default: -1, min: -1, max: 1000000,
+                 trades: "which target, by ordinal; -1 means unset. The fallback for a manifest
+                          written before `itgt` stamped uids"}
   # THE FEATURE NAMES ARE DATA, DELIBERATELY. The source spec writes this channel two ways --
   # `active donor` with a space at §129 and §323, `active_donor` with an underscore elsewhere --
   # and neither spelling is verifiable off-cluster, because checking it needs the Foundry
@@ -64,6 +88,12 @@ metrics:
   # concentrated on a few atoms, 0.0 for a single atom. This is the number Model A's trained
   # selection is compared against, which is why it is a metric and not a log line.
   - anchor_entropy
+  # WHICH SOURCE THE ANCHOR CAME FROM, as a number (backlog 123): how many atoms the interface
+  # target partitioned, over the whole ligand. **0 is a measurement, not an absence** -- it says
+  # this task fell back to the deterministic placeholder, which is the state that made every
+  # design in a campaign share one partition. A campaign that meant to vary its target and reads
+  # 0 here has a wiring fault that would otherwise be invisible in its own record.
+  - target_partition_atoms
 qc_gates:
   - {id: output_present, params: {key: result}}
   - {id: metrics_reported, params: {metrics: [n_engaged_atoms, anchor_entropy]}}

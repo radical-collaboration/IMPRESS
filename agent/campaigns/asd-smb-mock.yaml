@@ -152,6 +152,24 @@ params:
     # ligand may have fewer donors and acceptors than this, and on the project's own ligand
     # (`ALR.params`) it has exactly ten.
     max_anchor_atoms: 6
+    # THE INTERFACE TARGET, NAMED (backlog 123). Without these two the anchor is derived from
+    # the ligand alone and is the same for every design in every campaign, which is the state
+    # audit finding 4 describes. `interface_target_path` ends in `_path`, so impress-a resolves
+    # it against THIS FILE'S directory exactly as it does `input_spec_path`
+    # (`cli/__init__.py:64`) -- the item-41 mistake is not available here.
+    #
+    # Index 0 is `alr_fixture_as_published`, whose partition IS the committed template's: 14
+    # buried, 0 partial, 16 exposed, reproduced from `ALR_binder_design.json`'s own two lists.
+    # So this campaign renders the same lists it rendered before while exercising the target path
+    # instead of the placeholder -- the wiring moves and the conditioning does not. Index 1 is
+    # the three-level case (8 / 6 / 16) and is what the tests render.
+    #
+    # ONE TARGET PER CAMPAIGN, and `target_index` is a campaign-wide parameter, so this is not a
+    # per-lineage knob and must not become one here: varying the target across replicas would
+    # put particles under different conditioning into one population, which is target selection
+    # wearing inference's clothes (backlog 121's FK determination, backlog 10).
+    interface_target_path: data/alr/alr_targets.json
+    target_index: 0
     # `cfg_channel: true` used to be here and is gone with EI.8. It selected between the CFG
     # channel and "motif placement alone", and that was never a choice item 2 offered: the
     # answer is the CFG channel PLUS motif placement. Motif placement is EI.9's, because EI.9

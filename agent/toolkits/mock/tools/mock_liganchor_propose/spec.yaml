@@ -53,13 +53,23 @@ parameters:
               trades: "the real spec's parameter"}
   cfg_t_max: {type: float, default: 1.0, min: 0.0, max: 1.0,
               trades: "the real spec's parameter"}
+  # The real spec's three from backlog 123, and the twin reads these for real -- it calls
+  # `read_target_manifest` and `select_target` from the tool's own module, so every refusal about
+  # a manifest is the tool's refusal. Only the chemistry stays drawn.
+  interface_target_path: {type: str, default: "",
+                          trades: "the real spec's parameter: which interface target is
+                                   anchored; empty is the deterministic placeholder"}
+  target_uid: {type: str, default: "",
+               trades: "the real spec's parameter: which target, by selection_uid"}
+  target_index: {type: int, default: -1, min: -1, max: 1000000,
+                 trades: "the real spec's parameter: which target, by ordinal; -1 is unset"}
   # MOCK-ONLY. The resname the drawn spec carries, so a test can check the colon survives
   # without a params file on disk.
   ligand_resname: {type: str, default: "A:R",
                    trades: "mock only: the resname the drawn anchor spec reports"}
   seed: {type: int, default: null, min: 0, max: 2147483647,
          trades: "per-lineage draw; replicas are only independent if this is honoured"}
-metrics: [n_engaged_atoms, anchor_entropy]
+metrics: [n_engaged_atoms, anchor_entropy, target_partition_atoms]
 qc_gates:
   - {id: output_present, params: {key: result}}
   - {id: metrics_reported, params: {metrics: [n_engaged_atoms, anchor_entropy]}}

@@ -350,3 +350,186 @@ def test_the_known_bad_fixture_really_fails_the_gate_it_names():
         assert failed == set(payload["failing_gates"]), (
             f"{path.name}: failing gates were {sorted(failed)}"
         )
+
+
+# ---------------------------------------------------------------------------
+# the anchor comes from an interface target (backlog 123)
+# ---------------------------------------------------------------------------
+#
+# What these pin is the half of the defect that lives in this tool. The renderer's half -- that
+# a `/2` anchor's partition is written verbatim and carries its identity into the spec -- is in
+# `test_tier1_loop.py`, because that is where the renderer is.
+
+TARGETS = REPO / "campaigns" / "data" / "alr" / "alr_targets.json"
+needs_targets = pytest.mark.skipif(
+    not (TARGETS.exists() and ALR.exists()),
+    reason="this repo's committed ALR target fixture is missing")
+
+
+@needs_targets
+def test_the_committed_fixture_carries_its_own_real_uid():
+    """The fixture is checked against `itgt`'s own digest, not trusted.
+
+    A hand-written `selection_uid` that did not match what `provenance.selection_uid` computes
+    would make every join downstream of it wrong while every test about the join passed -- the
+    uid is the thing the join is ON. So this recomputes it from the entry, with `itgt`'s code,
+    and `itgt` is the one import in this file that is allowed to be absent (impress-a does not
+    depend on it; the format is the coupling, not the package).
+    """
+    selection = pytest.importorskip("itgt.common.selection")
+    prov = pytest.importorskip("itgt.common.provenance")
+    entries = json.loads(TARGETS.read_text())
+    assert len(entries) == 2, "the fixture is two targets: the published partition and a 3-level one"
+    for entry in entries:
+        target = selection.InterfaceTarget.from_dict(entry)
+        assert prov.selection_uid(target) == entry["provenance"]["selection_uid"]
+    assert entries[0]["provenance"]["selection_uid"] != entries[1]["provenance"]["selection_uid"]
+
+
+@needs_targets
+def test_the_first_fixture_target_reproduces_the_published_partition():
+    """Index 0 is the committed template's own partition, which is what makes it the mock
+    campaign's default: the wiring moves to the target path and the conditioning does not."""
+    published = json.loads(
+        (REPO / "campaigns" / "data" / "alr" / "ALR_binder_design.json").read_text())["partial"]
+    levels = json.loads(TARGETS.read_text())[0]["burial"]["A:R"]
+    assert sorted(a for a, v in levels.items() if v == "buried") == sorted(
+        published["select_buried"]["A:R"].split(","))
+    assert sorted(a for a, v in levels.items() if v == "exposed") == sorted(
+        published["select_exposed"]["A:R"].split(","))
+    assert "partial" not in set(levels.values()), "index 0 has no third level, by construction"
+
+
+@needs_targets
+def test_a_target_is_not_truncated_to_max_anchor_atoms():
+    """`max_anchor_atoms` is the placeholder's stopping rule and must not reach a target.
+
+    Truncating would vary the target and then undo most of the variation, which is the defect
+    this path exists to remove rather than relocate. Asserted at a cap BELOW the target's own
+    selection so a cap that still applied would be visible.
+    """
+    out = _real({"interface_target_path": str(TARGETS), "target_index": 1,
+                 "max_anchor_atoms": 2})
+    assert out["metrics"]["n_engaged_atoms"] == 6.0
+    assert len(out["outputs"]["anchor_spec"]["engaged_atoms"]) == 6
+
+
+@needs_targets
+def test_the_artifact_says_it_came_from_a_target_and_which_one():
+    out = _real({"interface_target_path": str(TARGETS), "target_index": 1})
+    art = out["outputs"]["anchor_spec"]
+    assert art["schema"] == liganchor.ANCHOR_SPEC_SCHEMA_V2
+    # The whole ligand is partitioned; the selection is a patch of it. That containment is
+    # `itgt`'s own invariant and the reverse of what a reader expects.
+    assert len(art["burial_levels"]) == 30
+    assert set(art["engaged_atoms"]) <= set(art["burial_levels"])
+    assert sorted(set(art["burial_levels"].values())) == ["buried", "exposed", "partial"]
+    assert art["itgt"]["selection_uid"] == \
+        json.loads(TARGETS.read_text())[1]["provenance"]["selection_uid"]
+    assert art["itgt"]["source_structure"].endswith("scaffold-with-ALR.pdb")
+    # 0 here would mean the task had quietly fallen back to the placeholder.
+    assert out["metrics"]["target_partition_atoms"] == 30.0
+
+
+@alr_only
+def test_the_placeholder_path_still_emits_a_v1_artifact_unchanged():
+    """The reason the schema tag is conditional: a `/1` payload has to stay a `/1` payload.
+
+    Bumping unconditionally would have made every frozen artifact and every consumer wrong about
+    a change that does not affect them. Checked as an EXACT key set, because an added key is
+    exactly what 'unchanged' has to exclude.
+    """
+    art = _real()["outputs"]["anchor_spec"]
+    assert art["schema"] == liganchor.ANCHOR_SPEC_SCHEMA
+    assert set(art) == {"schema", "ligand_resname", "engaged_atoms",
+                        "use_classifier_free_guidance", "cfg_features", "cfg_scale", "cfg_t_max"}
+    assert _real()["metrics"]["target_partition_atoms"] == 0.0
+
+
+@needs_targets
+def test_the_two_selectors_refuse_rather_than_defaulting_or_ranking():
+    """Three refusals, and the middle one is the point of the whole episode.
+
+    An absent selector against a manifest of several targets is how one entry of a varied set
+    gets reused without anybody noticing -- which is the state the production run's 432 design
+    inputs were in. A first-entry default here would have rebuilt it one layer up.
+    """
+    with pytest.raises(liganchor.SteeringRefused, match="both"):
+        _real({"interface_target_path": str(TARGETS), "target_index": 0,
+               "target_uid": "66cbd5ace5edbc66"})
+    with pytest.raises(liganchor.SteeringRefused, match="no first-entry default"):
+        _real({"interface_target_path": str(TARGETS)})
+    with pytest.raises(liganchor.SteeringRefused, match="past the end"):
+        _real({"interface_target_path": str(TARGETS), "target_index": 9})
+
+
+@needs_targets
+def test_a_uid_selects_and_a_short_one_is_refused():
+    out = _real({"interface_target_path": str(TARGETS), "target_uid": "8b304f7d"})
+    assert out["outputs"]["anchor_spec"]["itgt"]["target_name"] == "alr_fixture_three_levels"
+    with pytest.raises(liganchor.SteeringRefused, match="shorter than 8"):
+        _real({"interface_target_path": str(TARGETS), "target_uid": "8b30"})
+
+
+@needs_targets
+def test_a_single_target_manifest_needs_no_selector(tmp_path):
+    one = tmp_path / "targets.json"
+    one.write_text(json.dumps([json.loads(TARGETS.read_text())[1]]))
+    assert _real({"interface_target_path": str(one)})["metrics"]["n_engaged_atoms"] == 6.0
+
+
+@alr_only
+def test_a_target_on_another_ligand_is_refused_without_normalising_the_colon(tmp_path):
+    """`A:R` and `ALR` are two names for one molecule and neither may become the other.
+
+    So the comparison between a target's `ligand_key` and the params file's `NAME` is exact, and
+    the refusal says which direction the mistake runs in. A normaliser here would be a defect by
+    the project's own determination, not a convenience.
+    """
+    bad = tmp_path / "targets.json"
+    bad.write_text(json.dumps([{
+        "structure_path": "x.pdb", "ligand_key": "ALR",
+        "ligand_atoms": {"ALR": ["O3", "O5"]},
+        "burial": {"ALR": {"O3": "buried", "O5": "exposed"}},
+        "name": "wrong_name", "provenance": {},
+    }]))
+    with pytest.raises(liganchor.SteeringRefused, match="colon in A:R"):
+        _real({"interface_target_path": str(bad)})
+
+
+@alr_only
+def test_a_target_selecting_atoms_the_ligand_does_not_have_is_refused(tmp_path):
+    bad = tmp_path / "targets.json"
+    bad.write_text(json.dumps([{
+        "structure_path": "x.pdb", "ligand_key": "A:R",
+        "ligand_atoms": {"A:R": ["O3", "ZZ9"]},
+        "burial": {"A:R": {"O3": "buried", "ZZ9": "exposed"}},
+        "name": "not_this_ligand", "provenance": {},
+    }]))
+    with pytest.raises(liganchor.SteeringRefused, match="does not declare"):
+        _real({"interface_target_path": str(bad)})
+
+
+@needs_targets
+def test_the_twin_reads_the_same_manifest_through_the_same_code():
+    """The twin fakes chemistry and nothing else, which is why it can be trusted about wiring.
+
+    It calls the tool's own `read_target_manifest` and `select_target`, so a campaign that
+    passes against the twin cannot be one the tool would refuse -- the divergence EI.8 found
+    between twin and tool on `anchor_entropy` is the one this convention exists to prevent.
+    """
+    agent = mock_asd.MockLigAnchorProposeAgent(spec=_spec(MOCK, "mock_liganchor_propose"))
+    out = _run(agent, {"interface_target_path": str(TARGETS), "target_index": 1,
+                       "cfg_feature_keys": "active_donor,active_acceptor,ref_atomwise_rasa"})
+    art = out["outputs"]["anchor_spec"]
+    real = _real({"interface_target_path": str(TARGETS), "target_index": 1})
+    real_art = real["outputs"]["anchor_spec"]
+    # The selection, the partition and the identity are the tool's. Only the two chemistry
+    # channels are drawn, and `ref_atomwise_rasa` follows the level either way.
+    assert art["engaged_atoms"] == real_art["engaged_atoms"]
+    assert art["burial_levels"] == real_art["burial_levels"]
+    assert art["itgt"] == real_art["itgt"]
+    assert art["cfg_features"]["ref_atomwise_rasa"] == \
+        real_art["cfg_features"]["ref_atomwise_rasa"]
+    with pytest.raises(liganchor.SteeringRefused, match="no first-entry default"):
+        _run(agent, {"interface_target_path": str(TARGETS)})

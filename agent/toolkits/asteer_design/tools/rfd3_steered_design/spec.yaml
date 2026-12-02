@@ -47,8 +47,31 @@ parameters:
                            trades: "an ABSOLUTE particle count, so one number means the same
                                     thing here and in the outer loop"}
   # Above this RASA target an atom goes to `select_exposed`, at or below it to `select_buried`.
+  # **Read only for an `asteer.anchor_spec/1` anchor** -- the deterministic placeholder's float
+  # channel. A `/2` anchor carries `itgt`'s own three-way partition and is written verbatim, with
+  # no threshold anywhere near it (backlog 123).
   buried_threshold: {type: float, default: 0.3, min: 0.0, max: 1.0,
-                     trades: "how much of Model A's anchor set is asked to be buried"}
+                     trades: "how much of Model A's anchor set is asked to be buried; /1 anchors
+                              only"}
+  # ON BY DEFAULT, WHICH INVERTS THE `emit_cfg_features` PRECEDENT BELOW, AND THE INVERSION IS
+  # THE DECISION (backlog 123, taken by the user 2026-12-02). `select_partially_buried` is in
+  # `DesignInputSpecification`'s field set and `itgt`'s emitter has always written it, but
+  # nothing has measured whether `build()` keeps the annotation -- that is backlog 125, and
+  # `select_hotspots` is the precedent for a schema-accepted key being dropped silently.
+  #
+  # It is on anyway, because the two risks are not symmetric. An UNKNOWN key meets
+  # `extra="forbid"` and is a loud parse error; a DROPPED one conditions on less than it asked
+  # for. Against that, folding `partial` away is a measured loss every time: a generated target
+  # put 15 of 30 atoms there (backlog 121), and `itgt.common.corpus.target_from_spec` would
+  # invert a folded spec into a DIFFERENT target than the one sampled, so a corpus row would not
+  # match its own manifest entry.
+  #
+  # Off folds `partial` into `select_exposed` -- the conservative direction, asking for less
+  # burial than the target wanted rather than more -- and reports how many atoms lost their level
+  # as `partial_folded`. That is the switch a container measurement flips, with no code change.
+  emit_partial_burial: {type: bool, default: true,
+                        trades: "`itgt`'s third burial level verbatim against a key whose
+                                 survival through RFD3's build() is unmeasured (backlog 125)"}
   # OFF BY DEFAULT AND THAT IS THE POINT. The CFG trio's key spelling is unverified -- the
   # source spec writes `active donor` with a space in two places and `active_donor` elsewhere,
   # and settling it needs the Foundry container. A wrong key is item 26 exactly: the run
@@ -96,6 +119,21 @@ metrics:
   # one anybody thought it was.
   - length_dropped
   - template_lists_overridden
+  # THREE MORE OF THE SAME KIND, ADDED BY BACKLOG 123, and each is a statement about the target
+  # rather than about the designs.
+  #
+  # `burial_levels_written`: how many atoms the anchor partitioned, over the whole ligand. **0
+  # says the anchor was the deterministic placeholder**, which is the state where every design in
+  # a campaign shares one partition -- so a campaign meaning to vary its target and reading 0
+  # here has a wiring fault that is otherwise invisible in its own record.
+  # `partial_folded`: atoms that lost the level the target gave them because
+  # `emit_partial_burial` is off. Non-zero is a loss, declared.
+  # `template_atoms_known`: how many atoms the template itself enumerated, which is what the
+  # anchor's selection was checked against. 0 means the template enumerated none and the check
+  # did not run, which is a different thing from passing it.
+  - burial_levels_written
+  - partial_folded
+  - template_atoms_known
   # RFD3'S OWN OUTPUT QUALITY, ADDED BY EI.31 (item 43). The same six `rfd3_design` declares,
   # because it is the same model: steering changes which samples survive resampling, it does
   # not change what a backbone is or how you tell a noodle from a fold. Omitting them made the

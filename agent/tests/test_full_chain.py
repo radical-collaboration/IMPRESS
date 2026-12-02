@@ -393,10 +393,23 @@ def _variant(tmp_path: Path, **edits: object) -> Path:
     `input_spec_path` becomes absolute, because impress-a resolves a relative one against the
     **campaign file's own directory** -- the one-character mistake that cost EI.9 four runs
     and opened item 41. Measured here rather than assumed: an absolute path works.
+
+    **EVERY `*_path` IS ABSOLUTISED, not just that one** (backlog 123). `cli/__init__.py:64`
+    resolves any parameter whose name ends in `_path` against the campaign file's folder, so a
+    variant written into `tmp_path` leaves each of them pointing at a file that is not there.
+    Naming one of them was enough while there was one; the day the campaign gained
+    `interface_target_path`, two tests here failed with a `FileNotFoundError` under
+    `/tmp/pytest-of-*` and neither was about the target. So this walks the keys instead of
+    listing them, which is the form that does not need editing next time.
     """
     doc = yaml.safe_load(CAMPAIGN.read_text())
-    doc["params"]["mock_rfd3_steered_design"]["input_spec_path"] = str(
-        REPO / "campaigns" / "data" / "alr" / "ALR_binder_design.json")
+    for tool_params in doc.get("params", {}).values():
+        if not isinstance(tool_params, dict):
+            continue
+        for key, value in list(tool_params.items()):
+            if key.endswith("_path") and isinstance(value, str) and value \
+                    and not Path(value).is_absolute():
+                tool_params[key] = str(REPO / "campaigns" / value)
     doc.update(edits)
     path = tmp_path / "variant.yaml"
     path.write_text(yaml.safe_dump(doc))

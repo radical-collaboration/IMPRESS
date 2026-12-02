@@ -88,22 +88,60 @@ class MockLigAnchorProposeAgent(TaskAgent):
     """
 
     async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
-        from .asteer_design_agents import AnchorSpec  # noqa: PLC0415
+        from .asteer_design_agents import (  # noqa: PLC0415
+            BURIAL_LEVELS,
+            AnchorSpec,
+            read_target_manifest,
+            select_target,
+        )
 
         r = _rng((self.spec.id, sorted(params.items()), req.node_id))
-        asked = max(1, int(params.get("max_anchor_atoms", 6)))
-        # Not every requested atom is engageable on a real ligand, so the twin keeps the
-        # distinction the real tool has: `n_engaged_atoms <= max_anchor_atoms`.
-        engaged = max(1, asked - r.choice([0, 0, 0, 1]))
         keys = [k.strip() for k in str(params.get("cfg_feature_keys") or "").split(",")
                 if k.strip()] or ["active_donor", "active_acceptor", "ref_atomwise_rasa"]
         donor_key, acceptor_key, rasa_key = keys[0], keys[1], keys[2]
-
-        names = tuple(f"O{i + 1}" for i in range(engaged))
         buried = float(params.get("buried_target_rasa", 0.15))
         exposed = float(params.get("exposed_target_rasa", 0.45))
+
+        # THE SELECTION IS REAL WHEN A TARGET IS NAMED, and only the chemistry stays faked
+        # (backlog 123). The twin reads the manifest through the REAL
+        # `read_target_manifest`/`select_target`, so every refusal the tool makes about a
+        # manifest the twin makes too, and a laptop campaign exercises the injection rather than
+        # a plausible-looking stand-in for it. What a twin cannot do is read a params file, so
+        # donor and acceptor status is still a seeded draw.
+        target_path = str(params.get("interface_target_path") or "").strip()
+        levels: dict[str, str] | None = None
+        stamp: dict[str, Any] | None = None
+        if target_path:
+            target = select_target(
+                read_target_manifest(target_path),
+                uid=str(params.get("target_uid") or "").strip(),
+                index=int(params.get("target_index", -1)),
+                path=target_path,
+            )
+            resname = str(target.get("ligand_key") or "A:R").split(",")[0].strip()
+            names = tuple(str(a) for a in (target.get("ligand_atoms") or {}).get(resname, ()))
+            levels = {str(k): str(v)
+                      for k, v in (target.get("burial") or {}).get(resname, {}).items()}
+            if bad := sorted(set(levels.values()) - set(BURIAL_LEVELS)):
+                raise ValueError(f"{self.spec.id}: target assigns burial level(s) {bad}")
+            stamp = dict(target.get("provenance") or {})
+            stamp.setdefault("target_name", str(target.get("name") or "target"))
+            stamp.setdefault("ligand_key", resname)
+            stamp.setdefault("source_structure", str(target.get("structure_path") or ""))
+            mid = (buried + exposed) / 2.0
+            rasa_for = {"buried": buried, "partial": mid, "exposed": exposed}
+            rasa = {n: round(rasa_for.get(levels.get(n, "partial"), mid), 4) for n in names}
+        else:
+            asked = max(1, int(params.get("max_anchor_atoms", 6)))
+            # Not every requested atom is engageable on a real ligand, so the twin keeps the
+            # distinction the real tool has: `n_engaged_atoms <= max_anchor_atoms`.
+            engaged = max(1, asked - r.choice([0, 0, 0, 1]))
+            resname = str(params.get("ligand_resname") or "A:R")
+            names = tuple(f"O{i + 1}" for i in range(engaged))
+            rasa = {n: round(r.uniform(buried, exposed), 4) for n in names}
+
         spec = AnchorSpec(
-            resname=str(params.get("ligand_resname") or "A:R"),
+            resname=resname,
             engaged_atoms=names,
             features={
                 # Every engaged atom is an acceptor and some are also donors, which is the
@@ -111,11 +149,13 @@ class MockLigAnchorProposeAgent(TaskAgent):
                 # exactly one donor.
                 donor_key: {n: float(r.choice([0.0, 0.0, 0.0, 1.0])) for n in names},
                 acceptor_key: {n: 1.0 for n in names},
-                rasa_key: {n: round(r.uniform(buried, exposed), 4) for n in names},
+                rasa_key: rasa,
             },
             cfg_scale=float(params.get("cfg_scale", 1.5)),
             cfg_t_max=float(params.get("cfg_t_max", 1.0)),
             feature_keys=(donor_key, acceptor_key, rasa_key),
+            burial_levels=levels,
+            itgt=stamp,
         )
         return {
             "result": self.spec.id,
@@ -124,6 +164,7 @@ class MockLigAnchorProposeAgent(TaskAgent):
             "metrics": {
                 "n_engaged_atoms": float(spec.n_engaged_atoms),
                 "anchor_entropy": spec.anchor_entropy,
+                "target_partition_atoms": float(len(spec.burial_levels or {})),
             },
         }
 
@@ -378,6 +419,7 @@ class MockRFD3SteeredDesignAgent(TaskAgent):
             buried_threshold=float(params.get("buried_threshold", 0.3)),
             emit_cfg_features=bool(params.get("emit_cfg_features", False)),
             tier=int(params.get("tier", 1)),
+            emit_partial_burial=bool(params.get("emit_partial_burial", True)),
         )
 
         r = _rng((self.spec.id, sorted(params.items()), req.node_id))

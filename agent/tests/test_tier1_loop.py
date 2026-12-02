@@ -579,9 +579,21 @@ def _twin_run(difficulty: float | None = None, **params) -> dict:
     `reward_spread: 0.3`. Measured across five processes: 2, 3, 1, 0, 2. With `seed: 4` it is 3
     every time. `n_resamples >= 1` is an *acceptance* gate, so without this the gate outcome
     these tests read is a draw. Backlog item 44, found here and not fixed here.
+
+    **`reward_spread: 1.5` was added 2026-12-02 and the seed alone was not enough** (backlog
+    123's episode, which exposed it). ~~`seed: 4` makes `n_resamples` 3 every time~~ — it fixes
+    the FK draw and not the *population*: at the spec's default spread of `0.3` the ladder runs
+    0.35–0.65, so with lambda = 1/tau = 1 the weights span a ratio of 1.35 and the measured
+    population is **ESS 7.92 of 8, `particle_diversity` 1.0, `n_resamples` 0** — essentially
+    uniform, where resampling changing the population at all is down to which particle the
+    ladder's shuffle handed which reward. That shuffle is seeded from the parameter dict, so
+    **adding any parameter to the twin's ToolSpec could flip the acceptance gate**, which is how
+    this was found. 1.5 is not a tuning: it is the value `campaigns/asd-smb-mock.yaml:205`
+    already declares, so this harness now represents the campaign it stands for instead of a
+    spec default no shipped campaign uses. The inert default itself is a separate row.
     """
     agent = mock_asd.MockRFD3SteeredDesignAgent(spec=_spec(MOCK, "mock_rfd3_steered_design"))
-    merged = {"input_spec_path": str(ALR_JSON), "seed": 4, **params}
+    merged = {"input_spec_path": str(ALR_JSON), "seed": 4, "reward_spread": 1.5, **params}
     if difficulty is not None:
         merged["difficulty"] = difficulty
     req = TaskRequest(tool="mock_rfd3_steered_design", params=merged,
@@ -901,3 +913,261 @@ def test_a_hand_built_request_with_no_seed_is_refused_rather_than_drawn():
                       node_id="n1", seed=None)
     with pytest.raises(UnseededResampling):
         asyncio.run(agent.run(req, agent.parameterize(req)))
+
+
+# ---------------------------------------------------------------------------
+# backlog 123: a `/2` anchor's partition is written verbatim, and carries its own identity
+# ---------------------------------------------------------------------------
+#
+# The defect these pin is one step removed from anything a reader would look for. The renderer
+# treats the anchor as authoritative and OVERWRITES the template's own burial lists -- which is
+# correct, and which means the only way to vary the interface target on this path is to vary the
+# anchor. Measured 2026-12-01: `itgt` method 1 wrote 11 atoms into a spec and the renderer
+# produced the anchor's 6 (backlog 121).
+
+TARGETS = REPO / "campaigns" / "data" / "alr" / "alr_targets.json"
+needs_targets = pytest.mark.skipif(
+    not (TARGETS.exists() and ALR_PARAMS.exists()),
+    reason="this repo's committed ALR target fixture is missing")
+
+
+def _target_anchor(index: int = 1) -> dict:
+    """The artifact `liganchor_propose` emits for one fixture target, through the real builder."""
+    entry = json.loads(TARGETS.read_text())[index]
+    return rs.anchor_spec_from_target(entry, ALR_PARAMS).as_artifact()
+
+
+def _lists(entry: dict) -> dict[str, list[str]]:
+    """The three RASA selections of a rendered entry, as atom-name lists keyed by level."""
+    return {
+        level: sorted(x for x in str((entry.get(key) or {}).get("A:R") or "").split(",") if x)
+        for level, key in rs.RASA_FIELD.items()
+    }
+
+
+@needs_targets
+def test_the_targets_three_levels_are_written_verbatim_with_nothing_thresholded():
+    """Criterion 3, and the reason the schema was bumped rather than the floats reused.
+
+    `buried_threshold` is passed at a value that would move every atom if it were read at all --
+    1.0 puts everything on the buried side of a float comparison -- and the rendered lists are
+    still the target's own three groups. A `/2` render that honoured the threshold would collapse
+    to one list here, which is the failure mode this asserts against rather than around.
+    """
+    entry = json.loads(TARGETS.read_text())[1]["burial"]["A:R"]
+    spec, counts = rs.render_input_spec(_template(), _target_anchor(1),
+                                        partial_t=0.4, buried_threshold=1.0)
+    got = _lists(spec["partial"])
+    for level in rs.BURIAL_LEVELS:
+        assert got[level] == sorted(a for a, v in entry.items() if v == level), level
+    assert [len(got[lvl]) for lvl in rs.BURIAL_LEVELS] == [8, 6, 16]
+    assert counts["burial_levels_written"] == 30
+    assert counts["partial_folded"] == 0
+    # The patch, not the partition. 30 here would read like a bonus and mean a different
+    # population -- see the renderer's own note on what `conditioning_applied` counts.
+    assert (counts["conditioning_requested"], counts["conditioning_applied"]) == (6, 6)
+
+
+@needs_targets
+def test_two_targets_render_two_different_partitions():
+    """Criterion 2: the property every campaign to date lacked, in one assertion.
+
+    Index 0 is the published partition and index 1 is the three-level one, so this is also the
+    smallest statement that the target reaches the spec at all: two inputs, two outputs.
+    """
+    a = _lists(rs.render_input_spec(_template(), _target_anchor(0), partial_t=0.4)[0]["partial"])
+    b = _lists(rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4)[0]["partial"])
+    assert a != b
+    assert a["partial"] == [] and b["partial"], "index 0 has no third level and index 1 does"
+
+
+@needs_targets
+def test_the_published_target_reproduces_the_templates_own_lists_exactly():
+    """Which is what makes it the mock campaign's default: the wiring moves, the instruction
+    does not. It is also the cleanest available check that the injection is faithful rather
+    than merely different -- a renderer that mangled the partition would show up here as a
+    difference from a hand-written list nobody in this episode touched."""
+    template = _template()
+    spec, counts = rs.render_input_spec(template, _target_anchor(0), partial_t=0.4)
+    assert _lists(spec["partial"]) == _lists(template["partial"])
+    assert counts["template_lists_overridden"] == 2
+    assert "select_partially_buried" not in spec["partial"], (
+        "an empty level is removed, not written as an empty selection -- rfd3 raises on a "
+        "selection that matches no atoms"
+    )
+
+
+@needs_targets
+def test_the_committed_template_still_measures_two_overrides_and_one_dropped_length():
+    """Criterion 8. The override count moved from two keys to three in this episode, and
+    production's template carries two of them -- so this number must not have moved with it."""
+    _spec_out, counts = rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4)
+    assert counts["template_lists_overridden"] == 2
+    assert counts["length_dropped"] == 1
+    assert counts["template_atoms_known"] == 30
+
+
+@needs_targets
+def test_a_templates_stale_third_list_is_overridden_rather_than_left_standing():
+    """The same defect the two-key rule already caught, one key along.
+
+    The rule was written because a threshold that put every atom on one side left the
+    template's other hand-written list standing -- conditioning the run on a mixture of Model
+    A's instruction and somebody's. It covered `select_buried` and `select_exposed`;
+    `select_partially_buried` is in RFD3's field set too, and a template carrying one kept it.
+    """
+    template = _template()
+    template["partial"]["select_partially_buried"] = {"A:R": "C13,C14"}
+    spec, counts = rs.render_input_spec(template, _target_anchor(0), partial_t=0.4)
+    assert counts["template_lists_overridden"] == 3
+    assert "select_partially_buried" not in spec["partial"], (
+        "index 0 partitions nothing as `partial`, so the stale list had to be removed and not "
+        "merely left behind"
+    )
+
+
+@needs_targets
+def test_folding_the_third_level_away_is_counted_rather_than_silent():
+    """`emit_partial_burial=False` is the switch a container measurement flips (backlog 125).
+
+    It folds into `exposed` -- less burial than the target asked for rather than more -- and the
+    atoms that lost their level are reported. A silent fold would make a run that conditioned on
+    two-thirds of its target indistinguishable from one that conditioned on all of it.
+    """
+    spec, counts = rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4,
+                                        emit_partial_burial=False)
+    got = _lists(spec["partial"])
+    assert counts["partial_folded"] == 6
+    assert got["partial"] == []
+    assert len(got["exposed"]) == 22 and len(got["buried"]) == 8
+    assert "select_partially_buried" not in spec["partial"]
+
+
+@needs_targets
+def test_the_selection_uid_reaches_the_spec_rfd3_echoes():
+    """Criterion 5, and the reason it is not decoration.
+
+    RFD3 writes the whole specification into every per-design output and MERGES `extra`, so a
+    stamp written here is how a scored design finds its target with no sidecar. Without it,
+    `target_from_spec` falls back to the spec's `input` -- on this path the one scaffold every
+    lineage re-noises -- and every design lands in one group.
+    """
+    prov = pytest.importorskip("itgt.common.provenance")
+    entry = json.loads(TARGETS.read_text())[1]
+    spec, _counts = rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4)
+    assert prov.uid_of(spec["partial"]) == entry["provenance"]["selection_uid"]
+    assert prov.read(spec["partial"])["source_structure"].endswith("scaffold-with-ALR.pdb")
+
+
+@needs_targets
+def test_an_existing_extra_block_is_merged_and_not_replaced():
+    """RFD3 adds its own keys under `extra` (`example_id`, `sampled_contig`), so a replacement
+    would drop them. The merge direction is ours-over-theirs for the `itgt` block only."""
+    template = _template()
+    template["partial"]["extra"] = {"example_id": "kept", "itgt": {"echoed_by_rfd3": "kept too"}}
+    spec, _counts = rs.render_input_spec(template, _target_anchor(1), partial_t=0.4)
+    assert spec["partial"]["extra"]["example_id"] == "kept"
+    assert spec["partial"]["extra"]["itgt"]["echoed_by_rfd3"] == "kept too"
+    assert spec["partial"]["extra"]["itgt"]["selection_uid"]
+
+
+@needs_targets
+def test_the_round_trip_closes_so_a_corpus_row_matches_its_manifest_entry():
+    """Criterion 6, and the test the thresholding alternative could not have passed.
+
+    `itgt.common.corpus.target_from_spec` inverts a rendered spec back into an
+    `InterfaceTarget`, and `key()` is identity-by-selection. If the renderer had folded three
+    levels into two, this would come back as a DIFFERENT target than the one sampled -- so every
+    corpus row would disagree with the manifest it came from, and nothing downstream would say
+    so. The burial half is compared on its own because `ligand_atoms` is recovered from
+    `select_fixed_atoms`, which this path deliberately does not write.
+    """
+    corpus = pytest.importorskip("itgt.common.corpus")
+    selection = pytest.importorskip("itgt.common.selection")
+    entry = json.loads(TARGETS.read_text())[1]
+    spec, _counts = rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4)
+    back = corpus.target_from_spec(spec["partial"])
+    want = selection.InterfaceTarget.from_dict(entry)
+    assert back.burial == want.burial
+    assert back.ligand_key == want.ligand_key
+    assert back.structure_path == want.structure_path
+
+
+@needs_targets
+def test_an_anchor_naming_atoms_the_template_does_not_mention_is_refused():
+    """The one cheap check that a target was sampled on the structure this template describes.
+
+    Production's two lists enumerate all 30 heavy atoms of `A:R`, so an anchor naming anything
+    else is anchoring on a molecule the input does not contain. A template that enumerates
+    nothing is not checked rather than guessed at, which `template_atoms_known` reports.
+    """
+    template = _template()
+    template["partial"]["select_buried"] = {"A:R": "O3,O5"}
+    template["partial"]["select_exposed"] = {"A:R": "O7,O8"}
+    with pytest.raises(rs.SteeringRefused, match="template's own burial lists do not"):
+        rs.render_input_spec(template, _target_anchor(1), partial_t=0.4)
+
+    bare = _template()
+    bare["partial"].pop("select_buried")
+    bare["partial"].pop("select_exposed")
+    _out, counts = rs.render_input_spec(bare, _target_anchor(1), partial_t=0.4)
+    assert counts["template_atoms_known"] == 0 and counts["template_lists_overridden"] == 0
+
+
+@needs_targets
+def test_upstreams_own_refusal_accepts_what_a_v2_render_emits():
+    """Criterion 10: the `/1` guard at `test_what_this_renderer_emits_is_accepted_by_upstreams
+    own_refusal`, run again on the payload this episode added.
+
+    `extra` and `select_partially_buried` are both new in a rendered spec, and the wrapper's
+    refusal is the layer that would catch a key rfd3 accepts and discards. It does not and
+    cannot settle whether the THIRD burial selection survives `build()` -- that needs the
+    container and is backlog 125.
+    """
+    upstream = pytest.importorskip("impress_a.tools.rfd3_agents")
+    if not hasattr(upstream, "refuse_discarded_spec_keys"):
+        pytest.skip("this IMPRESS checkout predates EI.29 (b1b0424)")
+    spec, _counts = rs.render_input_spec(_template(), _target_anchor(1), partial_t=0.4)
+    upstream.refuse_discarded_spec_keys(spec, "rendered-by-asteer")
+    assert "select_hotspots" not in spec["partial"]
+    assert {"select_partially_buried", "extra"} <= set(upstream.SUPPORTED_SPEC_KEYS), (
+        "the tuple the refusal prints as 'Supported keys' has to name what we now emit, or the "
+        "message points a reader at the wrong thing"
+    )
+
+
+@needs_targets
+def test_an_unknown_burial_level_is_refused_by_the_renderer_too():
+    """The builder validates the levels and so does the renderer, because a hand-built `/2`
+    payload reaches the second without passing the first."""
+    anchor = _target_anchor(1)
+    anchor["burial_levels"]["O3"] = "mostly"
+    with pytest.raises(rs.SteeringRefused, match="three levels"):
+        rs.render_input_spec(_template(), anchor, partial_t=0.4)
+
+
+@needs_targets
+def test_the_twin_renders_the_target_through_the_real_renderer():
+    """One campaign, one target -- NOT one lineage each.
+
+    `target_index` is a campaign-wide parameter and must stay one: particles conditioned on
+    different targets are not exchangeable, so resampling across them would be target selection
+    wearing inference's clothes (backlog 121's FK determination). So the end-to-end claim is
+    that a NAMED target reaches the renderer through the campaign's parameters, which is what
+    this drives, and two targets means two campaigns.
+    """
+    agent = mock_asd.MockRFD3SteeredDesignAgent(spec=_spec(MOCK, "mock_rfd3_steered_design"))
+    req = TaskRequest(tool="mock_rfd3_steered_design",
+                      params={"input_spec_path": str(ALR_JSON), "n_particles": 4,
+                              "n_restarts": 1, "reward_spread": 1.5},
+                      inputs=_upstream(_target_anchor(1)),
+                      input_ports={"anchor_spec": "anchor_spec"},
+                      node_id="n1", seed=7)
+    out = asyncio.run(agent.run(req, agent.parameterize(req)))
+    assert out["metrics"]["burial_levels_written"] == 30.0
+    assert out["metrics"]["partial_folded"] == 0.0
+    assert out["metrics"]["template_atoms_known"] == 30.0
+    assert out["metrics"]["conditioning_applied"] == 6.0
+    qc = impress_gates.evaluate(_spec(MOCK, "mock_rfd3_steered_design"), out)
+    assert not [g for g in qc.gates if g.outcome is GateOutcome.FAIL], [
+        g.gate for g in qc.gates if g.outcome is GateOutcome.FAIL]

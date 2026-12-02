@@ -39,6 +39,10 @@ parameters:
                      trades: "the real spec's parameter"}
   emit_cfg_features: {type: bool, default: false,
                       trades: "the real spec's parameter; off because the keys are unverified"}
+  emit_partial_burial: {type: bool, default: true,
+                        trades: "the real spec's parameter; on, because the twin renders through
+                                 the REAL `render_input_spec` and a twin that folded `partial`
+                                 where the tool does not would certify a different spec"}
   tier: {type: int, default: 1, min: 1, max: 2,
          trades: "the real spec's parameter; the twin renders the tier-2 sampler key but
                   resamples between passes either way, because per-timestep resampling needs
@@ -84,6 +88,9 @@ parameters:
 metrics: [ess_mean, n_resamples, reward_terminal, particle_diversity,
           conditioning_requested, conditioning_applied, length_dropped,
           template_lists_overridden,
+          # The real spec's three from backlog 123. The twin computes them through the REAL
+          # renderer, so they are the tool's numbers and not a stand-in for them.
+          burial_levels_written, partial_folded, template_atoms_known,
           # The real spec's six, added by EI.31. `num_models` is the surviving population
           # where the real tool counts sidecar-carrying models -- both are "how many designs
           # this invocation produced", which is what downstream reads it as.

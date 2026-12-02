@@ -143,9 +143,16 @@ def _sidecar_metrics(cif: Path) -> dict[str, float]:
 #: `DesignInputSpecification` keys rfd3 HONOURS, as confirmed from a real run and from this
 #: project's own committed input. Enumerated here and not only in `toolkits/rfd3/SKILL.md`,
 #: because a reader is not the layer that needs telling: the wrapper is.
+#: **`select_partially_buried` and `extra` are in the list and are not in the same state as the
+#: rest** (backlog 123, 125). The other keys here are confirmed honoured from a run; these two
+#: are confirmed only to be IN `DesignInputSpecification`'s field set, which `extra="forbid"`
+#: makes a necessary condition and not a sufficient one. They are listed because this tuple is
+#: what the refusal below prints as "Supported keys", and omitting a key the steered renderer now
+#: emits would make that message point a reader at the wrong thing. Whether the third burial
+#: selection survives `build()` is backlog 125 and needs the container.
 SUPPORTED_SPEC_KEYS = ("input", "contig", "unindex", "length", "ligand",
-                       "select_fixed_atoms", "select_buried", "select_exposed", "partial_t",
-                       "inference_sampler")
+                       "select_fixed_atoms", "select_buried", "select_partially_buried",
+                       "select_exposed", "partial_t", "inference_sampler", "extra")
 
 #: Keys rfd3 ACCEPTS AND DISCARDS, mapped to why that is worse than rejecting them. A key here
 #: is refused by the wrapper, which is the only layer that can: rfd3 is a fixed binary inside

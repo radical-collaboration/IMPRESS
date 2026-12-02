@@ -43,7 +43,9 @@ __all__ = [
     "AffDeltaScoreAgent",
     "anchor_from",
     "anchor_spec_from_params",
+    "anchor_spec_from_target",
     "AnchorSpec",
+    "BURIAL_LEVELS",
     "bind_stream",
     "bound_stream",
     "LigAnchorProposeAgent",
@@ -52,8 +54,11 @@ __all__ = [
     "MODEL_C",
     "parse_params",
     "PreorgScoreAgent",
+    "RASA_FIELD",
+    "read_target_manifest",
     "render_input_spec",
     "RFD3SteeredDesignAgent",
+    "select_target",
     "SteeringRefused",
     "stream_for",
     "StreamUnavailable",
@@ -105,6 +110,45 @@ __all__ = [
 #: The schema tag the artifact carries, so a consumer can refuse a payload from a version of
 #: this module it does not know. EI.9 reads this before anything else in the dict.
 ANCHOR_SPEC_SCHEMA = "asteer.anchor_spec/1"
+
+#: `/2`: the same payload plus a `burial_levels` map and an `itgt` provenance block, emitted when
+#: the anchor came from an interface target rather than from the deterministic placeholder
+#: (backlog 123). **A `/1` payload is still a `/1` payload** -- `as_artifact` tags `/2` only when
+#: one of the two new fields is set, so every artifact the placeholder produces is byte-identical
+#: to what it produced before this episode, and so is every test that froze one.
+ANCHOR_SPEC_SCHEMA_V2 = "asteer.anchor_spec/2"
+
+#: The schemas this module's renderer reads, newest first. A tuple rather than an `in (...)` at
+#: the call site, because the refusal names it and a reader should find one list.
+ANCHOR_SPEC_SCHEMAS = (ANCHOR_SPEC_SCHEMA_V2, ANCHOR_SPEC_SCHEMA)
+
+#: `itgt`'s three burial levels, and the `DesignInputSpecification` key each renders to.
+#:
+#: **Copied from `itgt.common.selection.BURIAL_LEVELS` and `itgt.common.emit.rfd3.RASA_FIELD`
+#: rather than imported, and the duplication is deliberate.** `impress_a` does not depend on
+#: `itgt`: a target arrives here as the JSON `itgt sample` already writes
+#: (`itgt/common/selection.py:110`'s `to_dict`), so the coupling between the two repos is a
+#: FORMAT and not a package. An import would also put a numpy-wanting package in the import graph
+#: of a module impress-a's registry loads on every campaign.
+#:
+#: The order is `itgt`'s own, and `InterfaceTarget.burial_groups` emits in it, so a reader
+#: comparing the two files sees the same sequence.
+BURIAL_LEVELS: tuple[str, ...] = ("buried", "partial", "exposed")
+
+#: level -> the spec key its atoms are written under. All three are in
+#: `DesignInputSpecification`'s field set; `select_partially_buried` is the one nothing has
+#: measured through `build()`, which is backlog 125 and why `emit_partial_burial` exists.
+RASA_FIELD: dict[str, str] = {
+    "buried": "select_buried",
+    "partial": "select_partially_buried",
+    "exposed": "select_exposed",
+}
+
+#: Every key this renderer may write a per-ligand atom list into, in `BURIAL_LEVELS` order.
+#: `render_input_spec` clears and rewrites ALL of them, which is what keeps a template's own
+#: hand-written list from standing beside Model A's instruction -- see its docstring, and note
+#: that the first cut of that rule covered two keys of these three.
+RASA_KEYS: tuple[str, ...] = tuple(RASA_FIELD[level] for level in BURIAL_LEVELS)
 
 #: Rosetta atom type -> its role in hydrogen bonding, for the types this project's ligands
 #: actually use (`ALR`, `IND`, `RED`) plus the common ones beside them.
@@ -259,6 +303,30 @@ class AnchorSpec:
     #: it: correcting the spelling made the metric raise `KeyError` instead of reporting.
     feature_keys: tuple[str, str, str] = ("active_donor", "active_acceptor",
                                           "ref_atomwise_rasa")
+    #: `{atom name: one of BURIAL_LEVELS}` over the WHOLE ligand, when this anchor came from an
+    #: `itgt` interface target (backlog 123). None for the deterministic placeholder.
+    #:
+    #: **Carried as the level and not re-derived from a float.** The float channel below holds a
+    #: burial *target* in [0, 1] and the renderer used to split it in two at a threshold; `itgt`
+    #: partitions in three, and a generated target measured 15 of 30 atoms in `partial` (backlog
+    #: 121). Thresholding would therefore put half the ligand on a side it was not assigned to,
+    #: and `itgt.common.corpus.target_from_spec` would invert the rendered spec into a DIFFERENT
+    #: target than the one sampled -- so a corpus row would not match its own manifest entry.
+    #:
+    #: It spans the whole ligand while `engaged_atoms` is the selected patch, which is `itgt`'s
+    #: own invariant and the reverse containment of what a reader expects: RFD3's three RASA
+    #: selections are read over all of the ligand and must not overlap, so a selected atom must
+    #: have a burial assignment rather than the other way round.
+    burial_levels: dict[str, str] | None = None
+    #: `itgt`'s `extra.itgt` stamp for the target this anchor came from, or None.
+    #:
+    #: **Load-bearing, not decoration.** RFD3 echoes the whole input specification into every
+    #: per-design output and MERGES `extra` rather than replacing it, so a stamp written here
+    #: survives the round trip and is what joins a design back to its target. Without it
+    #: `target_from_spec` falls back to the spec's `input` -- which on the steered path is the one
+    #: shared scaffold every lineage re-noises -- and every steered design lands in ONE group,
+    #: turning leave-one-group-out into leave-one-out.
+    itgt: dict[str, Any] | None = None
 
     @property
     def n_engaged_atoms(self) -> int:
@@ -294,8 +362,15 @@ class AnchorSpec:
         `use_classifier_free_guidance` is stated in the payload rather than assumed by the
         consumer, so a reader of a stored artifact can tell which channel a design was
         conditioned through without re-deriving it from the campaign YAML.
+
+        **The schema tag is `/2` only when there is something `/2` about the payload** (backlog
+        123). An anchor built by `anchor_spec_from_params` sets neither `burial_levels` nor
+        `itgt`, so its artifact is tagged `/1` and is byte-for-byte what it was before the target
+        path existed -- which is why no existing consumer, test or stored artifact moves. Bumping
+        unconditionally would have made every frozen payload in the suite wrong about a change
+        that did not affect it.
         """
-        return {
+        payload = {
             "schema": ANCHOR_SPEC_SCHEMA,
             "ligand_resname": self.resname,
             "engaged_atoms": list(self.engaged_atoms),
@@ -304,6 +379,12 @@ class AnchorSpec:
             "cfg_scale": self.cfg_scale,
             "cfg_t_max": self.cfg_t_max,
         }
+        if self.burial_levels is None and self.itgt is None:
+            return payload
+        payload["schema"] = ANCHOR_SPEC_SCHEMA_V2
+        payload["burial_levels"] = dict(self.burial_levels or {})
+        payload["itgt"] = dict(self.itgt or {})
+        return payload
 
 
 def anchor_spec_from_params(
@@ -368,6 +449,271 @@ def anchor_spec_from_params(
     )
 
 
+# ---------------------------------------------------------------------------
+# the same anchor, taken from an `itgt` interface target instead of derived (backlog 123)
+# ---------------------------------------------------------------------------
+#
+# **Why this exists at all.** `anchor_spec_from_params` above is deterministic by design -- it
+# ranks by |partial charge| so two runs of one campaign agree -- and `render_input_spec` below
+# treats Model A's anchor set as AUTHORITATIVE, overwriting the template's own atom lists and
+# reporting `template_lists_overridden`. Put together, those two properties mean every steered
+# design in a campaign conditions on one partition and no input file can change it (measured
+# 2026-12-01, backlog 121: `itgt` wrote 11 atoms and the renderer produced the anchor's 6). The
+# interface target therefore has to arrive THROUGH the anchor, which is the only thing the
+# renderer will not override.
+#
+# **A target arrives as JSON, not as an `itgt` object.** `itgt sample --out <dir>` writes
+# `<dir>/targets.json`, a list of `InterfaceTarget.to_dict()`. Reading that file keeps the
+# dependency a format: `impress_a` does not import `itgt`, and nothing numpy-wanting enters the
+# import graph of a module impress-a's registry loads on every campaign.
+#
+# **What `itgt` supplies and what it does not.** The selection and the burial partition. NOT the
+# chemistry: donor and acceptor status still come from the ligand's params file, because that is
+# where this project keeps it and inventing it from geometry would be inventing it. So the
+# ligand file supplies chemistry, `itgt` supplies the selection, and `anchor_entropy` stays the
+# number it was.
+#
+# **These functions raise `SteeringRefused`, which is defined in the next section.** Deliberate,
+# and not a layering slip: every refusal here is the same kind the renderer makes -- this chain
+# will not diffuse against a target it cannot read -- and one exception type across the whole
+# target path means a caller catches one thing. `LigandParseError` stays what it is, a statement
+# about a params FILE.
+
+
+def read_target_manifest(path: str | Path) -> list[dict[str, Any]]:
+    """`targets.json` as a list of target dicts, or a refusal naming what was found.
+
+    Accepts a single target object as well as a list, because `itgt`'s `write_manifest` writes a
+    list and a hand-built fixture is often one object -- and a caller holding one target should
+    not have to wrap it to be understood. Everything else is refused by shape: a dict that is not
+    a target, an empty list, a list of non-dicts.
+    """
+    raw = json.loads(Path(path).read_text())
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        raise SteeringRefused(
+            f"{path}: an interface target manifest is a non-empty list of targets (what "
+            f"`itgt sample` writes as targets.json), or one target object. Got "
+            f"{type(raw).__name__} of length {len(raw) if isinstance(raw, list) else 'n/a'}"
+        )
+    for i, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise SteeringRefused(
+                f"{path}: entry {i} is a {type(entry).__name__}, not a target object"
+            )
+    return list(raw)
+
+
+def select_target(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    uid: str = "",
+    index: int = -1,
+    path: str = "<manifest>",
+) -> dict[str, Any]:
+    """One target out of a manifest, by `selection_uid` or by ordinal, never by default.
+
+    **An absent selector against a manifest of more than one target is a refusal, not a
+    first-entry default.** That is the whole shape of the defect this episode exists to undo: a
+    campaign that silently reused one entry of a varied set is how 432 design inputs came to
+    carry one partition. A manifest of exactly one target needs no selector, because there is
+    nothing to choose between.
+
+    **Both selectors set is also a refusal**, rather than a precedence rule. A precedence rule
+    means a campaign can carry a `target_index` that has no effect and reads as though it does.
+
+    `uid` matches `provenance.selection_uid`, which is a hash of the target's selection and is
+    stable across processes; a prefix of at least 8 characters matches too, because that is what
+    a run directory name and a log line carry.
+    """
+    if uid and index >= 0:
+        raise SteeringRefused(
+            f"{path}: both `target_uid` ({uid!r}) and `target_index` ({index}) are set. They "
+            "select the same thing two ways, and a precedence rule would let a campaign carry "
+            "one that does nothing. Set exactly one."
+        )
+    if not uid and index < 0:
+        if len(entries) == 1:
+            return dict(entries[0])
+        raise SteeringRefused(
+            f"{path}: {len(entries)} targets and no `target_uid` or `target_index`. There is no "
+            "first-entry default on purpose: reusing one entry of a varied manifest without "
+            "saying so is exactly how one interface target came to be reused across every "
+            "campaign to date (backlog 121). Name the target."
+        )
+    if index >= 0:
+        if index >= len(entries):
+            raise SteeringRefused(
+                f"{path}: `target_index` {index} is past the end of a manifest of "
+                f"{len(entries)} targets"
+            )
+        return dict(entries[index])
+    if len(uid) < 8:
+        raise SteeringRefused(
+            f"{path}: `target_uid` {uid!r} is shorter than 8 characters, which would match more "
+            "than one selection. `provenance.selection_uid` is 16; a prefix of 8 or more is "
+            "what a run directory carries."
+        )
+    hits = [dict(e) for e in entries
+            if str((e.get("provenance") or {}).get("selection_uid") or "").startswith(uid)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        known = sorted(str((e.get("provenance") or {}).get("selection_uid") or "?")[:8]
+                       for e in entries)
+        raise SteeringRefused(
+            f"{path}: no target whose `provenance.selection_uid` starts with {uid!r}. The "
+            f"manifest carries {known}. A manifest written before `itgt` stamped uids has none "
+            "at all, and `target_index` is what reaches those."
+        )
+    raise SteeringRefused(
+        f"{path}: {len(hits)} targets match the uid prefix {uid!r}; give more of it"
+    )
+
+
+def anchor_spec_from_target(
+    target: Mapping[str, Any],
+    ligand_params_path: str | Path,
+    *,
+    feature_keys: tuple[str, str, str] = ("active_donor", "active_acceptor",
+                                          "ref_atomwise_rasa"),
+    buried_target_rasa: float = 0.15,
+    exposed_target_rasa: float = 0.45,
+    cfg_scale: float = 1.5,
+    cfg_t_max: float = 1.0,
+) -> AnchorSpec:
+    """An `itgt` interface target, as the anchor spec the renderer will not override.
+
+    **`max_anchor_atoms` does not apply here and is not a parameter of this function.** The cap
+    exists so the placeholder's ranking stops somewhere; a target's selection is the thing being
+    varied, and truncating it would vary the target and then undo most of it. A 12-atom target
+    becomes a 12-atom anchor.
+
+    **The selection's order is `itgt`'s, verbatim.** Nothing here sorts `engaged_atoms`: the
+    manifest is already deterministic, and re-ordering it would make an anchor that no longer
+    matches the record it came from. The rendered atom lists ARE sorted, per level, because that
+    is what `InterfaceTarget.burial_groups` does on the other side.
+
+    **The burial floats are derived from the levels, and the midpoint is stated.** `partial` has
+    no declared bound of its own, so it takes the midpoint of the two that exist rather than a
+    third parameter nobody could defend. The floats are not what the renderer reads on a `/2`
+    anchor -- `burial_levels` is -- they are here so that a `/2` payload still carries a coherent
+    `ref_atomwise_rasa` channel for `emit_cfg_features`, and so that forcing it down the `/1`
+    path produces something rather than a refusal.
+    """
+    donor_key, acceptor_key, rasa_key = feature_keys
+
+    ligand_key = str(target.get("ligand_key") or "").strip()
+    if not ligand_key:
+        raise SteeringRefused(
+            "the interface target names no `ligand_key`, so there is no residue to key the "
+            "anchor's atom lists on"
+        )
+    components = [c.strip() for c in ligand_key.split(",") if c.strip()]
+    if len(components) != 1:
+        raise SteeringRefused(
+            f"the interface target names {len(components)} ligand components ({ligand_key!r}). "
+            "An `AnchorSpec` carries one resname and a flat atom list, and this project's "
+            "ligand is one component -- a multi-component target needs a per-component anchor, "
+            "which is a different artifact and not this episode's."
+        )
+    component = components[0]
+
+    ligand = parse_params(ligand_params_path)
+    if ligand.resname != component:
+        # `A:R` vs `ALR` is the documented way to get this wrong, and neither name may be
+        # normalised into the other, so the comparison is exact and the message says so.
+        raise SteeringRefused(
+            f"the interface target is keyed on ligand {component!r} and "
+            f"{ligand_params_path} declares {ligand.resname!r}. Never 'clean up' the colon in "
+            "A:R -- RFD3 misresolves the bare three-letter code against the CCD, and the "
+            "spelling is a verified workaround rather than a typo."
+        )
+
+    engaged = tuple(str(a) for a in (target.get("ligand_atoms") or {}).get(component, ()))
+    if not engaged:
+        raise SteeringRefused(
+            f"the interface target selects no atoms of {component!r}, so there is nothing to "
+            f"anchor on. It selects {sorted(target.get('ligand_atoms') or {})}"
+        )
+    known = {a.name for a in ligand.atoms}
+    if unknown := sorted(set(engaged) - known):
+        raise SteeringRefused(
+            f"the interface target selects atoms {unknown} that {ligand_params_path} does not "
+            f"declare, so it was sampled on a different ligand or a different structure. The "
+            f"params file carries {len(known)} atoms."
+        )
+
+    levels = {str(k): str(v) for k, v in (target.get("burial") or {}).get(component, {}).items()}
+    if not levels:
+        raise SteeringRefused(
+            f"the interface target carries no burial partition for {component!r}. The partition "
+            "is the variable this path exists to vary -- without it the anchor would carry a "
+            "selection and no instruction about it."
+        )
+    if bad := sorted(set(levels.values()) - set(BURIAL_LEVELS)):
+        raise SteeringRefused(
+            f"the interface target assigns burial level(s) {bad}, and the three RFD3 reads are "
+            f"{list(BURIAL_LEVELS)}"
+        )
+    # `itgt`'s own invariant, and the containment runs this way round: the partition spans the
+    # whole ligand, the selection is a patch of it, so a selected atom must have an assignment.
+    if missing := sorted(set(engaged) - set(levels)):
+        raise SteeringRefused(
+            f"selected atoms {missing[:5]} of {component!r} have no burial assignment. "
+            "`InterfaceTarget` refuses this on construction, so a manifest carrying it was not "
+            "written by `itgt`."
+        )
+
+    midpoint = (float(buried_target_rasa) + float(exposed_target_rasa)) / 2.0
+    rasa_for_level = {
+        "buried": float(buried_target_rasa),
+        "partial": midpoint,
+        "exposed": float(exposed_target_rasa),
+    }
+    features: dict[str, dict[str, float]] = {donor_key: {}, acceptor_key: {}, rasa_key: {}}
+    for name in engaged:
+        features[donor_key][name] = 1.0 if ligand.is_donor(name) else 0.0
+        features[acceptor_key][name] = 1.0 if ligand.is_acceptor(name) else 0.0
+        features[rasa_key][name] = round(rasa_for_level[levels[name]], 4)
+
+    return AnchorSpec(
+        resname=component,
+        engaged_atoms=engaged,
+        features=features,
+        cfg_scale=float(cfg_scale),
+        cfg_t_max=float(cfg_t_max),
+        feature_keys=(donor_key, acceptor_key, rasa_key),
+        burial_levels=levels,
+        itgt=_itgt_stamp(target, component),
+    )
+
+
+def _itgt_stamp(target: Mapping[str, Any], component: str) -> dict[str, Any]:
+    """The `extra.itgt` payload, built the way `itgt.common.provenance.stamp` builds it.
+
+    The target's own `provenance` first, then the four keys `stamp` sets with `setdefault` --
+    so a manifest entry that already carries them keeps its own values, which is what `setdefault`
+    means on the other side and the only way the two can agree.
+
+    `source_structure` is the one to read twice. The emitted spec's `input` on the steered path is
+    the template's scaffold, shared by every lineage; grouping on it would put every target in one
+    group. `target_from_spec` prefers this key over `input` for exactly that reason.
+    """
+    payload = dict(target.get("provenance") or {})
+    payload.setdefault("selection_uid", "")
+    payload.setdefault("target_name", str(target.get("name") or "target"))
+    payload.setdefault("ligand_key", component)
+    payload.setdefault("source_structure", str(target.get("structure_path") or ""))
+    if not payload["selection_uid"]:
+        # A uid is a hash of the selection and `itgt` computes it before emission; this module
+        # will not re-derive one, because a second implementation of a digest is a second answer.
+        # An unstamped target is usable and says so rather than carrying a fabricated identity.
+        payload.pop("selection_uid")
+    return payload
+
+
 class LigAnchorProposeAgent(TaskAgent):
     """`liganchor_propose`: the ligand's params file in, an anchor spec out.
 
@@ -394,15 +740,37 @@ class LigAnchorProposeAgent(TaskAgent):
                 f"{self.spec.id}: `cfg_feature_keys` must name exactly three features, got "
                 f"{keys!r}. Fewer would drop a channel without saying so."
             )
-        spec = anchor_spec_from_params(
-            path,
-            max_anchor_atoms=int(params.get("max_anchor_atoms", 6)),
-            feature_keys=(keys[0], keys[1], keys[2]),
-            buried_target_rasa=float(params.get("buried_target_rasa", 0.15)),
-            exposed_target_rasa=float(params.get("exposed_target_rasa", 0.45)),
-            cfg_scale=float(params.get("cfg_scale", 1.5)),
-            cfg_t_max=float(params.get("cfg_t_max", 1.0)),
-        )
+        # TWO SOURCES FOR ONE ANCHOR, selected by whether a target was named (backlog 123). The
+        # params file is required either way -- it is where donor and acceptor status lives --
+        # so this is a dispatch on the SELECTION, not on the ligand.
+        target_path = str(params.get("interface_target_path") or "").strip()
+        if target_path:
+            entries = read_target_manifest(target_path)
+            target = select_target(
+                entries,
+                uid=str(params.get("target_uid") or "").strip(),
+                index=int(params.get("target_index", -1)),
+                path=target_path,
+            )
+            spec = anchor_spec_from_target(
+                target,
+                path,
+                feature_keys=(keys[0], keys[1], keys[2]),
+                buried_target_rasa=float(params.get("buried_target_rasa", 0.15)),
+                exposed_target_rasa=float(params.get("exposed_target_rasa", 0.45)),
+                cfg_scale=float(params.get("cfg_scale", 1.5)),
+                cfg_t_max=float(params.get("cfg_t_max", 1.0)),
+            )
+        else:
+            spec = anchor_spec_from_params(
+                path,
+                max_anchor_atoms=int(params.get("max_anchor_atoms", 6)),
+                feature_keys=(keys[0], keys[1], keys[2]),
+                buried_target_rasa=float(params.get("buried_target_rasa", 0.15)),
+                exposed_target_rasa=float(params.get("exposed_target_rasa", 0.45)),
+                cfg_scale=float(params.get("cfg_scale", 1.5)),
+                cfg_t_max=float(params.get("cfg_t_max", 1.0)),
+            )
         return {
             "result": self.spec.id,
             "count": 1,
@@ -410,6 +778,11 @@ class LigAnchorProposeAgent(TaskAgent):
             "metrics": {
                 "n_engaged_atoms": float(spec.n_engaged_atoms),
                 "anchor_entropy": spec.anchor_entropy,
+                # WHICH SOURCE THE ANCHOR CAME FROM, as a number rather than a log line, because
+                # a campaign reading `target_partition_atoms: 0.0` is a campaign that silently
+                # fell back to the deterministic placeholder -- the state this episode exists to
+                # make visible. 0 is a measurement here, not an absence.
+                "target_partition_atoms": float(len(spec.burial_levels or {})),
             },
         }
 
@@ -511,6 +884,7 @@ def render_input_spec(
     buried_threshold: float = 0.3,
     emit_cfg_features: bool = False,
     tier: int = 1,
+    emit_partial_burial: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Write Model A's anchor set into a `DesignInputSpecification`, returning it and the counts.
 
@@ -529,10 +903,20 @@ def render_input_spec(
     run needs a hand-edited copy of the thing that identifies the target. So the renderer drops
     it and returns `length_dropped` in the counts, which the agent reports as a metric, so
     provenance shows the edit instead of hiding it.
+
+    **Two sources for the burial lists, and a `/2` anchor is written VERBATIM** (backlog 123).
+    A `/1` anchor carries a burial *target* per atom and is split in two at `buried_threshold`,
+    exactly as before. A `/2` anchor carries `burial_levels` -- `itgt`'s own three-way partition
+    -- and those three groups go straight into the three keys RFD3 reads, with no threshold
+    anywhere near them. The reason is measured: a generated target put **15 of 30** atoms in
+    `partial` (backlog 121), so a threshold would assign half the ligand to a side the target did
+    not choose, and `itgt.common.corpus.target_from_spec` would then invert this spec into a
+    different target than the one sampled.
     """
-    if anchor.get("schema") != ANCHOR_SPEC_SCHEMA:
+    schema = anchor.get("schema")
+    if schema not in ANCHOR_SPEC_SCHEMAS:
         raise SteeringRefused(
-            f"anchor spec has schema {anchor.get('schema')!r}, not {ANCHOR_SPEC_SCHEMA!r}: "
+            f"anchor spec has schema {schema!r}, not one of {list(ANCHOR_SPEC_SCHEMAS)}: "
             "this tool consumes liganchor_propose's artifact and will not guess at an "
             "unknown payload's layout"
         )
@@ -558,32 +942,99 @@ def render_input_spec(
         )
 
     rasa_key = anchor.get("cfg_features") or {}
-    burial_name = _feature_names(anchor)[2]
-    burial = dict(rasa_key.get(burial_name) or {})
-    requested = len(anchor.get("engaged_atoms") or ())
-    if not burial:
+    engaged = tuple(str(a) for a in (anchor.get("engaged_atoms") or ()))
+    requested = len(engaged)
+    levels = {str(k): str(v) for k, v in (anchor.get("burial_levels") or {}).items()}
+
+    # WHAT THE TEMPLATE ITSELF ENUMERATES, read BEFORE anything is overwritten. Production's two
+    # lists cover all 30 heavy atoms of `A:R`, so a target sampled on a different structure or a
+    # different ligand names atoms this set does not contain -- which is the one cheap check that
+    # catches it, and the only one available on a laptop. A template that enumerates nothing is
+    # not checked rather than guessed at.
+    template_atoms = {
+        name
+        for key in RASA_KEYS
+        for name in str((block.get(key) or {}).get(resname) or "").split(",")
+        if name.strip()
+    }
+    if template_atoms and (stranger := sorted(set(engaged) - template_atoms)):
         raise SteeringRefused(
-            f"the anchor spec carries no {burial_name!r} channel, so there is no burial target "
-            f"to condition on. Requested atoms: {requested}"
+            f"the anchor names atoms {stranger[:5]} that the template's own burial lists do not "
+            f"mention. The template enumerates {len(template_atoms)} atoms of {resname!r}, so "
+            "this anchor was built against a different structure or a different ligand, and "
+            "conditioning it here would name atoms the input does not contain."
         )
 
-    buried = sorted(a for a, v in burial.items() if float(v) <= buried_threshold)
-    exposed = sorted(a for a, v in burial.items() if float(v) > buried_threshold)
+    partial_folded = 0
+    if levels:
+        # `/2`: `itgt`'s partition, verbatim. Sorted WITHIN each level because that is what
+        # `InterfaceTarget.burial_groups` does on the other side, so the two files agree atom for
+        # atom and a round-trip test can compare them.
+        if bad := sorted(set(levels.values()) - set(BURIAL_LEVELS)):
+            raise SteeringRefused(
+                f"the anchor's burial_levels assign {bad}, and the three levels RFD3 reads are "
+                f"{list(BURIAL_LEVELS)}"
+            )
+        groups = {level: sorted(a for a, v in levels.items() if v == level)
+                  for level in BURIAL_LEVELS}
+        if not emit_partial_burial and groups["partial"]:
+            # THE FOLD IS COUNTED, because it is a loss. `select_partially_buried` is in RFD3's
+            # schema and nothing has measured whether `build()` keeps it (backlog 125); this
+            # switch is how a container measurement turns it off without a code change. Folding
+            # into `exposed` rather than `buried` is the conservative direction: it asks for less
+            # burial than the target wanted instead of more.
+            partial_folded = len(groups["partial"])
+            groups["exposed"] = sorted(groups["exposed"] + groups["partial"])
+            groups["partial"] = []
+    else:
+        # `/1`: the float channel, split in two at the threshold. Untouched by this episode.
+        burial_name = _feature_names(anchor)[2]
+        burial = dict(rasa_key.get(burial_name) or {})
+        if not burial:
+            raise SteeringRefused(
+                f"the anchor spec carries no {burial_name!r} channel, so there is no burial "
+                f"target to condition on. Requested atoms: {requested}"
+            )
+        groups = {
+            "buried": sorted(a for a, v in burial.items() if float(v) <= buried_threshold),
+            "partial": [],
+            "exposed": sorted(a for a, v in burial.items() if float(v) > buried_threshold),
+        }
 
-    # BOTH KEYS ARE REPLACED, AND AN EMPTY SIDE IS REMOVED RATHER THAN LEFT ALONE. The first
-    # cut wrote a side only when it was non-empty, which looked harmless and was not: the
-    # committed `ALR_binder_design.json` already carries hand-written `select_buried` and
-    # `select_exposed` lists, so a threshold that put every atom on one side left the
-    # template's stale list standing on the other -- conditioning the run on a mixture of
-    # Model A's instruction and a hand-written one, with nothing to say so. Caught by
+    # EVERY KEY IS REPLACED, AND AN EMPTY ONE IS REMOVED RATHER THAN LEFT ALONE. The first cut
+    # wrote a side only when it was non-empty, which looked harmless and was not: the committed
+    # `ALR_binder_design.json` already carries hand-written `select_buried` and `select_exposed`
+    # lists, so a threshold that put every atom on one side left the template's stale list
+    # standing on the other -- conditioning the run on a mixture of Model A's instruction and a
+    # hand-written one, with nothing to say so. Caught by
     # `test_every_requested_atom_reaches_one_of_the_two_lists`. Model A's anchor set is
     # authoritative for the atoms it names, so the override is total and is reported.
-    overrode = sum(1 for k in ("select_buried", "select_exposed") if block.get(k))
-    for key, names in (("select_buried", buried), ("select_exposed", exposed)):
+    #
+    # **That rule covered two keys of three until backlog 123**, which is the same defect one key
+    # along: a template carrying `select_partially_buried` kept it, beside a partition that had
+    # replaced the other two. The loop now runs over all three. Production's template carries two
+    # of them, so `template_lists_overridden` stays **2** there and reaches 3 only on a template
+    # that really had three.
+    overrode = sum(1 for k in RASA_KEYS if block.get(k))
+    for level in BURIAL_LEVELS:
+        key, names = RASA_FIELD[level], groups.get(level) or []
         if names:
             block[key] = {resname: ",".join(names)}
         else:
             block.pop(key, None)
+
+    if stamp := (anchor.get("itgt") or {}):
+        # THE TARGET'S IDENTITY, INTO THE SPEC RFD3 ECHOES. RFD3 writes the whole specification
+        # into every per-design output and MERGES `extra` rather than replacing it, so this is
+        # what joins a scored design back to the target that produced it with no sidecar and no
+        # directory convention. Without it `itgt.common.corpus.target_from_spec` falls back to
+        # the spec's `input` -- on the steered path the one scaffold every lineage re-noises --
+        # and every steered design lands in ONE group, turning leave-one-group-out into
+        # leave-one-out. Merged under the existing `extra`, never over it: RFD3 adds its own keys
+        # there (`example_id`, `sampled_contig`) and a replacement would drop them.
+        extra = dict(block.get("extra") or {})
+        extra["itgt"] = {**dict(extra.get("itgt") or {}), **dict(stamp)}
+        block["extra"] = extra
 
     if emit_cfg_features:
         # OPT-IN AND OFF BY DEFAULT. The key spelling is unverified -- the source spec writes
@@ -613,13 +1064,29 @@ def render_input_spec(
         del block["length"]
         length_dropped = 1
 
-    applied = len(buried) + len(exposed)
+    written = {name for names in groups.values() for name in names}
+    # WHAT `conditioning_applied` COUNTS, and it is not "atoms written". On a `/2` anchor the
+    # partition spans the whole ligand while `engaged_atoms` is the selected patch, so counting
+    # everything written would report MORE applied than requested -- a number that reads like a
+    # bonus and means a different population. So it counts the ENGAGED atoms that reached a list,
+    # which is what the ToolSpec's integrity gate is about: did Model A's instruction survive.
+    # The whole-ligand figure is reported separately as `burial_levels_written`.
+    applied = len([a for a in engaged if a in written]) if levels else len(written)
     return spec, {
         "conditioning_requested": requested,
         "conditioning_applied": applied,
         "length_dropped": length_dropped,
         "template_lists_overridden": overrode,
         "tier": int(tier),
+        # 0 on a `/1` anchor, and that 0 is a measurement: it says this render came from the
+        # deterministic placeholder rather than from an interface target (backlog 123).
+        "burial_levels_written": len(levels),
+        # Non-zero only when `emit_partial_burial` is off, and then it is how many atoms lost the
+        # level the target gave them (backlog 125).
+        "partial_folded": partial_folded,
+        # How many atoms the template itself enumerated, which is what the subset guard above had
+        # to compare against. 0 means the template enumerated none and the guard did not run.
+        "template_atoms_known": len(template_atoms),
     }
 
 
@@ -865,6 +1332,7 @@ class RFD3SteeredDesignAgent(TaskAgent):
             buried_threshold=float(params.get("buried_threshold", 0.3)),
             emit_cfg_features=bool(params.get("emit_cfg_features", False)),
             tier=int(params.get("tier", 1)),
+            emit_partial_burial=bool(params.get("emit_partial_burial", True)),
         )
         if counts["conditioning_applied"] < 1:
             # Fails here rather than at the gate, because the gate runs after the task has
@@ -893,11 +1361,17 @@ class RFD3SteeredDesignAgent(TaskAgent):
 
 
 def mock_tier1_metrics(run: Tier1Run, counts: dict[str, int]) -> dict[str, float]:
-    """The four declared metrics plus the two conditioning counts, from one run.
+    """The four declared metrics plus the provenance counts, from one run.
 
     Shared by the twin and by whatever drives the real loop at M2, so the two cannot report
     the same names computed differently — the mistake EI.8 found between `anchor_entropy`'s
     twin and its tool.
+
+    **Every count the renderer returns except `tier` is reported**, and the three added by
+    backlog 123 are here for the same reason the first two were: each is an edit this tool made
+    to target identity, or a statement about which source the target came from, and a run's own
+    record has to show it rather than a log line somewhere. `tier` is a parameter the campaign
+    set, not something measured, so it stays out.
     """
     return {
         "ess_mean": run.ess_mean,
@@ -908,6 +1382,9 @@ def mock_tier1_metrics(run: Tier1Run, counts: dict[str, int]) -> dict[str, float
         "conditioning_applied": float(counts["conditioning_applied"]),
         "length_dropped": float(counts["length_dropped"]),
         "template_lists_overridden": float(counts["template_lists_overridden"]),
+        "burial_levels_written": float(counts["burial_levels_written"]),
+        "partial_folded": float(counts["partial_folded"]),
+        "template_atoms_known": float(counts["template_atoms_known"]),
     }
 
 
