@@ -40,7 +40,8 @@ site: {gpu_api: cuda, gpus_per_node: 1, nodes: 1, allow_external: false}
 # 40 GPU-h would shrink the DESIGN chain's own cap mid-run -- and that interlock failure is
 # `transient=True` (`:741`), so the symptom is a campaign that quietly produces less.
 #
-# Sized not to bind on a laptop: the twin declares 0.002 GPU-h, not the real tool's 8.1.
+# Sized not to bind on a laptop: the twin declares 0.002 GPU-h, not the real tool's 1.8
+# (8.1 until it was measured, job 24877649).
 budget:
   gpu_hours: 2.0
   cpu_hours: 2.0
@@ -68,7 +69,7 @@ params:
     instability: 0.0
 
 # `replicas: 1`, and it is the cap that makes `--model B` safe (see the header). A replicate of a
-# 8.1 GPU-h measurement costs 8.1 GPU-h and answers a question nobody asked --
+# GPU-h measurement costs the tool's declared GPU-h and answers a question nobody asked --
 # `md_replicates` inside the tool is where measurement precision lives.
 replicas: 1
 concurrency: 1

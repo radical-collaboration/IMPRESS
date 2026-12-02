@@ -45,8 +45,10 @@ ENVELOPE_LOW, ENVELOPE_HIGH = 96.0, 192.0
 #: be checked against a measurement that does not exist.
 DECLARATIONS: dict[str, tuple[float | None, str, float, str]] = {
     "asteer_labels/md_label": (
-        3.6, "gpu_hours", 8.1,
-        "source spec §5.5: ~2-3.6 GPU-h per design at 30 ns total (item 20)"),
+        0.793, "gpu_hours", 1.8,
+        "MEASURED, job 24877649 (2026-12-02): four designs x two leg lengths on A100-SXM4-40GB, "
+        "fitted affine, baseline ensemble 0.602-0.793 GPU-h per design. Replaces the declared "
+        "~2-3.6 of source spec §5.5 (item 20), which was never measured"),
     "asteer_labels/abfe_label": (
         8.0, "gpu_hours", 18.0,
         "source spec §5.5: ~3-8 GPU-h per ligand (item 20)"),
@@ -184,8 +186,14 @@ def test_the_labels_chain_is_refused_by_its_own_interlock_and_that_is_expected()
     """
     chain = _chain_cost(LABELS_CHAIN, "gpu_hours")
     needs = chain / PROVISIONAL_BUDGET_FRACTION
-    assert chain == pytest.approx(26.1)
-    assert needs == pytest.approx(261.0)
+    # ~~26.1 / 261.0~~ -- md_label's half was MEASURED on 2026-12-02 (job 24877649) and fell
+    # 8.1 -> 1.8, so the chain is 19.8 and needs 198. **The conclusion holds and the margin
+    # does not**: 198 clears a 192 envelope by 3%, where 261 cleared it by 36%. The whole of
+    # what is left is `abfe_label`'s 18.0, which is itself unmeasured and unimplemented
+    # (backlog 132) -- so if that figure is ever measured and falls the way this one did, the
+    # labels chain fits, and item 21's assert path stops being needed. Recorded as backlog 139.
+    assert chain == pytest.approx(19.8)
+    assert needs == pytest.approx(198.0)
     assert needs > ENVELOPE_HIGH, (
         "the labels chain now fits the envelope, so the assert path may no longer be needed -- "
         "which is a change to item 21's whole argument and wants saying out loud"
@@ -200,7 +208,10 @@ def test_md_label_alone_fits_and_abfe_label_alone_does_not():
     """
     md = _declared("asteer_labels/md_label", "gpu_hours") / PROVISIONAL_BUDGET_FRACTION
     abfe = _declared("asteer_labels/abfe_label", "gpu_hours") / PROVISIONAL_BUDGET_FRACTION
-    assert md == pytest.approx(81.0) and md <= ENVELOPE_LOW
+    # ~~81.0~~ 18.0, measured 2026-12-02 (job 24877649). The justification is unchanged and
+    # four and a half times stronger: md_label alone clears the LOW end of the envelope with
+    # a factor of five in hand, where it used to clear it with 15%.
+    assert md == pytest.approx(18.0) and md <= ENVELOPE_LOW
     assert abfe == pytest.approx(180.0) and abfe > ENVELOPE_LOW
     assert abfe <= ENVELOPE_HIGH, (
         "abfe_label alone no longer fits even the high end of the envelope, which changes "

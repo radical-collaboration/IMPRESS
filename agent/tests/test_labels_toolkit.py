@@ -166,13 +166,16 @@ def test_no_gate_bounds_the_measurement_itself(registry):
 
 
 def test_the_declared_costs_are_the_figures_the_split_was_argued_from(registry):
-    """8.1 and 18, which is why the chain became two campaigns (decision L1).
+    """~~8.1~~ **1.8** and 18, which is why the chain became two campaigns (decision L1).
 
-    Pinned because the arithmetic in item 36 rests on them: 8.1 needs 81 GPU-h available at the
-    interlock's 10% cap and fits a 96-192 envelope; 18 needs 180 and does not. If either figure
-    moves, that argument has to be re-made rather than quietly inherited.
+    Pinned because the arithmetic in item 36 rests on them, and **md_label's half was MEASURED
+    on 2026-12-02 (job 24877649) and moved 8.1 -> 1.8**, so the argument is re-made here rather
+    than quietly inherited: 1.8 needs 18 GPU-h available at the interlock's 10% cap, which the
+    96-192 envelope clears with room for a batch of ~11; 18.0 needs 180 and still does not.
+    **The split survives the measurement, and for a wider margin than it was argued with.**
+    `abfe_label`'s 18.0 is untouched and unmeasured: it is unimplemented (backlog 132).
     """
-    assert registry.get("md_label").cost_model.cost["gpu_hours"] == 8.1
+    assert registry.get("md_label").cost_model.cost["gpu_hours"] == 1.8
     assert registry.get("abfe_label").cost_model.cost["gpu_hours"] == 18.0
 
 

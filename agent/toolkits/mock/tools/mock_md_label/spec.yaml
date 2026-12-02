@@ -8,7 +8,8 @@
 #     twin declaring `mock_asd` would be ADMITTED by a campaign declaring tool_delivery: real.
 #
 # Ports and metric names are the real spec's, unchanged. The cost model and walltime are NOT: a
-# surrogate that declared 8.1 GPU-h would make a laptop campaign refuse its own chain at gate 5.
+# surrogate that declared the real tool's GPU-h (8.1 when this was written, 1.8 as measured on
+# 2026-12-02) would make a laptop campaign refuse its own chain at gate 5.
 id: mock_md_label
 toolkit: mock
 version: "0.1"

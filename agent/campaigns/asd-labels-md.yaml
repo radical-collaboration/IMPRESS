@@ -37,9 +37,14 @@ site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
 # (`:741`), so the symptom is a campaign that quietly produces less rather than one that stops.
 #
 # Sized from source spec 5.5's per-round envelope of 60-150 label GPU-hours, at the
-# MD end of decision L1's split: 96 admits a batch of roughly 11 designs at the 8.1
-# declared each, and 81 available is what md_label needs to clear the 10% cap -- so
-# this tool promotes the ordinary three-clean-runs way and needs no trust assertion.
+# MD end of decision L1's split. ~~96 admits a batch of roughly 11 designs at the 8.1
+# declared each, and 81 available is what md_label needs to clear the 10% cap~~ --
+# **md_label's cost was MEASURED on 2026-12-02 (job 24877649) and is now 1.8**, so 18 is
+# what clears the 10% cap and 96 admits a batch of roughly 53. The budget is left at 96
+# because it is this campaign's STANDALONE ceiling; under AuCaM `_narrow_budget` replaces
+# it with the `label` workflow's own limit, which is 20.0 and sized for the same ~11.
+# Either way this tool promotes the ordinary three-clean-runs way and needs no trust
+# assertion.
 budget:
   gpu_hours: 96.0
   cpu_hours: 64.0

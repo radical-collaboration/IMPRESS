@@ -51,7 +51,7 @@ declarations in the project:
 
 | Tool | Worst observed | Declared | Needs available, at the interlock's 10% cap |
 |---|---|---|---|
-| `md_label` | ~3.6 GPU-h | **8.1** | 81 GPU-h — **fits** a 96–192 per-round envelope |
+| `md_label` | **0.793 GPU-h, MEASURED** (job 24877649, 2026-12-02) | **1.8** | 18 GPU-h — **fits** a 96–192 per-round envelope, with room for a batch of ~11 |
 | `abfe_label` | ~8 GPU-h | **18** | 180 GPU-h — does **not** fit |
 
 That table is why the chain was split. `md_label` alone promotes the ordinary way: three

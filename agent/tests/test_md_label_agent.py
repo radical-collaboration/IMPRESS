@@ -221,7 +221,8 @@ def test_both_declared_ports_are_produced():
 
 def test_the_commitment_ceiling_is_derived_from_this_specs_own_resources():
     """Not a guess: one GPU for the declared walltime is the most one invocation can spend,
-    because the scheduler kills it there. The declared 8.1 is 90% of that."""
+    because the scheduler kills it there. The declared 1.8 is 20% of that -- it was 90% while
+    the figure was an unmeasured worst case (job 24877649 measured it)."""
     yaml = pytest.importorskip("yaml")
     spec = yaml.safe_load(SPEC.read_text())
     ceiling = spec["resources"]["gpus"] * spec["resources"]["walltime_s"] / 3600.0
@@ -229,16 +230,21 @@ def test_the_commitment_ceiling_is_derived_from_this_specs_own_resources():
     assert spec["cost_model"]["cost"]["gpu_hours"] <= ceiling
 
 
-def test_the_declared_cost_is_still_the_unmeasured_one_and_the_protocol_reports_what_replaces_it():
-    """**K6 did not refresh 8.1, and that is deliberate.**
+def test_the_declared_cost_is_the_measured_one_and_the_protocol_still_reports_what_set_it():
+    """~~**K6 did not refresh 8.1, and that is deliberate.**~~ **It did on 2026-12-02.**
 
-    It derives from a 3.6 that was never measured; a CPU figure extrapolated to an A100 would
-    be the same defect with a newer date. What the protocol emits instead is the measurement:
-    `ns_per_day` and `gpu_hours_observed`, beside the platform they were observed on.
+    K6 said what would replace the 8.1: "the first real GPU run prints the figure and item 21's
+    2.25x margin turns it into this line". Job 24877649 is that run -- four designs at 1.0 and
+    5.0 ns a leg on A100-SXM4-40GB, the baseline ensemble priced at 0.602-0.793 GPU-h, worst
+    x 2.25 = 1.78, declared 1.8.
+
+    The second half of this test is unchanged and is why the first could move: the protocol
+    emits `ns_per_day` and `gpu_hours_observed` beside the platform they were observed on, so
+    the declaration is checkable against every future run rather than against an argument.
     """
     yaml = pytest.importorskip("yaml")
     spec = yaml.safe_load(SPEC.read_text())
-    assert spec["cost_model"]["cost"]["gpu_hours"] == 8.1
+    assert spec["cost_model"]["cost"]["gpu_hours"] == 1.8
     fields = protocol.Measured().as_dict()
     for name in ("ns_per_day", "gpu_hours_observed", "wall_seconds", "platform"):
         assert name in fields
