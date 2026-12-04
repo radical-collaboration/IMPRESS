@@ -442,6 +442,80 @@ def test_work_directory_defaults_to_cwd_and_is_per_task(tmp_path, monkeypatch):
     assert explicit in workdir_for(Pinned(), "rfd3").parents
 
 
+def test_two_campaigns_with_different_roots_do_not_collide(tmp_path):
+    """J4's own prescribed test, and the behavioural half of asteer item 151.
+
+    THE NAMES COLLIDE BY CONSTRUCTION, which is why this matters and why the collision was
+    systematic rather than unlucky: run labels restart at `r0001` in every process
+    (`runtime/executor.py:388`), so `r0003_l0_s1_rfd3_anchored_design` is the name job A and
+    job B both produce. The ONLY thing that can separate them is the root, so the root is
+    what this pins -- the same node_id under two roots must give two directories, neither
+    inside the other.
+    """
+    from impress_a.tools._subprocess import workdir_for
+
+    a_root, b_root = tmp_path / "job_a", tmp_path / "job_b"
+
+    class Req:
+        node_id = "r0003:r0003_l0_s1_rfd3_anchored_design"
+        workdir = None
+
+    class A(Req):
+        workdir = str(a_root)
+
+    class B(Req):
+        workdir = str(b_root)
+
+    a, b = workdir_for(A(), "rfd3"), workdir_for(B(), "rfd3")
+    assert a != b, "two jobs' identically-named tasks must not share a directory"
+    assert a.name == b.name, "the names SHOULD match -- that is the hazard being contained"
+    assert a_root in a.parents and b_root in b.parents
+    assert b_root not in a.parents and a_root not in b.parents
+
+    # And the harvest that made this a correctness bug rather than clutter: an adapter globs
+    # its own workdir after the run, so a stray file in one must not be visible from the other.
+    (a / "backbone_0.pdb").write_text("from the previous job")
+    assert not list(b.glob("*.pdb")), (
+        "job B can see job A's artifacts, which is how a second job adopts the first's "
+        "outputs as its own (item 151)"
+    )
+
+
+def test_the_campaign_hands_its_own_root_to_the_dispatcher():
+    """J4 / asteer item 151: a task's workdir is the campaign's, not the process CWD's.
+
+    `workdir_for` falls back to `Path.cwd()` when `TaskRequest.workdir` is None, and the
+    executor never passed one -- so under a launcher that does not `cd` into a job-scoped
+    directory first, EVERY JOB WROTE INTO THE SAME TASK DIRECTORIES. Measured in job
+    24981542: 37 of 37 task directories predated that job and 0 were created by it, with the
+    previous job's `backbone_0.pdb` beside this one's `.cif.gz`. Adapters harvest results by
+    globbing their own workdir afterwards, so that is a correctness bug and not only clutter.
+
+    Read as source rather than exercised, because the call sits inside `start()` behind a
+    live engine. The two halves it rests on are covered behaviourally elsewhere:
+    `test_stage_block` drives `StageExecutor(workdir=...)` through to `req.workdir`, and
+    `test_work_directory_defaults_to_cwd_and_is_per_task` above pins what `workdir_for` does
+    with it. What is left -- and all this guards -- is that the argument is passed at all. It
+    was plumbed end to end and simply never supplied.
+    """
+    import inspect
+
+    from impress_a.runtime.executor import CampaignExecutor
+
+    source = inspect.getsource(CampaignExecutor)
+    call = source.split("StageExecutor(", 1)
+    assert len(call) == 2, "the executor no longer constructs a StageExecutor"
+    head = call[1].split(")", 1)[0]
+    assert "workdir=" in head, (
+        "CampaignExecutor builds its StageExecutor without a workdir, so every task falls "
+        "back to the process CWD and two jobs share one directory tree (item 151)"
+    )
+    assert "self.root" in head, (
+        "the workdir must be the campaign's own root -- the directory ProvenanceLog, "
+        "JobLedger and TaskLedger are already given -- and not some other path"
+    )
+
+
 def test_a_campaign_that_never_mentions_replicas_is_not_capped():
     """`replicas` is a cap, so its unset value must mean "no cap" - not 1.
 

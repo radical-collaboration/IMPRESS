@@ -2446,11 +2446,26 @@ that the *value* is not in a spec; not by design that the *name* is not. A `requ
 executables: [...]}` block on `ToolSpec`, read by `preflight` and by J1's hook, would make it one
 copy. Neighbour of E1.
 
-**J4. `TaskRequest.workdir` is never set.** `StageExecutor` takes a `workdir` and the executor
-does not pass one (`runtime/executor.py:1459`), so every task writes under the process CWD.
-Correct on Delta only because `delta_gpu_run.sh` changes directory first; a campaign started
-from a checkout writes `work/` into it. Pass the campaign root, as `make_engine` already is.
-Test: two campaigns with different `root`s started from one CWD write disjoint `work/` trees.
+**J4. `TaskRequest.workdir` is never set.** ~~`StageExecutor` takes a `workdir` and the executor
+does not pass one (`runtime/executor.py:1459`), so every task writes under the process CWD.~~
+**FIXED 2026-12-04**: `CampaignExecutor` now passes `workdir=str(self.root)`, the same root
+`make_engine`, `ProvenanceLog`, `JobLedger` and `TaskLedger` already get. The row's own
+prescribed test is in `tests/test_real_toolkits.py`
+(`test_two_campaigns_with_different_roots_do_not_collide`), beside a source-level guard that the
+argument is passed at all.
+
+**This row understated it, and the understatement is the part worth keeping.** It read as tidiness
+— *"a campaign started from a checkout writes `work/` into it"* — because the known caller,
+`delta_gpu_run.sh`, `cd`s first. **A launcher that does not `cd` makes it a CORRECTNESS bug**, and
+one does: AuCaM's `delta_sbatch.sh` `cd`s to a static campaign directory, so every job wrote into
+the *same* task directories. Measured in job `24981542` (asteer item 151): of 37 task directories,
+**37 predated the job and 0 were created by it**, the previous job's `backbone_0.pdb` sitting
+beside this one's `.cif.gz`. Run labels restart at `r0001` in every process
+(`runtime/executor.py:388`), so the names collide **by construction**. Because the adapters harvest
+results by globbing their own workdir *after* the run (`rfd3_agents.py:362`, `boltz_agents.py:285`,
+`ligandmpnn_agents.py:222`), a second job can adopt the first's files as its own outputs — the
+likely reading of a `BadGzipFile` on a half-written artifact, and of boltz reading an empty
+manifest after its own stdout said *"All inputs are already processed"*.
 
 **J5. The Rosetta adapters pass no `env` to `run_cmd`.** `_run_worker`
 (`tools/rosetta_agents.py:290`) omits it where the other three adapters pass `child_env(req)`.

@@ -1793,7 +1793,27 @@ class CampaignExecutor:
         # campaign, here, because this is the one place that knows the computed number (105).
         warn_if_the_environment_displaced_the_share(threads)
         hosts = tuple(str(n["id"]) for n in self.topology if n.get("id"))
+        # A TASK'S WORKING DIRECTORY BELONGS TO THE CAMPAIGN, NOT TO WHATEVER DIRECTORY THE
+        # PROCESS HAPPENS TO BE IN (J4, asteer item 151). `workdir_for` falls back to
+        # `Path.cwd()` when this is None (`tools/_subprocess.py:175`), and it was None at every
+        # caller: the parameter has been plumbed from here to `TaskRequest.workdir` all along
+        # and was simply never passed. It stayed invisible because `scripts/delta_gpu_run.sh`
+        # `cd`s into a job-scoped directory first -- a launcher that does not, such as AuCaM's
+        # `delta_sbatch.sh`, put every job's tasks in the SAME directories.
+        #
+        # Measured rather than theorised: of the 37 task directories under AuCaM's campaign
+        # directory after job 24981542, 37 predated that job and 0 were created by it, with the
+        # previous job's `backbone_0.pdb` sitting beside this one's `.cif.gz`. That is worse
+        # than untidy, because adapters harvest their results by GLOBBING THIS DIRECTORY after
+        # the run (`rfd3_agents.py:362`, `boltz_agents.py:285`, `ligandmpnn_agents.py:222`): a
+        # second job can adopt the first's files as its own outputs, and
+        # `asteer_design_agents.py:1243` raises `NoCandidateModels` on stray leftovers.
+        #
+        # `self.root` is `spec.root / campaign_id`, already given to `make_engine`,
+        # `ProvenanceLog`, `JobLedger` and `TaskLedger`. This was the one consumer left out,
+        # which is why a run root held `jobs/` and `provenance/` and no `work/` at all.
         self.dispatcher = StageExecutor(self.flow, self.reg, self.spec.backend,
+                                        workdir=str(self.root),
                                         gpus_per_node=self.spec.site.gpus_per_node,
                                         threads=threads, hosts=hosts,
                                         command_slots=command_slots(self.spec.backend,
