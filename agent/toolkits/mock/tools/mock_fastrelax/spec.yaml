@@ -28,6 +28,17 @@ qc_gates:
   # Acceptance: upstream's calibrated PROD values, copied verbatim. Two gates on one metric
   # with different roles is what decision 0013 is for - +1500 means the tool broke, -12 means
   # the design fell short, and only the first costs a pattern its trust.
+  #
+  # `fa_rep` BELOW IS 100.0 AND THE REAL TOOL'S IS NOW 168.0 (2026-12-06, backlog 160). The
+  # divergence is deliberate and must not be "fixed" by copying the new number across. This
+  # bar is not a judgement about a pose, it is a FIXTURE against a synthetic generator:
+  # `mock_smb_agents.py` draws fa_rep as `150 - 90*q - 8*(cycles-1) - 5*(nstruct-1) +/- 6`, so
+  # 100.0 sits inside its range and the gate fires for a weak draw and clears for a strong one.
+  # That is what makes it a tuning signal the mock campaign's reasoner can act on
+  # (`campaigns/README.md`'s 0.70 row lists it among the acceptance gates that drive one). At
+  # 168.0 it would never fire against this generator, and the mock chain would quietly stop
+  # exercising the behaviour it exists to exercise. The real bar moved because real poses
+  # measured 140-199; this generator does not produce those and is not evidence about them.
   - {id: metric_in_range, role: acceptance, params: {metric: total_score, max: -250.0}}
   - {id: metric_in_range, role: acceptance, params: {metric: fa_rep, max: 100.0}}
   - {id: metric_in_range, role: acceptance,

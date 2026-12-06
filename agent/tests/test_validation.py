@@ -302,7 +302,10 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
                           ("boltz_predict", "ligand_iptm"),
                           # Backlog G4: upstream's own calibrated PROD values, verified
                           # against `run_small_molecule_binding.py`'s PROD instance -
-                          # fa_rep 100.0, score -250.0, interact -8.0, ss_fraction 0.5.
+                          # score -250.0, interact -8.0, ss_fraction 0.5. `fa_rep` was one of
+                          # them and is now this project's own at 168.0 (backlog 160,
+                          # 2026-12-06); this set asserts WHICH gates exist, so the number
+                          # lives in `test_real_toolkits.py` and only the sentence moves here.
                           # The ASD design chain, which arrived in this checkout on 2026-11-21.
                           # `n_engaged_atoms` is Model A's anchor set being too small to steer
                           # with; `ss_fraction` is `rfd3_design`'s own floor at its own number,

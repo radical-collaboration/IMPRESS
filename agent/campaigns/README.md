@@ -48,9 +48,17 @@ upstream's metrics into a seeded RNG. They model no chemistry.
 | `metric_in_range` | `ss_fraction >= 0.5` | acceptance |
 | `metric_in_range` | `overall_confidence >= 0.4`, `ligand_confidence >= 0.4` | acceptance |
 | `metric_in_range` | `total_score <= 0`, `fa_rep <= 500` | integrity (did the relax converge) |
-| `metric_in_range` | `total_score <= -250`, `fa_rep <= 100`, `interaction_energy <= -8.0` | acceptance |
+| `metric_in_range` | `total_score <= -250`, **`fa_rep <= 168`**, `interaction_energy <= -8.0` | acceptance |
 | `metric_in_range` | `shape_complementarity >= 0.55` | acceptance |
 | `metric_in_range` | `complex_plddt >= 0.75`, `ligand_iptm >= 0.4` | acceptance |
+
+**`fa_rep` is the one bar in this table that is not upstream's PROD value.** It moved
+`100 -> 168` on 2026-12-06 (backlog 160): at 100 it rejected every design the steered arm
+had ever produced -- 80 nodes over five jobs, 0 `pass` -- and a FAIL is dropped by
+`tree.live()`, so nothing was ever selectable to label. 168 is the first whole number not
+tighter than those designs' median, 167.0006. The integrity bound at `fa_rep <= 500` did
+not move. The mock twin's acceptance bar is deliberately still 100 and must not be
+synchronised: see `toolkits/mock/tools/mock_fastrelax/spec.yaml`.
 
 So a reading that clears `complex_plddt >= 0.75` here cleared the bar the Delta arms
 measure against, and the difference between an **integrity** failure (the tool broke; the

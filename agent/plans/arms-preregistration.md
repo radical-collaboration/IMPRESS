@@ -210,6 +210,31 @@ comparison.
 > **zero failing integrity rows**. Its one acceptance shortfall - `metric_in_range[fa_rep]` on
 > `fastrelax` - is printed as an observation under Amendment 3 and is not a gate result.
 
+> **Amendment 7, 2026-12-06, AFTER the arms ran — and it changes NO figure this experiment
+> reported.** `fastrelax`'s `fa_rep` acceptance bar, one of the five numbers §2 defines **T2**
+> with, moved **100.0 -> 168.0** in the shared tool spec (backlog 160). Every figure in the
+> production result — the 912 draws, the T1/T2/T3 counts, `impress-a compare`'s contrasts,
+> `T2/node-h` of D 5.495 / A 4.746 / B 2.744 / C 2.000, pooled `p_T2` 0.0658 — **was computed
+> at 100.0, stands at 100.0, and is not recomputed here.** Each arm's `provenance/results.jsonl`
+> records the threshold on the row beside the observation, so the run remains readable against
+> the bar it was judged by without anyone trusting this paragraph.
+>
+> **Why it moved, and why not for this experiment.** The ASD steered arm shares this tool spec
+> and at 100.0 the gate rejected **every design it has ever produced** — 80 nodes over five
+> jobs, 0 `pass`, `fa_rep` 140.2 to 198.7 — which left `tree.live()` empty and E6 with nothing
+> to label. The user's rule was *no tighter than the median of the observed designs*, and
+> 167.0006 is that median. Nothing about the four-arm comparison asked for this and nothing in
+> it is improved by it: it is a change made for a different campaign that happens to share one
+> file.
+>
+> **What it means for anyone who recounts.** On these 912 nodes the new bar takes acceptance
+> from **144 (15.8%) to 385 (42.2%)** — per arm, D 17 -> 84, A 14 -> 90, B 43 -> 98, C 70 ->
+> 113. That is a **different endpoint**, not a correction of this one, and a comparison that
+> mixes the two is comparing two definitions of T2. If the arms are ever re-judged at 168.0 it
+> is a new analysis with its own pre-registration; §5's decision rule is not re-run against it.
+> The `ss_fraction >= 0.5`, `total_score <= -250`, `interaction_energy <= -8` and
+> `shape_complementarity >= 0.55` halves of T2 did not move, and neither did T3's two.
+
 Spec: `campaigns/delta-small-molecule-arms.yaml`, one file, four arms, `--model` the only
 difference. Smoke: `campaigns/delta-small-molecule-arms-smoke.yaml`, identical science.
 
@@ -239,6 +264,10 @@ the executable form of this section.
 T2: `total_score <= -250`, `fa_rep <= 100`, `interaction_energy <= -8`,
 `shape_complementarity >= 0.55`, `ss_fraction >= 0.5`. T3 adds `complex_plddt >= 0.75` and
 `ligand_iptm >= 0.4`.
+
+**`fa_rep <= 100` is the bar THIS experiment was judged by and the line above is left as it was
+written.** The tool spec's bar moved to 168.0 on 2026-12-06, after the arms ran; see Amendment 7.
+Recomputing T2 here would make this document describe an analysis nobody performed.
 
 Every number is upstream's own calibrated `PROD` instance in
 `examples/small_molecule_binding/run_small_molecule_binding.py`, verified against that file

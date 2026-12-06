@@ -227,6 +227,11 @@ params:
     # `fa_rep <= 100`, `interaction_energy <= -8`) -- two gates on one metric with different
     # roles, which is what decision 0013 is for: +1500 means the tool broke and costs the
     # pattern its trust, -12 means the design fell short and does not.
+    #
+    # THE REAL TOOL'S `fa_rep` ACCEPTANCE BAR IS 168.0 SINCE 2026-12-06 (backlog 160) AND THIS
+    # TWIN'S IS STILL 100.0, deliberately. The twin's bar is a fixture against a synthetic
+    # generator, not a judgement about a pose, and a bar outside that generator's range stops
+    # being a signal the reasoner can act on. `mock_fastrelax/spec.yaml` carries the argument.
     nstruct: 1
     relax_cycles: 3
 

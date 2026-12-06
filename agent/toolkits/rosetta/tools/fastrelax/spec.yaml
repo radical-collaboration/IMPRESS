@@ -35,18 +35,61 @@ qc_gates:
   # not computed at all until phase 10.
   - {id: metrics_reported,
      params: {metrics: [total_score, fa_rep, interaction_energy]}}
-  # ---- acceptance: upstream's own calibrated PROD values (backlog G4) -------------------
+  # ---- acceptance: upstream's calibrated PROD values, except fa_rep (G4, then 160) ------
   # From examples/small_molecule_binding's PROD profile, which has months of multi-node
   # campaigns behind it: `relax_max_total_score: -250.0`, `relax_max_fa_rep: 100.0`,
   # `relax_max_interaction_energy: -8.0`. Two gates on one metric with different roles is
   # exactly what decision 0013 is for: +1500 means the tool broke, -12 means the design fell
   # short, and only the first should cost a pattern its trust.
   #
-  # Job 22692304 - this project's best run, `6/6 tasks ok` - FAILS two of these (fa_rep 109.4
+  # Job 22692304 - this project's best run, `6/6 tasks ok` - FAILED two of these (fa_rep 109.4
   # against 100) and was unscorable on the third. That is the point of closing G4: the figures
-  # a campaign steers by and the figures it is judged on were different numbers.
+  # a campaign steers by and the figures it is judged on were different numbers. That same run
+  # now CLEARS fa_rep, because the bar below moved. That sentence was written here on
+  # 2026-11-07 and nobody read it back until 2026-12-06, which is the other half of why 160
+  # cost an allocation to find.
+  #
+  # ---- fa_rep's bar is THIS PROJECT'S OWN as of 2026-12-06, no longer upstream's ------------
+  # `total_score` and `interaction_energy` below are still PROD's. `fa_rep` is not: it moved
+  # 100.0 -> 168.0 by the user's decision, taken on the measurement in backlog 160 and recorded
+  # in asteer `plans/2026-12-06-fa-rep-bar-episode.md`.
+  #
+  # WHY. At 100.0 this one gate rejected EVERY design the steered arm has ever produced - 80
+  # nodes over five jobs (24974004, 24981542, 24988747, 24997729, 25013700), **0 `pass`**,
+  # fa_rep 140.2 to 198.7 - and a FAIL is dropped by `tree.live()`, so nothing was ever
+  # selectable to label and E6's loop could not take its first step. The decision is to loosen
+  # the bar far enough to OBSERVE completed chains and campaign iteration, under one rule the
+  # user set: **no tighter than the median of the observed designs.**
+  #
+  # WHERE 168.0 COMES FROM. The median fa_rep of those designs is 167.0006 over the 78 of 80
+  # that reached this tool, so 168.0 is the first whole number that is not tighter than it. It
+  # is a floor the rule picked and not a yield target: 167.0 and 168.0 make the same 22 of 80
+  # nodes rankable, which is what a bar chosen by a rule rather than by its result looks like.
+  #
+  # WHAT IT COSTS, MEASURED ON BOTH POPULATIONS rather than argued. Steered arm: 22 of 80 nodes
+  # become rankable and 15 of its 16 launches offer at least one design, where all 16 offered
+  # none. Control arm `arms-prod-20261129` (912 nodes; this file is SHARED, so the bar moves
+  # for it too): acceptance rises from 144 (15.8%) to 385 (42.2%). That is the price of one bar
+  # for both arms and it is paid deliberately - `campaigns/asd-smb-delta.yaml` carries upstream's
+  # thresholds "copied rather than softened ... these two campaigns are meant to be read against
+  # each other", so a steered-only override would have been the easier change and the wrong one.
+  # The production run's own T2 figures were computed at 100.0, stand at 100.0, and are not
+  # recomputed here; `plans/arms-preregistration.md` carries that as amendment 7.
+  #
+  # WHAT WOULD MOVE IT AGAIN - determination 1, this is a BASELINE and not a finding. The gate
+  # is reachable: 31.1% of control-arm nodes sit at or below 100.0 and 685 of 912 sit at or
+  # below 168.0, while the steered arm's best of 80 is 140.2. Whether that gap belongs to
+  # anchored diffusion is NOT attributed: the two chains differ at exactly one stage
+  # (`liganchor_propose` + `rfd3_anchored_design` against `rfd3_design`) and every stage from
+  # `ligandmpnn_design` down takes identical params, which is an association and not a cause.
+  # What would attribute it is a paired run at one target with the relax half held fixed, and a
+  # bar re-derived from that run REPLACES this one.
+  #
+  # THE INTEGRITY BOUND IS UNTOUCHED at `fa_rep <= 500` above, and that is what makes this safe
+  # to move: a pose that blew up is still caught as a tool failure, and only a design that fell
+  # short is now let through to be ranked.
   - {id: metric_in_range, role: acceptance, params: {metric: total_score, max: -250.0}}
-  - {id: metric_in_range, role: acceptance, params: {metric: fa_rep, max: 100.0}}
+  - {id: metric_in_range, role: acceptance, params: {metric: fa_rep, max: 168.0}}
   - {id: metric_in_range, role: acceptance,
      params: {metric: interaction_energy, max: -8.0}}
 # COST IS CPU-HOURS, WHICH IS WALL x CORES - and this figure was computed as wall alone.

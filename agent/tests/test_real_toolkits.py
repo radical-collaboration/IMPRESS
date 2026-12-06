@@ -1347,7 +1347,8 @@ def test_packmin_does_not_gate_on_a_relaxed_score(reg):
         "fastrelax converging is still the only judgement of an exploded pose, so the WIDE " \
         "divergence bounds must stay integrity whatever the acceptance thresholds are"
     assert relax[("total_score", "acceptance")] == -250.0
-    assert relax[("fa_rep", "acceptance")] == 100.0
+    assert relax[("fa_rep", "acceptance")] == 168.0, \
+        "this one is no longer upstream's: backlog 160 moved it 100.0 -> 168.0 on 2026-12-06"
     assert relax[("interaction_energy", "acceptance")] == -8.0, \
         "upstream's own calibrated PROD values, as acceptance gates (backlog G4)"
 
@@ -2039,7 +2040,7 @@ def test_no_rosetta_metric_is_defaulted_to_zero(reg):
             f"a broken score function reads as a perfectly packed structure")
 
 
-def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
+def test_every_calibrated_threshold_is_upstreams_prod_value_or_says_why_not(reg):
     """The four numbers, once, with their source - so a later edit has to argue with it.
 
     Read off `examples/small_molecule_binding/run_small_molecule_binding.py`'s `PROD`
@@ -2047,6 +2048,15 @@ def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
     `fastrelax_max_fa_rep=100.0`, `fastrelax_max_score=-250.0` (data range -193 to -510),
     `fastrelax_max_interact=-8.0` (p75 = -8.8), `interface_min_sc=0.55`,
     `backbone_min_ss_fraction=0.5`, `fold_min_plddt=75.0`.
+
+    **ONE OF THEM IS NO LONGER UPSTREAM'S, AND THIS TEST IS WHERE THAT IS DECLARED.**
+    `fastrelax.fa_rep` moved 100.0 -> 168.0 on 2026-12-06 (backlog 160). The guard did its
+    job: it is the thing a later edit had to argue with, so the argument is written down
+    rather than lost. At 100.0 the gate rejected every design the steered arm had ever
+    produced - 80 nodes over five jobs, 0 `pass`, fa_rep 140.2 to 198.7 - and `tree.live()`
+    drops a FAIL, so nothing was ever selectable to label. 168.0 is the first whole number not
+    tighter than those designs' median of 167.0006, which is the rule the user set. The test
+    name changed with the fact: five of the six still match PROD and the sixth says why not.
 
     `fold_min_plddt` is the one that needs its rescale stated: it is a 0-100 figure upstream
     and `complex_plddt` here is the 0-1 one, so 75.0 becomes 0.75. And `fold_min_ligand_iptm`
@@ -2060,7 +2070,8 @@ def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
                 return g.params.get("min"), g.params.get("max")
         raise AssertionError(f"no acceptance gate on {tool}.{metric}")
 
-    assert acceptance("fastrelax", "fa_rep") == (None, 100.0)
+    assert acceptance("fastrelax", "fa_rep") == (None, 168.0), \
+        "backlog 160, 2026-12-06: no tighter than the observed designs' median of 167.0006"
     assert acceptance("fastrelax", "total_score") == (None, -250.0)
     assert acceptance("fastrelax", "interaction_energy") == (None, -8.0)
     assert acceptance("filter_shape", "shape_complementarity")[0] == 0.55

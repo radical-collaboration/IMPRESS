@@ -612,6 +612,14 @@ def test_the_preregistration_exists_and_states_what_it_must():
         "11724f84f2ae9ad3",
         "void",                                       # what disqualifies an arm
         "do not retune the cost models",              # A11
+        # Amendment 7. The one rule this document needed AFTER the numbers arrived: the shared
+        # `fastrelax` spec's `fa_rep` acceptance bar moved 100.0 -> 168.0 on 2026-12-06 for a
+        # different campaign, and T2 is defined by it. Every figure here was computed at 100.0.
+        # Re-judging these 912 nodes at 168.0 takes acceptance from 144 to 385 - that is a
+        # DIFFERENT endpoint, not a correction, and a comparison mixing the two compares two
+        # definitions of T2. The guard exists so the bar a figure was judged by cannot go
+        # unstated once the file no longer carries it.
+        "stands at 100.0",
         "no-go on the yield comparison",              # the escape hatch
     ):
         assert rule in text, f"the pre-registration does not state: {rule!r}"
