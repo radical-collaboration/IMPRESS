@@ -1,0 +1,117 @@
+# THE ONE-HOUR SHAKEDOWN COPY OF `asd-labels-md.yaml`. ITS LABELS ARE NOT LABELS.
+#
+# **NOTHING THIS FILE PRODUCES MAY ENTER THE CORPUS E6 TRAINS ON**, and that is enforced by the
+# launcher rather than by this sentence: `probes/e6_shakedown.sh` points `ASD_LABEL_ROOT`,
+# `ASD_REGISTRY_ROOT` and the corpus at `asd-runs/shakedown/*` and never at the shared
+# `asd-runs/{labels,registry}`. A 1 ns leg is a sixth of the baseline ensemble's sampling; a
+# number from it describes the approach to equilibrium, not a pocket.
+#
+# WHAT IS DIFFERENT, exhaustively -- the sampling length, and the id:
+#
+#   apo_ns / holo_ns   5.0 -> 1.0   **1.0 IS THE FLOOR THE TOOL ALLOWS**, not a chosen number:
+#                                   `toolkits/asteer_labels/tools/md_label/spec.yaml` declares
+#                                   `min: 1.0` on both, so this is as short as a label can be
+#                                   made without editing the tool, which a shakedown may not do.
+#                                   Priced from the affine fit measured in job `24877649`
+#                                   (FIXED 40.3-42.6 s, RATE 921-1218 ns/day): 3 x (1 + 1) ns
+#                                   = 6 ns sampled is **~8-10 min and ~0.15 GPU-h per design**,
+#                                   against the baseline ensemble's 0.602-0.793.
+#   md_replicates      3 -> 3       UNCHANGED, and the one knob it would be cheapest to cut.
+#                                   One replicate costs a third as much and produces NO SIGMA,
+#                                   and the sigma path is one of the links this run exists to
+#                                   exercise: backlog 145 landed `read_label_spreads` and
+#                                   `write_label_records`'s sigma handling 2026-12-03 and **no
+#                                   production run has executed either**.
+#   campaign_id                     so a shakedown's label dirs are never mistaken for E6's.
+#
+# WHAT A SHORTER LEG DOES **NOT** CHANGE, measured and not assumed -- and this is the finding
+# that made this file worth writing at all. `md_label` carries an INTEGRITY gate
+# `metric_in_range(rmsd_plateau_frac, min 0.5)`, and in job `24877649` the same four designs
+# read **0.165 / 0.005 / 0.050 / 0.070 at 1 ns and 0.042 / 0.000 / 0.003 / 0.060 at 5 ns** --
+# every one of eight runs an order of magnitude under the bar, and LOWER at the longer leg in
+# 4 of 4. So this file is not expected to clear that gate, and **neither is `asd-labels-md.yaml`
+# at its own 5 ns**. See the shakedown episode: the consequence is that a label node is
+# QC-FAIL, never reaches `tree.live()`, and `_best_composite` writes no record.
+
+campaign_id: asd-labels-md-shakedown
+goal: "Measure preorganisation for the batch the acquisition decision selected"
+
+# Dragon from M2, because these are the long multi-GPU-hour tasks CON-3's slot ceiling is sized
+# against: each one holds a concurrent-task slot for hours, which is the longest-held transient in
+# the whole system and the reason item 18 measured with a long hold in the probe.
+backend: dragon
+backend_config: {}
+
+tool_delivery: real
+
+max_cycles: 1
+stagnation_limit: 1
+target_front: 1
+
+site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
+
+# ITS OWN BUDGET, which is the whole reason this is a separate campaign (CON-9). The interlock cap
+# is `available(dim) * 0.10` where `available = remaining - reserved` (`core/budget.py:113`-`:115`,
+# read at `runtime/executor.py:738`), so a label batch drawing on the design campaign's declared
+# 40 GPU-h would shrink the DESIGN chain's own cap mid-run -- and that failure is `transient=True`
+# (`:741`), so the symptom is a campaign that quietly produces less rather than one that stops.
+#
+# Sized from source spec 5.5's per-round envelope of 60-150 label GPU-hours, at the
+# MD end of decision L1's split. ~~96 admits a batch of roughly 11 designs at the 8.1
+# declared each, and 81 available is what md_label needs to clear the 10% cap~~ --
+# **md_label's cost was MEASURED on 2026-12-02 (job 24877649) and is now 1.8**, so 18 is
+# what clears the 10% cap and 96 admits a batch of roughly 53. The budget is left at 96
+# because it is this campaign's STANDALONE ceiling; under AuCaM `_narrow_budget` replaces
+# it with the `label` workflow's own limit, which is 20.0 and sized for the same ~11.
+# Either way this tool promotes the ordinary three-clean-runs way and needs no trust
+# assertion.
+budget:
+  gpu_hours: 96.0
+  cpu_hours: 64.0
+
+stages: [md_label]
+
+params:
+  md_label:
+    # Set per launch by the dispatcher, through `LaunchRequest.context` -- the value here is
+    # a placeholder that the agent's own root-input check refuses if it ever survives to a run.
+    design_dir: ""
+    # K1's parameter artifact, and the ONE place the single-ligand degeneracy is an advantage:
+    # there is exactly one ligand across every archive, so the campaign can name its
+    # parameterisation once instead of carrying one per design. It is set here rather than
+    # defaulted in the spec because this artifact records the force field -- GAFF2/AM1-BCC, not
+    # CGenFF -- and a force field is part of what a measured number means (K1).
+    md_params_dir: campaigns/data/alr/md
+    # THE BASELINE ENSEMBLE (the baseline determination, 2026-11-24:
+    # plans/2026-11-23-md-labels.md#sizing). Three replicas at 5 ns a leg rather than one at
+    # 15: 30 ns per design either way, the same required sampling rate, the same walltime --
+    # and a sigma instead of none. The spread is what LabelRecord.sigma carries, what Model
+    # B's heteroscedastic NLL consumes and what Model C's GP takes as train_Yvar, and
+    # acquisition.rank refuses a candidate that has none, so one replica is the single setting
+    # under which this whole campaign produces nothing the stack can use.
+    #
+    # 5 ns is a FLOOR and is the weakest part of the baseline. Pocket Ca RMSD and ligand RMSF
+    # are fine at 5 ns; rotamer entropy over chi1/chi2 populates three bins thinly, so its
+    # value is the least trustworthy of the three and its sigma should be the largest. The
+    # sizing table says what each longer row costs; `ns_per_day` from the first real run is
+    # the one measurement that decides which to use, and nothing here is frozen until then.
+    # ~~5.0~~ -> 1.0, THE TOOL'S OWN DECLARED MINIMUM. See the header: this is a shakedown
+    # length, it is a sixth of the baseline ensemble's sampling, and the numbers it produces
+    # are not labels.
+    apo_ns: 1.0
+    holo_ns: 1.0
+    # NOT cut. Three replicates is what gives the measurement a sigma, and the sigma path is
+    # one of the things this run is here to execute for the first time (backlog 145).
+    md_replicates: 3
+
+replicas: 1
+concurrency: 2
+
+# Objectives REPORT, they do not bound (decision 0013). Convergence is an integrity gate on the
+# tool: a run that did not converge is the instrument failing, not the design being weak, and a
+# bounded objective here would file it under the wrong heading and leave the pattern's trust
+# intact so the next batch runs the same broken instrument.
+objectives:
+  - {name: preorg_rmsd,     direction: minimize}
+  - {name: rotamer_entropy, direction: minimize}
+  - {name: ligand_rmsf,     direction: minimize}

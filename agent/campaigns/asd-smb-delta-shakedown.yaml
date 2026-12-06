@@ -1,0 +1,194 @@
+# THE ONE-HOUR SHAKEDOWN COPY OF `asd-smb-delta.yaml`. NOT E6, AND NOT EVIDENCE ABOUT A DESIGN.
+#
+# WHY IT EXISTS, in the user's own words 2026-12-06: *"run a test version of E6 on a 1-hour
+# interactive allocation so we aren't waiting a day to find the workflow broken inside 20 minutes
+# walltime, as we have now done at least twice."* Those twice are jobs `24906887` (argparse
+# refused the argv in 26 s of a 4 h allocation) and `24993527` (a stale `CM_DIR` ended one in
+# 10 s); `24997729` and `25013700` are two more that ran longer and still answered nothing.
+#
+# THE RULE THIS FILE KEEPS, and it is the only thing that makes a shakedown informative about the
+# run it stands in for: **it changes STOPPING RULES AND IDENTIFIERS ONLY.** Not one stage,
+# parameter, gate, objective, bound or threshold differs from `asd-smb-delta.yaml`. A shakedown
+# that designs differently is a shakedown of a different chain, and the first thing anyone would
+# ask of its result is whether the difference caused it.
+#
+# WHAT IS DIFFERENT, exhaustively -- two stopping rules and two names:
+#
+#   max_cycles    20 -> 4    `25013700` measured a cycle of this chain at ~3.3 min with two
+#                            launches resident on one node (four reaps in 830.5 s of wall), so
+#                            4 bounds a launch at ~14 min inside a 60 min allocation. 20 would
+#                            be ~66 min and the label half would never be reached.
+#   target_front  unset -> 1 stop as soon as ONE front member satisfies every bounded objective,
+#                            i.e. as soon as there is a design worth labelling. `max_cycles` is
+#                            the bound that is certain; this one can only make it shorter.
+#   campaign_id              so a shakedown's run root, corpus rows and label ids can never be
+#                            confused with E6's in a directory listing.
+#   design_campaign_id       the attribution a `preorg_score` request carries to the shared
+#                            stream. NOT cosmetic: left at `asd-smb-delta` every shakedown
+#                            request would be logged as E6's, which is the class of mislabelling
+#                            backlog 151 cost two allocations to.
+#
+# WHAT IT COSTS, stated so nobody reads more into the result than is there. At 4 cycles this
+# launch draws a SMALLER SAMPLE than E6's 20 would, and after the `fa_rep` recalibration
+# (backlog 160, IMPRESS `410fe66`) the measured yield is a MEDIAN OF 1 rankable design per
+# launch of roughly this size. So **0 designs from one shakedown launch is inside the measured
+# spread and is not by itself a finding**; 0 across every launch of a run is.
+
+campaign_id: asd-smb-delta-shakedown
+goal: "Design a small-molecule binder anchored on a named interface target, scored for pocket
+       preorganisation by Model B"
+
+backend: dragon
+backend_config: {}
+# The three timeouts are `delta-small-molecule.yaml`'s, for its measured reasons: rhapsody's
+# Dragon backend builds Batch() synchronously with no await points, so a stall there blocks the
+# event loop entirely until the walltime is spent; and `flow.shutdown()` has hung after the
+# science was done (job 22491438, ~64 GPU-hours spent on a teardown). Abandoning a stuck
+# teardown is safe -- results are already durable in provenance and the ledger.
+backend_startup_timeout_s: 600
+backend_startup_heartbeat_s: 30
+backend_shutdown_timeout_s: 300
+control_liveness_timeout_s: 120
+
+# Gate 6: refuse any graph containing a tool from the `mock` toolkit. A mock chain completes
+# `8/8 tasks ok` with plausible metrics on a GPU allocation and says nothing about the designs
+# being invented -- so a mock run on real hardware does not merely waste the allocation, it
+# produces numbers a reader would act on. A gate rather than the guard wrapper, because
+# `--no-guard` must not be able to switch off "is this real".
+tool_delivery: real
+
+# ~~20~~ -> 4, and `target_front` declared: the two stopping rules, and the ONLY things in this
+# file that differ from `asd-smb-delta.yaml`. See the header.
+max_cycles: 4
+stagnation_limit: 4
+# Stop at the first design worth labelling. `stop_on_satisfaction` is left at its default True,
+# which is this spec's behaviour too -- the arms spec is the one that turns it off, because a
+# RATE measurement needs the allocation and not satisfaction to end an arm (backlog 94). A
+# shakedown wants the opposite: the earliest honest stop.
+target_front: 1
+site: {gpu_api: cuda, gpus_per_node: 4, nodes: 1, allow_external: false}
+budget:
+  gpu_hours: 40.0
+  cpu_hours: 200.0
+
+# EIGHT STAGES. The first two are this project's own; the middle five are upstream's bridge,
+# stage for stage as `delta-small-molecule.yaml` runs them; the last is Model B's client.
+#
+# BOLTZ IS LAST ON PURPOSE: an independent prediction AFTER the Rosetta physics gates, so
+# agreement between the two is the campaign's strongest signal. Running Rosetta on a Boltz
+# output inverts that logic (toolkits/boltz/SKILL.md).
+#
+# AND THE MIDDLE IS NOT ABBREVIATED. Dropping `fastrelax` or `filter_shape` "because three
+# stages look like enough bridge" was measured on the mock chain and emptied the front:
+# `filter_shape` is what reports `shape_complementarity`, which `boltz_predict` inherits, so a
+# chain shortened for convenience changes a QUALITY METRIC and not just the runtime.
+#
+# `affdelta_score` IS DELIBERATELY ABSENT, and this is the one place this chain is shorter than
+# the mock one. `_ScoreAgent` raises `StreamUnavailable` rather than scoring against the wrong
+# model; Model C trains on `dg_corrected`, whose only source is the ABFE labeler, which is
+# unimplemented (backlog 132) -- so C is never promoted and including this stage would fail
+# every chain. It is added the day `abfe_label` can produce a label, not before.
+stages: [liganchor_propose, rfd3_anchored_design,
+         ligandmpnn_design, packmin, fastrelax, filter_shape, boltz_predict,
+         preorg_score]
+
+params:
+  liganchor_propose:
+    ligand_params_path: "data/alr/ALR.params"
+    # A CEILING, not a target: a ligand may have fewer donors and acceptors than this, and on
+    # `ALR.params` it has exactly ten.
+    max_anchor_atoms: 6
+    # THE INTERFACE TARGET, NAMED (backlog 123). Without these two the anchor is derived from
+    # the ligand alone and is identical for every design in every campaign -- which is the
+    # state the production run measured: 432 design inputs carrying ONE partition of `A:R`.
+    #
+    # Ends in `_path`, so impress-a resolves it against THIS FILE'S directory, exactly as it
+    # does `input_spec_path` (`cli/__init__.py:64`). Writing `campaigns/data/...` here produces
+    # `campaigns/campaigns/data/...`, which is backlog item 41 and cost four runs once.
+    #
+    # Index 0 is `alr_fixture_as_published`, whose partition IS the committed template's: 14
+    # buried, 0 partial, 16 exposed, reproduced from `ALR_binder_design.json`'s own two lists.
+    # The first real run therefore renders the lists the control arm already ran, through the
+    # target path rather than the placeholder -- **the wiring moves and the conditioning does
+    # not**, which is what makes the first run readable against production's 912 draws. Index 1
+    # is the three-level case (8 / 6 / 16) and is the first thing to vary once that holds.
+    interface_target_path: "data/alr/alr_targets.json"
+    target_index: 0
+
+  rfd3_anchored_design:
+    # Target identity. RFD3 has no scaffold or guidance CLI override -- guided versus unguided
+    # is selected entirely by WHICH file this points at. This tool RENDERS this file rather
+    # than handing it over: the anchor's partition replaces the template's `select_buried` /
+    # `select_exposed`, and the render is written into the task workdir. The committed file is
+    # never edited, and a test asserts that.
+    input_spec_path: "data/alr/ALR_binder_design.json"
+    # `delta-small-molecule.yaml`'s two, unchanged, because the invocation is the same one:
+    # `rfd3_invoke` is shared and a divergence here would be a divergence in the container
+    # call. `num_designs` stays at 1 for the reason the control arm's does -- the adapter keeps
+    # `cif_models[0]`, so raising it pays N times for one design until backlog G2's sidecar
+    # metric NAMES are confirmed against a real out_dir.
+    num_designs: 1
+    diffusion_steps: 50
+    # `emit_partial_burial` is left at its default of TRUE and the default is the decision
+    # (backlog 123, the user's, 2026-12-02). At `target_index: 0` there are no partially buried
+    # atoms to write, so this run cannot measure backlog 125 -- whether RFD3's `build()` keeps
+    # `select_partially_buried` -- and the first index-1 run is what does.
+
+  # --- upstream's bridge, exactly as the control arm runs it ------------------------------
+  ligandmpnn_design:
+    fixed_residues: "A16"
+  packmin:
+    ligand_params_path: "data/alr/ALR.params"
+  fastrelax:
+    ligand_params_path: "data/alr/ALR.params"
+  filter_shape:
+    ligand_params_path: "data/alr/ALR.params"
+  boltz_predict:
+    ligand_smiles: "COc1cc(S(=O)(=O)[O-])c(C)cc1/N=N/c1c(O)ccc2cc(S(=O)(=O)[O-])ccc12"
+
+  preorg_score:
+    # Carried into the CON-5 request so a score can be traced back to the campaign that asked
+    # for it -- which is the whole attribution story at M1, and the thing a shared stream makes
+    # necessary. `pocket_selection` is left empty: the whole pocket, because narrowing it is a
+    # scientific choice nobody has made.
+    design_campaign_id: "asd-smb-delta-shakedown"
+
+# Breadth comes from REPLICAS -- N independent lineages, one DesignNode each -- not from each
+# tool's internal sampling, which the adapters discard all but the first of.
+#
+# `target_index` IS NOT A PER-REPLICA KNOB and must not become one. Particles conditioned on
+# different targets are not exchangeable, so putting them in one population would be target
+# selection wearing inference's clothes (backlog 121's FK determination, backlog 10). Two
+# targets means two campaigns, which is `itgt`'s own rule: one target per campaign.
+replicas: 4
+concurrency: 1
+
+# A STAGE WHOSE METRICS NO OBJECTIVE NAMES IS NEVER PLANNED, AND NOTHING SAYS SO. Measured
+# 2026-11-20 on the mock chain: appending two scoring stages with the objectives unchanged
+# submitted two tasks, reported `2/2 tasks ok`, `qc=pass` and `every spec objective satisfied`,
+# and ran neither new stage. That is backlog item 42, and it is why `induced_fit_risk` below is
+# load-bearing: it is the deepest metric in this chain, so naming it is what pulls every stage
+# up to `preorg_score` into the plan. Drop that one line and this silently becomes a two-stage
+# campaign that reports success.
+objectives:
+  # Model A's. `min: 2` matches the tool's own acceptance gate rather than undercutting it: a
+  # one-atom anchor set can never reach the front, so a looser bound would only mislead.
+  - {name: n_engaged_atoms,      direction: maximize, min: 2}
+  # DID MODEL A'S INSTRUCTION SURVIVE. `min: 1` is the same number the tool's integrity gate
+  # carries, and it is an objective as well as a gate because the failure it guards is silent:
+  # a run conditioned on nothing completes and reports success (M0, items 26, 29). Maximising
+  # it is honest -- more of the anchor reaching the spec is the thing being asked for.
+  - {name: conditioning_applied, direction: maximize, min: 1}
+  # Upstream's four, at `delta-small-molecule.yaml`'s own thresholds, copied rather than
+  # softened: a chain with easier bars than the control arm teaches the wrong thing about when
+  # a design passes, and these two campaigns are meant to be read against each other.
+  - {name: total_score,           direction: minimize}
+  - {name: shape_complementarity, direction: maximize, min: 0.55}
+  - {name: complex_plddt,         direction: maximize, min: 0.5}
+  - {name: ligand_iptm,           direction: maximize, min: 0.4}
+  # MODEL B'S, AND THE DEEPEST METRIC IN THE CHAIN. A penalty -- a pocket that must reorganise
+  # to bind -- so minimise. **No `min`/`max`, deliberately.** `induced_fit_risk` is a declared
+  # composite with a declared scale and no ground truth anywhere (decision L2), and it is what
+  # the outer loop promotes on (`campaign.yaml`'s `score_key`, backlog 112 -> 115). A bound
+  # here would be a number this project invented, used to stop a campaign.
+  - {name: induced_fit_risk,      direction: minimize}
