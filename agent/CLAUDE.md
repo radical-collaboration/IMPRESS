@@ -121,27 +121,42 @@ date:
 
 | shell | AmberTools | result | when |
 |---|---|---|---|
-| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: **3 failed, 981 passed, 13 skipped**, **2 m 24 s** (reproduced at 144.60 / 144.92 / 146.81 s) · plain `pytest tests -q`: **3 failed, 986 passed**, 12 m 54 s · `-m slow`: **5 passed**, 10 m 38 s | 2026-12-01, backlog 113 · **was 9 failed and 1 h 02 m 21 s until one `await`**: six failures and **3597.34 s** of that hour were a submission crashing before the engine existed, and the hour itself was one campaign's 3600 s `Idle` sleep waited out in full |
+| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: ~~3 failed, 981 passed, 13 skipped, 2 m 24 s~~ → **3 failed, 1005 passed, 13 skipped**, **2 m 43 s** · plain `pytest tests -q`: **3 failed, 986 passed**, 12 m 54 s · `-m slow`: **5 passed**, 10 m 38 s | 981 at `a1f3659`, 2026-12-01 (backlog 113); **1005 at `c38ef3b`, 2026-12-02** — backlog 123 added 24 tests and 981 + 24 = 1005 · **was 9 failed and 1 h 02 m 21 s until one `await`**: six failures and **3597.34 s** of that hour were a submission crashing before the engine existed, and the hour itself was one campaign's 3600 s `Idle` sleep waited out in full |
 | Delta login node | none; group K **skips** | **955 passed, 5 failed, 16 skipped**, ~2 m 35 s | 2026-11-29, `86c7301` |
-| Delta compute node, `delta_env_setup.sh` **sourced** | **26** | **955 passed, 11 failed, 10 skipped**, 10 m 48 s | job `24782240` |
+| Delta compute node, `delta_env_setup.sh` **sourced** | **26** | ~~955 passed, 11 failed, 10 skipped, 10 m 48 s~~ → `-m "not slow"`: **4 failed, 1024 passed, 10 skipped, 5 deselected**, **127.87 s** · `-m slow`: **1 failed, 4 passed**, 11 m 53 s | ~~job `24782240`~~ → **job `24988747`, 2026-12-04, at `45dc92c` — the commit this checkout is on**. The same four names and 1022 passed in jobs `24876750` (1 m 57 s) and `24878260` (2 m 03 s), both 2026-12-02 at `c38ef3b`; the 1024 is those plus two tests added since |
 
 **Run it on a compute node, not a login node.** At load 47–62 the same suite reached 46% in over
 40 minutes. `sbatch -A <project>-delta-gpu --partition=gpuA40x4-interactive --time=01:00:00`, and
 put `--output` on `/work/nvme`: a job's `/tmp` is node-local and its log dies with the allocation.
 
 **Treat the failing NAMES as the floor, never the totals** — the names differ by shell, which is
-the whole point of the table. Known and pre-existing: `test_full_chain` and `test_three_campaigns`
-assert no-GPU-no-Dragon and a `dragon` module is resident from an earlier test in the same session;
-`test_real_toolkits::test_every_real_adapter_recovers_its_inputs_by_port`; and two in
-`test_tier1_loop`. Only with the Delta environment sourced: five read the ambient
+the whole point of the table. **On a sourced compute node the list is exactly four**, read off `24988747`'s own summary
+(`asd-runs/e6_run_24988747.log:364-367`) and unchanged across the three jobs above:
+`test_full_chain` and `test_three_campaigns` assert no-GPU-no-Dragon and a `dragon` module is
+resident from an earlier test in the same session;
+`test_real_toolkits::test_every_real_adapter_recovers_its_inputs_by_port`; and
+`test_tier1_loop::test_the_real_agent_renders_before_it_refuses_so_the_message_is_useful`.
+
+**That fourth one is attributed, by running it both ways rather than by reasoning about it**
+(2026-12-05, `dt-login01`, this HEAD): with `FOUNDRY_SIF_PATH` set it **fails in 2.42 s**, with
+`env -u FOUNDRY_SIF_PATH` it **passes in 0.84 s**. The agent still raises `SteeringRefused` — what
+moves is *which* refusal, and the Tier-1-unimplemented message it gives when the SIF is present
+does not contain the string the test asserts. **The variable comes from the account's `~/.bashrc`,
+not from `delta_env_setup.sh`, which never mentions it** — so this is `asteer` backlog 153's class, an inherited
+profile value deciding a result, and it fails for the shell rather than for the code.
+
+Only with the Delta environment sourced: five read the ambient
 `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS` that `delta_env_setup.sh:170-172` pins
 to 1 — **non-hermetic, not regressions**, and the suite therefore failed for following this file's
 own first instruction. **`tests/conftest.py` clears those keys** (backlog 105), so the
 **four in `test_placement`** are fixed: that file is **15 passed from a clean shell and 15 with
 the three exported**, the same 15. The fifth, in `test_remote_session`, **is not attributable on a
-laptop**, where that file fails the same 3 tests either way (backlog 113) — so **a sourced Delta
-run should now read 7 failed, not 11**, or 6 if the fifth was a cap. That is the prediction which
-confirms it. And
+laptop**, where that file fails the same 3 tests either way (backlog 113) — so ~~a sourced Delta
+run should now read **7 failed, not 11**, or 6 if the fifth was a cap. That is the prediction which
+confirms it.~~ **THE PREDICTION RAN 2026-12-02 AND IT READS 4** (job `24876750`, repeated in
+`24878260` and `24988747`), which is better than the 7 it predicted, and
+`test_remote_session`'s fifth cap-suspect **does not fail at all** — so it was **not** a thread
+cap, and that half of backlog 105 is answered. And
 `test_md_params::test_parameterising_alr_reproduces_the_committed_artifact`, which is a real
 AmberTools-26 difference (backlog 106) and **passes under AT22 on the laptop**, which is how that
 was established.
