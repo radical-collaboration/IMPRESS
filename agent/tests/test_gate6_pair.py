@@ -393,7 +393,8 @@ def test_a_label_campaigns_objectives_report_rather_than_bound(registry, path):
     # And the convergence telemetry is NOT an objective at all: it says whether the instrument
     # worked, which is the gate's business and not the front's.
     names = {o["name"] for o in campaign["objectives"]}
-    assert not names & {"rmsd_plateau_frac", "min_window_overlap", "cycle_closure_kcal"}
+    assert not names & {"pocket_basin_frac", "rmsd_plateau_frac", "min_window_overlap",
+                        "cycle_closure_kcal"}
 
 
 @pytest.mark.parametrize("path", sorted(LABEL_CAMPAIGNS))

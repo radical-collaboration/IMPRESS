@@ -489,8 +489,9 @@ def test_the_cpu_smoke_produces_three_finite_metrics_with_a_non_zero_sigma(tmp_p
 
     Both legs build, run three seeded replicas each, and the three metrics come out finite with
     a sigma from the replicate spread. Ten picoseconds rather than fifteen nanoseconds, which is
-    why `rmsd_plateau_frac` comes back far below its gate: see the assertion below, which is the
-    gate working rather than the protocol failing.
+    why `rmsd_plateau_frac` comes back far below the bound it used to carry -- and why
+    `pocket_basin_frac` comes back ABOVE its gate, which is the gate's claim being narrow rather
+    than the protocol failing. See the two assertions at the end.
     """
     from impress_a.md.ensemble import run_replicate
     from impress_a.md.system import build_leg, equilibrate
@@ -521,11 +522,186 @@ def test_the_cpu_smoke_produces_three_finite_metrics_with_a_non_zero_sigma(tmp_p
         )
     assert metrics["pocket_residues"].value == 18.0
 
-    # **And the integrity gate correctly refuses this measurement.** A four-picosecond run has
-    # not equilibrated, so `rmsd_plateau_frac` lands far below `md_label`'s 0.5 floor -- which
-    # is the gate saying the instrument did not work, not the design being weak.
-    plateau = metrics["rmsd_plateau_frac"]
-    assert plateau.value is not None and plateau.value < 0.5, (
-        "a smoke this short must NOT pass the plateau gate; if it does, the gate is not "
-        "measuring equilibration"
+    # **And the integrity gate ADMITS this measurement, which is the gate's claim being narrow
+    # rather than the gate failing.** A four-picosecond run barely moves, so it never leaves the
+    # basin it settled into and `pocket_basin_frac` clears `md_label`'s 0.2 floor. The gate asks
+    # whether the pocket stayed in one conformation, NOT whether the run was long enough; the
+    # bound it replaced appeared to catch a short run only because it refused every run,
+    # converged or not (backlog 162).
+    basin = metrics["pocket_basin_frac"]
+    assert basin.value is not None and basin.value >= 0.2, (
+        "a run this short does not leave its basin, so the integrity gate must admit it; a "
+        "refusal here would mean the statistic is measuring run length instead"
     )
+    # `rmsd_plateau_frac` is still reported and is gated by nothing. Asserted so the retirement
+    # is visible rather than silent.
+    assert metrics["rmsd_plateau_frac"].value is not None
+
+
+# -- the label window and the basin gate (backlog 162) -----------------------------------
+#
+# These run the real analysis functions against MDTraj-shaped stand-ins, so the arithmetic is
+# checked without an allocation -- which is this module's own opening paragraph applied to the
+# statistic that cost E6 a fourth deadlock.
+
+
+class _Elem:
+    def __init__(self, symbol): self.symbol = symbol
+
+
+class _Chain:
+    def __init__(self, index): self.index = index
+
+
+class _Res:
+    def __init__(self, name, resSeq, chain):
+        self.name, self.resSeq, self.chain = name, resSeq, chain
+
+
+class _Atom:
+    def __init__(self, index, name, residue, element):
+        self.index, self.name, self.residue, self.element = index, name, residue, element
+
+
+class _Top:
+    def __init__(self, atoms): self._atoms = atoms
+    @property
+    def atoms(self): return iter(self._atoms)
+    def atom(self, i): return self._atoms[i]
+
+
+class _Traj:
+    def __init__(self, xyz, atoms):
+        self.xyz, self.topology, self.n_frames = xyz, _Top(atoms), len(xyz)
+
+
+def _fake_traj(pocket_a, ligand_a=None, resname="ALR"):
+    """Pocket Ca atoms, then optionally ligand heavy atoms. Coordinates in ANGSTROM."""
+    n_pocket = pocket_a.shape[1]
+    chain = _Chain(0)
+    atoms = [_Atom(i, "CA", _Res("ALA", i + 1, chain), _Elem("C")) for i in range(n_pocket)]
+    blocks = [pocket_a]
+    if ligand_a is not None:
+        for j in range(ligand_a.shape[1]):
+            atoms.append(_Atom(n_pocket + j, f"C{j}", _Res(resname, 900, chain), _Elem("C")))
+        blocks.append(ligand_a)
+    return _Traj(np.concatenate(blocks, axis=1) / 10.0, atoms)   # the code multiplies by 10
+
+
+POCKET_LABELS = [f"A{i + 1}" for i in range(6)]
+BASE_POCKET = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0],
+                        [0.0, 0.0, 5.0], [5.0, 5.0, 0.0], [2.0, 2.0, 4.0]])
+
+
+def _jitter(shape, n, scale, seed):
+    rng = np.random.default_rng(seed)
+    return shape[None, :, :] + rng.normal(0.0, scale, size=(n, *shape.shape))
+
+
+def test_the_window_refuses_a_run_too_short_to_leave_two_frames_in_it():
+    """A one-frame window makes every dispersion zero, and zero is what a rigid pocket reads.
+
+    `_load` already refuses a one-frame trajectory for the same reason; this is that refusal
+    moved to the window the labels are actually computed over.
+    """
+    assert analysis._window(100) == 50 and analysis._window(5) == 2
+    with pytest.raises(analysis.AnalysisFailed, match="label window"):
+        analysis._window(2)
+
+
+def test_the_basin_fraction_is_the_share_of_frames_inside_the_shape_the_run_settled_into():
+    """Counted over EVERY frame, against the LABEL WINDOW's mean.
+
+    A run that spent its first 40% in another conformation must say so -- the three labels are
+    configurational averages and they assume one conformation.
+    """
+    settled = _jitter(BASE_POCKET, 60, 0.05, seed=1)
+    # A shape change, not a displacement: a rigid shift fits away, which is the point of the fit.
+    elsewhere = _jitter(BASE_POCKET * np.array([1.0, 1.0, 1.9]), 40, 0.05, seed=2)
+    frames = np.concatenate([elsewhere, settled], axis=0)
+    assert analysis._basin_fraction(frames, radius=1.0) == pytest.approx(0.60, abs=0.02)
+    # And a run that never left reads ~1.
+    assert analysis._basin_fraction(_jitter(BASE_POCKET, 100, 0.05, seed=3), 1.0) > 0.99
+
+
+def test_the_basin_fraction_does_not_shrink_with_the_length_of_the_run(monkeypatch):
+    """**Backlog 162 as a unit test, and the reason the gate moved.**
+
+    `rmsd_plateau_frac` takes its ceiling from inside the window it must then leave empty, so a
+    PERFECTLY equilibrated run -- stationary noise -- reads near zero, and reads *lower* the
+    longer it runs. Measured on real data: 0.005-0.165 at 1 ns against 0.000-0.060 at 5 ns,
+    lower at the longer leg in 4 of 4 paired designs. A statistic a converged run fails cannot
+    be an integrity gate, and a statistic that gets worse with more sampling is backwards.
+    """
+    runs = [("t.dcd", "t.pdb")]
+    plateau, basin = {}, {}
+    # **Averaged over draws, because one draw of a near-zero statistic is mostly noise** -- the
+    # recorded figures (0.043 at 100 frames, 0.0097 at 500, 0.0032 at 1500) are means over 200.
+    for n in (100, 500, 1500):
+        p_of_n, b_of_n = [], []
+        for seed in range(10):
+            traj = _fake_traj(_jitter(BASE_POCKET, n, 0.05, seed=1000 * seed + n))
+            monkeypatch.setattr(analysis, "_load", lambda *a, _t=traj, **k: _t)
+            b_of_n.append(analysis.pocket_basin_frac(runs=runs, residues=POCKET_LABELS).value)
+            p_of_n.append(analysis.rmsd_plateau_frac(runs=runs, residues=POCKET_LABELS).value)
+        basin[n], plateau[n] = min(b_of_n), float(np.mean(p_of_n))
+
+    assert all(v >= 0.9 for v in basin.values()), basin
+    assert all(v < 0.2 for v in plateau.values()), plateau
+    assert plateau[1500] < plateau[500] < plateau[100], (
+        f"the retired statistic must still get WORSE with length -- {plateau} -- or this test "
+        "has stopped reproducing what it was written to record"
+    )
+
+
+def test_nothing_before_the_label_window_reaches_any_of_the_three_labels(monkeypatch):
+    """Two runs identical from the window's first frame on, with unrelated first halves.
+
+    All three labels must come out bit-identical. This bites four places at once: `preorg_rmsd`'s
+    slice, `_mean_pocket`'s per-run slice, `rotamer_entropy`'s slice, and -- because frame 0 is
+    in the discarded half -- `ligand_rmsf`'s alignment reference, which was `pocket[0]` until
+    2026-12-06. Aligning the kept frames onto a frame the label no longer uses measures the
+    drift away from it as ligand fluctuation.
+    """
+    import mdtraj
+
+    window = _jitter(BASE_POCKET, 50, 0.08, seed=21)
+    ligand = _jitter(np.array([[1.0, 1.0, 1.0], [1.6, 1.2, 1.1], [1.2, 1.8, 1.4]]),
+                     50, 0.05, seed=22)
+    first = {
+        "a": _jitter(BASE_POCKET * np.array([1.0, 1.0, 2.2]), 50, 0.30, seed=23),
+        "b": _jitter(BASE_POCKET * np.array([2.4, 1.0, 1.0]), 50, 0.30, seed=24),
+    }
+    lig_first = {k: _jitter(np.array([[9.0, 9.0, 9.0], [9.6, 9.2, 9.1], [9.2, 9.8, 9.4]]),
+                            50, 0.4, seed=25 + i) for i, k in enumerate(first)}
+
+    # chi1 over one sidechain: the window splits 50/50 between two bins, the first half does not.
+    angles = {k: np.concatenate([np.full(50, 0.3), np.tile([0.3, 2.5], 25)])[:, None]
+              for k in first}
+    angles["b"] = np.concatenate([np.full(50, 5.9), np.tile([0.3, 2.5], 25)])[:, None]
+    monkeypatch.setattr(mdtraj, "compute_chi2", lambda t: (np.zeros((0, 4), int),
+                                                           np.zeros((len(t.xyz), 0))))
+
+    out = {}
+    for key in ("a", "b"):
+        holo = _fake_traj(np.concatenate([first[key], window], axis=0),
+                          np.concatenate([lig_first[key], ligand], axis=0))
+        apo = _fake_traj(np.concatenate([first[key], window], axis=0))
+        monkeypatch.setattr(mdtraj, "compute_chi1",
+                            lambda t, _a=angles[key]: (np.array([[0, 1, 2, 3]]), _a))
+        monkeypatch.setattr(analysis, "_load",
+                            lambda path, top, _h=holo, _a=apo: _h if path == "holo" else _a)
+        out[key] = {
+            "preorg_rmsd": analysis.preorg_rmsd(apo=[("apo", "p")], holo=[("holo", "p")],
+                                                residues=POCKET_LABELS).value,
+            "rotamer_entropy": analysis.rotamer_entropy(runs=[("holo", "p")],
+                                                        residues=POCKET_LABELS).value,
+            "ligand_rmsf": analysis.ligand_rmsf(runs=[("holo", "p")], residues=POCKET_LABELS,
+                                                ligand_resname="ALR").value,
+        }
+    for name in ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf"):
+        assert out["a"][name] == pytest.approx(out["b"][name], abs=1e-9), (
+            f"{name} moved when only the discarded half changed: {out}"
+        )
+    # The window's chi1 is an even split between two of the three bins, so ln 2 and not ln 3.
+    assert out["a"]["rotamer_entropy"] == pytest.approx(math.log(2.0), abs=1e-9)

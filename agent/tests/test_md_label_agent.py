@@ -140,6 +140,7 @@ def _measured():
             "preorg_rmsd": {"name": "preorg_rmsd", "value": 0.697, "sigma": 0.043},
             "rotamer_entropy": {"name": "rotamer_entropy", "value": 0.068, "sigma": 0.020},
             "ligand_rmsf": {"name": "ligand_rmsf", "value": 0.539, "sigma": 0.041},
+            "pocket_basin_frac": {"name": "pocket_basin_frac", "value": 0.874, "sigma": 0.051},
             "rmsd_plateau_frac": {"name": "rmsd_plateau_frac", "value": 0.108, "sigma": 0.074},
             # Measured on one log point, so it has no slope. The gate must not see it.
             "energy_drift_kcal_per_ns": {"name": "energy_drift_kcal_per_ns", "value": None,
@@ -185,7 +186,7 @@ def test_the_result_carries_the_artifacts_path_and_not_its_payload():
 def test_the_sigmas_travel_beside_the_values_and_not_as_metrics():
     result = protocol.as_task_result(_measured())
     assert set(result["sigmas"]) == {"preorg_rmsd", "rotamer_entropy", "ligand_rmsf",
-                                     "rmsd_plateau_frac"}
+                                     "pocket_basin_frac", "rmsd_plateau_frac"}
     assert not any(name.startswith("sigma_") for name in result["metrics"])
 
 

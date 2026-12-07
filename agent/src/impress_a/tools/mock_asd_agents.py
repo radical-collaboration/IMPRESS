@@ -178,9 +178,14 @@ class MockMDLabelAgent(TaskAgent):
     would make the mock chain pass where the real one refuses, which is the one way a twin can
     be actively harmful: it would certify a campaign that cannot run.
 
-    `instability` is the surrogate's own dial. At 0.0 the run equilibrates and the integrity gate
-    passes; above ~0.6 `rmsd_plateau_frac` falls under its 0.5 floor, which demotes the pattern's
+    `instability` is the surrogate's own dial. At 0.0 the run settles and the integrity gate
+    passes; above ~0.6 `pocket_basin_frac` falls under its 0.2 floor, which demotes the pattern's
     trust rather than failing the design. Watching that difference is the point of having a dial.
+
+    **The gated metric moved on 2026-12-06 and the dial's scale did not** (backlog 162).
+    `rmsd_plateau_frac` is still emitted on the same curve and is now gated by nothing, here as
+    in the real tool: a twin gating on a metric production only reports would exercise a
+    mechanism that no longer exists.
 
     **`dg_mmgbsa` is drawn independently of `instability`**, and that is deliberate in the same
     way `mock_boltz_predict`'s affinity is drawn independently of its pLDDT (J13). Tying the two
@@ -197,10 +202,14 @@ class MockMDLabelAgent(TaskAgent):
         instability = float(params.get("instability", 0.0))
         ns = float(params.get("apo_ns", 15.0)) + float(params.get("holo_ns", 15.0))
 
-        # More sampling settles the trajectory; `instability` takes it away. 0.85 at the defaults,
-        # under the 0.5 integrity floor from about 0.6.
+        # More sampling settles the trajectory; `instability` takes it away. 0.85 at the defaults.
+        # Reported and gated by nothing, as in the real tool.
         plateau = max(0.0, min(0.98, 0.85 + 0.10 * (ns - 30.0) / 70.0 - 0.60 * instability
                                + r.uniform(-0.02, 0.02)))
+        # The gated one. 0.95 at the defaults, through the 0.2 integrity floor at instability
+        # ~0.6 -- the same place on the dial the retired plateau floor sat.
+        basin = max(0.0, min(0.99, 0.95 + 0.04 * (ns - 30.0) / 70.0 - 1.25 * instability
+                             + r.uniform(-0.02, 0.02)))
         return {
             "result": "md_label",
             "count": 1,
@@ -215,6 +224,7 @@ class MockMDLabelAgent(TaskAgent):
                 "preorg_rmsd": round(0.8 + 1.6 * instability + r.uniform(-0.05, 0.05), 3),
                 "rotamer_entropy": round(2.4 - 0.8 * instability + r.uniform(-0.1, 0.1), 3),
                 "ligand_rmsf": round(0.6 + 1.1 * instability + r.uniform(-0.04, 0.04), 3),
+                "pocket_basin_frac": round(basin, 3),
                 "rmsd_plateau_frac": round(plateau, 3),
                 "energy_drift_kcal_per_ns": round(0.3 + 5.0 * instability, 3),
                 **({"dg_mmgbsa": round(-32.0 + r.uniform(-6.0, 6.0), 2)}

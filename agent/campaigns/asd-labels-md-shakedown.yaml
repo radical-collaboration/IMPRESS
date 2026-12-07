@@ -25,13 +25,18 @@
 #   campaign_id                     so a shakedown's label dirs are never mistaken for E6's.
 #
 # WHAT A SHORTER LEG DOES **NOT** CHANGE, measured and not assumed -- and this is the finding
-# that made this file worth writing at all. `md_label` carries an INTEGRITY gate
+# that made this file worth writing at all. ~~`md_label` carries an INTEGRITY gate
 # `metric_in_range(rmsd_plateau_frac, min 0.5)`, and in job `24877649` the same four designs
 # read **0.165 / 0.005 / 0.050 / 0.070 at 1 ns and 0.042 / 0.000 / 0.003 / 0.060 at 5 ns** --
 # every one of eight runs an order of magnitude under the bar, and LOWER at the longer leg in
 # 4 of 4. So this file is not expected to clear that gate, and **neither is `asd-labels-md.yaml`
-# at its own 5 ns**. See the shakedown episode: the consequence is that a label node is
-# QC-FAIL, never reaches `tree.live()`, and `_best_composite` writes no record.
+# at its own 5 ns**.~~ **STRUCK 2026-12-06: the gate moved, the finding stands** (backlog 162,
+# plans/2026-12-06-label-window-episode.md in the integration repo). Those eight readings are
+# still what they were and are still an order of magnitude under 0.5; what changed is that
+# nothing is gated on them, because the same statistic reads 0.0097 on a PERFECTLY equilibrated
+# synthetic series. The integrity gate is now `metric_in_range(pocket_basin_frac, min 0.2)`, and
+# **the shorter leg does not change that either**: over the same 16 runs the worst DESIGN reads
+# **0.544** and all eight clear it, at 1 ns (0.620-1.000) and at 5 ns (0.544-0.908) alike.
 
 campaign_id: asd-labels-md-shakedown
 goal: "Measure preorganisation for the batch the acquisition decision selected"

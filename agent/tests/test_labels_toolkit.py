@@ -143,7 +143,7 @@ def test_the_convergence_gates_are_integrity_not_acceptance(registry):
     acceptance would count a tool failure against the molecule *and* leave the pattern's trust
     intact, so the next batch would run the same broken instrument.
     """
-    for tool, metric in (("md_label", "rmsd_plateau_frac"),
+    for tool, metric in (("md_label", "pocket_basin_frac"),
                          ("abfe_label", "min_window_overlap")):
         gates = [g for g in registry.get(tool).qc_gates
                  if g.params.get("metric") == metric]
@@ -323,15 +323,24 @@ def test_both_twins_populate_every_metric_they_declare(registry):
 def test_the_instability_dial_crosses_the_integrity_floor(registry):
     """The dial exists to be watched crossing a bound, so the crossing is pinned.
 
-    At the default the run equilibrates and `rmsd_plateau_frac` clears its 0.5 floor; at 0.9 it
-    does not, which demotes the pattern's trust rather than failing the design (decision 0013).
+    At the default the run settles and `pocket_basin_frac` clears its 0.2 floor; at 0.9 it does
+    not, which demotes the pattern's trust rather than failing the design (decision 0013).
+
+    **The gated metric moved on 2026-12-06 and the dial's scale did not** (backlog 162).
+    `rmsd_plateau_frac` is asserted below to be unchanged on its old curve, which is how the
+    retirement stays visible: it still reports, and nothing gates on it.
     """
     agent = registry.agent_for("mock_md_label")(spec=registry.get("mock_md_label"))
     settled = asyncio.run(agent.run(_req_stub(), {"design_dir": "/d"}))
     broken = asyncio.run(agent.run(_req_stub(), {"design_dir": "/d", "instability": 0.9}))
 
+    assert settled["metrics"]["pocket_basin_frac"] >= 0.2
+    assert broken["metrics"]["pocket_basin_frac"] < 0.2
     assert settled["metrics"]["rmsd_plateau_frac"] >= 0.5
     assert broken["metrics"]["rmsd_plateau_frac"] < 0.5
+    gated = [g.params.get("metric") for g in registry.get("mock_md_label").qc_gates
+             if g.id == "metric_in_range"]
+    assert gated == ["pocket_basin_frac"], gated
 
 
 def test_too_few_lambda_windows_breaks_the_overlap_diagnostic(registry):

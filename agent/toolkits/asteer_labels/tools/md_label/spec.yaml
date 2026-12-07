@@ -128,6 +128,7 @@ metrics:
   - ligand_rmsf
   # Convergence telemetry, which the integrity gate below reads. Reported separately from the
   # measurements on purpose: these say whether the instrument worked, not what it found.
+  - pocket_basin_frac
   - rmsd_plateau_frac
   - energy_drift_kcal_per_ns
   # K5's second product, out of the same frames and for no extra GPU time. Declared here and
@@ -142,7 +143,11 @@ metric_units:
   preorg_rmsd: "angstrom; pocket Ca RMSD of the apo ensemble against the holo one"
   rotamer_entropy: "nat; Shannon entropy over rotamer-bin occupancy, ceiling ln 3 per dihedral"
   ligand_rmsf: "angstrom; per-atom fluctuation after aligning on the pocket"
-  rmsd_plateau_frac: "fraction of the run after the RMSD stopped rising, 0-1"
+  pocket_basin_frac: "fraction of the run spent within 1.0 A of the pocket it settled into, 0-1"
+  rmsd_plateau_frac: "fraction of the run after the RMSD stopped rising, 0-1 -- REPORTED AND
+                      GATED BY NOTHING since 2026-12-06 (backlog 162): no trajectory can pass a
+                      bound on it, because the ceiling is defined from inside the window it must
+                      then leave empty"
   energy_drift_kcal_per_ns: "kcal/mol/ns; least-squares slope of the total energy"
   dg_mmgbsa: "kcal/mol; MM/GBSA endpoint interaction enthalpy plus solvation, OBC2 on frames
               sampled in explicit TIP3P, NO entropy term. NOT a dG_bind and NOT dg_abfe --
@@ -153,10 +158,31 @@ qc_gates:
   - {id: output_present, params: {key: result}}
   - {id: metrics_reported, params: {metrics: [preorg_rmsd, rotamer_entropy, ligand_rmsf]}}
   # INTEGRITY, not acceptance, and the distinction is decision 0013: only integrity failures demote
-  # a pattern in the trust ledger. An MD run that did not equilibrate is a BROKEN INSTRUMENT, not a
-  # weak design -- filing it as acceptance would count a tool failure against the molecule.
+  # a pattern in the trust ledger. An MD run that sampled more than one pocket conformation is a
+  # BROKEN INSTRUMENT, not a weak design -- filing it as acceptance would count a tool failure
+  # against the molecule.
+  #
+  # ~~`metric_in_range(rmsd_plateau_frac, min 0.5)`~~ -- **REPLACED 2026-12-06** (backlog 162,
+  # plans/2026-12-06-label-window-episode.md in the integration repo). That bound was unpassable:
+  # stationary noise reads 0.0097 at 500 frames, 0 of 200 synthetic draws reach 0.5, and twelve
+  # real runs read 0.000-0.165 -- LOWER at the longer leg in 4 of 4 paired designs. An integrity
+  # FAIL is still a FAIL verdict, so every label node was unrankable and no LabelRecord could be
+  # written.
+  #
+  # **The radius is set by a rule, not by the yield it produces**, which is the shape backlog 160
+  # was settled in: 1.0 A pocket Ca RMSD is the conventional "same backbone conformation"
+  # tolerance, and the question asked is whether the pocket stayed in one basin. Over the 16 runs
+  # of job 24877649 the worst DESIGN reads 0.54 at that radius, so 0.2 has headroom -- which is
+  # what an integrity gate wants: it fires on a broken instrument, not on an ordinary run. 0.6 A
+  # is where that particular set of eight separates, and choosing it for that reason would be
+  # tuning a bar against its own result.
+  #
+  # **What this does NOT check**: that the run was long enough. A four-picosecond smoke stays in
+  # its basin and passes. The old bound appeared to catch a short run only because it refused
+  # every run; a real length check is a declared-versus-observed comparison, not a statistic over
+  # frames.
   - {id: metric_in_range, role: integrity,
-     params: {metric: rmsd_plateau_frac, min: 0.5}}
+     params: {metric: pocket_basin_frac, min: 0.2}}
 # 2.25x the worst observed (item 21). ~~3.6 GPU-h worst observed x 2.25 = 8.1~~ -- **MEASURED
 # 2026-12-02, job 24877649, and the 3.6 it derived from never was.** The baseline ensemble costs
 # 0.602-0.793 GPU-h per design on an A100-SXM4-40GB (four designs, 15537-25105 atoms); the worst

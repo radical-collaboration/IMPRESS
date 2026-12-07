@@ -114,8 +114,10 @@ campaign that cannot run, which is worse than having no twin at all.
 
 **`mock_md_label` carries a surrogate dial and `mock_abfe_label` does not**, and the asymmetry
 is deliberate. `instability` has no MD counterpart and exists so a reader can push
-`rmsd_plateau_frac` under its integrity floor and watch a *pattern's trust* be demoted rather
-than a design be failed - the label-side shape of decision 0013. ATM needs no invented knob,
+`pocket_basin_frac` under its integrity floor and watch a *pattern's trust* be demoted rather
+than a design be failed - the label-side shape of decision 0013. (It drove `rmsd_plateau_frac`
+under a 0.5 floor until 2026-12-06; that floor is retired in the real tool because no trajectory
+can clear it, and the twin followed. The dial's scale did not move.) ATM needs no invented knob,
 because `n_lambda_windows` is a real parameter that already moves the verdict: drop it toward 8
 and the overlap diagnostic fails. The honest lab condition is the mistake an operator actually
 makes.

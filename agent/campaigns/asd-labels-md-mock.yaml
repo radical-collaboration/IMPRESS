@@ -62,10 +62,11 @@ params:
     # The baseline ensemble, mirroring the real campaign: three replicas, so the twin
     # exercises the shape that produces a sigma. The mock does no physics either way.
     md_replicates: 3
-    # The surrogate's own dial, with no MD counterpart. 0.0 equilibrates and the integrity gate
-    # passes; above ~0.6 `rmsd_plateau_frac` drops under its 0.5 floor and the PATTERN's trust is
+    # The surrogate's own dial, with no MD counterpart. 0.0 settles and the integrity gate
+    # passes; above ~0.6 `pocket_basin_frac` drops under its 0.2 floor and the PATTERN's trust is
     # demoted rather than the design failed. Turning this up is how a reader watches decision 0013
-    # happen on the label side.
+    # happen on the label side. (It was `rmsd_plateau_frac` under 0.5 until 2026-12-06, backlog
+    # 162; the metric moved and the place on the dial did not.)
     instability: 0.0
 
 # `replicas: 1`, and it is the cap that makes `--model B` safe (see the header). A replicate of a

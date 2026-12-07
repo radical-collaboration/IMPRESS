@@ -1,7 +1,7 @@
 {
-  "why": "An MD run that completed, reported all three measurements with confident-looking values, and never equilibrated: `rmsd_plateau_frac` 0.18 means the backbone RMSD was still climbing for 82% of the trajectory. Nothing about the exit status, the `result`, or the three headline metrics says so -- a preorg_rmsd of 1.42 A is an entirely ordinary number. Only the integrity-role bound on `rmsd_plateau_frac` catches it, and it has to be INTEGRITY rather than acceptance (decision 0013): a measurement that did not converge is a broken instrument, so the pattern's trust must take the hit, or the next batch runs the same broken instrument. This is the label-side version of the failure the whole QC layer exists for -- and worse than the design-side version, because this number would have superseded a prediction and never been recomputed.",
+  "why": "An MD run that completed, reported all three measurements with confident-looking values, and never settled into one pocket conformation: `pocket_basin_frac` 0.11 means the pocket spent 89% of the trajectory somewhere other than the shape it ended up in. Nothing about the exit status, the `result`, or the three headline metrics says so -- a preorg_rmsd of 1.42 A is an entirely ordinary number, and the three labels are configurational averages that assume ONE conformation. Only the integrity-role bound on `pocket_basin_frac` catches it, and it has to be INTEGRITY rather than acceptance (decision 0013): a measurement over two basins is a broken instrument, so the pattern's trust must take the hit, or the next batch runs the same broken instrument. This is the label-side version of the failure the whole QC layer exists for -- and worse than the design-side version, because this number would have superseded a prediction and never been recomputed. Note what does NOT fire: `rmsd_plateau_frac` 0.18 is reported and gated by nothing since 2026-12-06 (backlog 162), because the bound it used to carry was unpassable by a converged run too.",
   "failing_gates": [
-    "metric_in_range[rmsd_plateau_frac]"
+    "metric_in_range[pocket_basin_frac]"
   ],
   "output": {
     "result": "md_label",
@@ -11,6 +11,7 @@
       "preorg_rmsd": 1.42,
       "rotamer_entropy": 2.07,
       "ligand_rmsf": 0.91,
+      "pocket_basin_frac": 0.11,
       "rmsd_plateau_frac": 0.18,
       "energy_drift_kcal_per_ns": 4.6
     }
