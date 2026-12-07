@@ -158,10 +158,34 @@ class LigandParameters:
     #: solvation time, where the count depends on the design's sequence.
     counterions: Dict[str, int] = field(default_factory=dict)
     template_match_ambiguous: bool = False
+    #: The residue name this one entity carries in each context that names it, keyed by context.
+    #: **One molecule, several identifiers, and none of them wrong** -- the generalisation of
+    #: `resname`/`pdb_resname`, which are kept beside it so every existing reader is untouched.
+    #:
+    #: `rosetta: "A:R"` (the colon defeats CCD lookup, see `pdb_resname`), `amber: "ALR"` (mol2
+    #: and tleap reject the colon), `boltz: "LIG"` (what the folding model writes for the ligand
+    #: it was given as SMILES). Added 2026-12-07 with the boltz transcode (backlog 167), which
+    #: is also when determination 2 was amended: a SILENT in-place rename is still a defect; a
+    #: declared transcode that names source and target and keeps the other aliases is not.
+    aliases: Dict[str, str] = field(default_factory=dict)
     tools: Dict[str, str] = field(default_factory=dict)
     digests: Dict[str, str] = field(default_factory=dict)
     files: Dict[str, str] = field(default_factory=dict)
     notes: str = ""
+
+    def alias(self, context: str) -> str:
+        """The residue name this ligand carries in `context`, or "" if it names none.
+
+        Refuses nothing: a caller that needs the name is the one that knows whether an absence
+        is fatal, and the two shipped callers disagree -- `_split_complex` cannot proceed
+        without one, while a transcode's *target* may legitimately be the default `resname`.
+
+        `rosetta` and `amber` fall back to `pdb_resname` and `resname`, so an artifact written
+        before `aliases` existed answers correctly without being rewritten.
+        """
+        if context in self.aliases:
+            return self.aliases[context]
+        return {"rosetta": self.pdb_resname, "amber": self.resname}.get(context, "")
 
     def as_json(self) -> str:
         return json.dumps(asdict(self), indent=2, sort_keys=True) + "\n"

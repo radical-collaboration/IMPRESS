@@ -38,6 +38,17 @@ parameters:
   design_dir: {type: str, default: "", trades: "which design is being measured",
                operator_only: "which molecule is measured, set per launch by the dispatcher -
                                a reasoner moving it files one design's label against another"}
+  # THE COMPLEX ITSELF, when the campaign knows which one it means. Empty keeps the old
+  # behaviour exactly: `resolve_complex` searches `design_dir` by the declared name order.
+  #
+  # It exists because boltz writes EIGHT models into one directory and the adapter chooses one
+  # by `complex_plddt`; a search would pick whichever name matched first, which is not a
+  # choice anybody made. `select_designs` already holds the chosen path and used to throw it
+  # away (backlog 167). Being told beats rediscovering, and `resolve_complex` keeps refusing
+  # to guess for callers that have nothing to tell it.
+  complex_path: {type: str, default: "", trades: "which structure of the design is measured",
+                 operator_only: "a filesystem path naming the measured structure, set per
+                                 launch by the dispatcher, with the same hazard as design_dir"}
   # `A:R` and not `ALR`: the colon is chosen upstream to DEFEAT CCD LOOKUP. `ALR` is an
   # unrelated compound's code in the Chemical Component Dictionary, which foundry.sif resolves
   # ligand codes against, so RFD3 inside that container resolves the bare literal to that entry

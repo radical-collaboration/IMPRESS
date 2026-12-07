@@ -1,4 +1,9 @@
 {
+  "aliases": {
+    "amber": "ALR",
+    "boltz": "LIG",
+    "rosetta": "A:R"
+  },
   "atom_types": [
     "c3",
     "ca",

@@ -140,6 +140,7 @@ def measure(
     design_dir: str,
     params_dir: str,
     out_dir: str,
+    complex_path: str = "",
     apo_ns: float = 15.0,
     holo_ns: float = 15.0,
     md_replicates: int = 3,
@@ -163,6 +164,12 @@ def measure(
     from .analysis import measure_all  # noqa: PLC0415
     from .ensemble import DEFAULT_REPLICATES, MAX_REPLICATES, run_replicate  # noqa: PLC0415
     from .params import LigandParameters  # noqa: PLC0415
+    from .transcode import (  # noqa: PLC0415
+        LIGAND_CONTEXT,
+        REGISTERED,
+        detect_context,
+        transcode_ligand,
+    )
     from .system import (  # noqa: PLC0415
         DEFAULT_HMR,
         HEAT_PS,
@@ -185,10 +192,32 @@ def measure(
     if not 1 <= md_replicates <= MAX_REPLICATES:
         raise ProtocolFailed(
             f"md_replicates={md_replicates} is outside the spec's own 1-{MAX_REPLICATES}")
-    complex_pdb, complex_name = resolve_complex(design_dir)
+    if complex_path:
+        # Named by the caller, which is the campaign that CHOSE it. Boltz writes eight models
+        # and `boltz_agents` picks one by `complex_plddt`; a directory scan would pick by
+        # whatever `COMPLEX_NAMES` happened to match first. Being told beats rediscovering.
+        if not os.path.exists(complex_path):
+            raise ProtocolFailed(f"complex_path {complex_path} does not exist")
+        complex_pdb, complex_name = complex_path, os.path.basename(complex_path)
+    else:
+        complex_pdb, complex_name = resolve_complex(design_dir)
     artifact = LigandParameters.load(params_dir)
     platform = pick_platform(platform)
     os.makedirs(out_dir, exist_ok=True)
+    # Which convention the ligand is actually written in, READ FROM THE FILE. The stage that
+    # produced it is not the authority on what is inside it -- backlog 167 is what happens when
+    # a port's name is trusted over its contents.
+    source_context = detect_context(complex_pdb, artifact)
+    design_ligand_resname = artifact.alias(source_context)
+    # A structure whose ligand is already in the force field's own convention needs nothing;
+    # one that is not is carried across by a DECLARED transcode, and an unregistered pair is
+    # refused by name rather than silently passed through.
+    ligand_mol2 = ""
+    if (source_context, LIGAND_CONTEXT) in REGISTERED:
+        transcoded = transcode_ligand(
+            complex_pdb, source=source_context, target=LIGAND_CONTEXT, artifact=artifact,
+            params_dir=params_dir, out_dir=os.path.join(out_dir, "transcode"))
+        ligand_mol2 = transcoded.mol2_path
     ns = {"apo": float(apo_ns), "holo": float(holo_ns)}
     started = time.time()
 
@@ -197,7 +226,8 @@ def measure(
     for leg in LEGS:
         built = build_leg(leg=leg, complex_pdb=complex_pdb, params_dir=params_dir,
                           out_dir=os.path.join(out_dir, leg), amberhome=amberhome,
-                          padding_nm=padding_nm or SOLVENT_PADDING_NM)
+                          padding_nm=padding_nm or SOLVENT_PADDING_NM,
+                          ligand_resname=design_ligand_resname, ligand_mol2=ligand_mol2)
         legs[leg] = equilibrate(built, platform=platform, heat_ps=heat_ps or HEAT_PS,
                                 npt_ps=npt_ps or NPT_PS, hmr=hmr, seed=seed)
         reps[leg] = [
@@ -209,14 +239,14 @@ def measure(
 
     metrics = measure_all(
         legs=legs, replicates=reps, complex_pdb=complex_pdb,
-        design_ligand_resname=artifact.pdb_resname or artifact.resname,
+        design_ligand_resname=design_ligand_resname,
         ligand_resname=artifact.resname,
     )
     free_energy = None
     if mmgbsa:
         free_energy = _free_energy(
             legs["holo"], reps["holo"], params_dir=params_dir, amberhome=amberhome,
-            stride=mmgbsa_stride)
+            stride=mmgbsa_stride, ligand_mol2=ligand_mol2)
 
     wall = time.time() - started
     sampled = sum(ns[leg] * md_replicates for leg in LEGS)
@@ -224,7 +254,7 @@ def measure(
         design_dir=design_dir, out_dir=out_dir, complex_pdb=complex_pdb,
         complex_name=complex_name, platform=platform,
         ligand_resname=artifact.resname,
-        design_ligand_resname=artifact.pdb_resname or artifact.resname,
+        design_ligand_resname=design_ligand_resname,
         legs={k: v.as_dict() for k, v in legs.items()},
         replicates={k: [r.as_dict() for r in v] for k, v in reps.items()},
         metrics={k: v.as_dict() for k, v in metrics.items()},
@@ -244,7 +274,8 @@ def measure(
     )
 
 
-def _free_energy(holo, replicates, *, params_dir: str, amberhome: str, stride: int):
+def _free_energy(holo, replicates, *, params_dir: str, amberhome: str, stride: int,
+                 ligand_mol2: str = ""):
     """K5, over the holo leg. **A failure here does not fail the measurement.**
 
     The three labels are what this tool exists to produce, and the free-energy sample is a
@@ -256,7 +287,8 @@ def _free_energy(holo, replicates, *, params_dir: str, amberhome: str, stride: i
 
     try:
         dry = freeenergy.build_dry_topologies(
-            holo_dir=holo.directory, params_dir=params_dir, amberhome=amberhome)
+            holo_dir=holo.directory, params_dir=params_dir, amberhome=amberhome,
+            ligand_mol2=ligand_mol2)
         samples = freeenergy.mmgbsa(
             runs=[(r.trajectory, holo.equilibrated_pdb) for r in replicates],
             dry=dry, solvated_prmtop=holo.prmtop, params_dir=params_dir, stride=stride)

@@ -240,11 +240,23 @@ def build_leg(
     out_dir: str,
     amberhome: str = "",
     padding_nm: float = SOLVENT_PADDING_NM,
+    ligand_resname: str = "",
+    ligand_mol2: str = "",
 ) -> LegPaths:
     """Solvate, neutralise and parameterise one leg. **`apo` deletes the ligand first.**
 
-    `complex_pdb` is the design's relaxed complex for both legs; which leg this is decides
-    whether the ligand's HETATM records survive into what tleap reads.
+    `complex_pdb` is the design's complex for both legs; which leg this is decides whether the
+    ligand's HETATM records survive into what tleap reads.
+
+    **`ligand_resname` is the name the ligand carries IN THIS COMPLEX**, which is not always the
+    artifact's `pdb_resname`: since backlog 167 the complex may be boltz's co-folded prediction,
+    where the ligand is `LIG`. Defaulting to the artifact keeps every existing caller correct.
+
+    **`ligand_mol2` is where the ligand's COORDINATES come from**, and it is the whole of what
+    the transcode changes. tleap `combine`s a parameterised unit with the protein and
+    superimposes nothing, so the unit's own coordinates are where the ligand lands. Empty means
+    the committed unit, which is right for a chain that keeps the anchor's frame; a transcoded
+    unit is the same parameters at the pose the design actually produced.
     """
     if leg not in LEGS:
         raise SystemBuildFailed(f"unknown leg {leg!r}; the two are {list(LEGS)}")
@@ -252,19 +264,18 @@ def build_leg(
     artifact.verify(params_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    protein_pdb, ligand_present = _split_complex(
-        complex_pdb, out_dir, artifact.pdb_resname or artifact.resname, leg)
+    resname = ligand_resname or artifact.pdb_resname or artifact.resname
+    protein_pdb, ligand_present = _split_complex(complex_pdb, out_dir, resname, leg)
     if leg == "holo" and not ligand_present:
         raise SystemBuildFailed(
-            f"{complex_pdb} carries no {artifact.pdb_resname or artifact.resname!r} residue, "
-            "so there is no holo leg "
+            f"{complex_pdb} carries no {resname!r} residue, so there is no holo leg "
             "to build. Pre-organisation is the difference between the pocket with the ligand "
             "and without it; one leg is not a measurement"
         )
 
     script = _tleap_script(
         leg=leg, protein_pdb=protein_pdb, params_dir=params_dir, artifact=artifact,
-        out_dir=out_dir, padding_nm=padding_nm,
+        out_dir=out_dir, padding_nm=padding_nm, ligand_mol2=ligand_mol2,
     )
     script_path = os.path.join(out_dir, "build.leap")
     with open(script_path, "w") as handle:
@@ -318,9 +329,11 @@ def _split_complex(complex_pdb: str, out_dir: str, resname: str, leg: str) -> tu
     protein_path = os.path.join(out_dir, "protein.pdb")
     with open(protein_path, "w") as handle:
         handle.writelines(protein + ["TER\nEND\n"])
-    if leg == "holo" and ligand:
-        with open(os.path.join(out_dir, "ligand_pose.pdb"), "w") as handle:
-            handle.writelines(ligand + ["END\n"])
+    # **`ligand_pose.pdb` used to be written here and was read by nothing**, in `src/` or
+    # anywhere else -- deleted 2026-12-07 with the transcode (backlog 167). It looked like the
+    # file that placed the ligand and never was: tleap `combine`s a parameterised unit and
+    # superimposes nothing, so the pose has always come from the mol2. Leaving a dead file
+    # beside the live one is how the next reader concludes the design's pose was being used.
     return protein_path, bool(ligand)
 
 
@@ -365,7 +378,8 @@ def _is_protein_hydrogen(line: str) -> bool:
 
 
 def _tleap_script(*, leg: str, protein_pdb: str, params_dir: str,
-                  artifact: LigandParameters, out_dir: str, padding_nm: float) -> str:
+                  artifact: LigandParameters, out_dir: str, padding_nm: float,
+                  ligand_mol2: str = "") -> str:
     """The build, as tleap reads it. One script per leg, written out so it is reviewable.
 
     `addIonsRand` and not `addIons`: the second places ions at the most favourable electrostatic
@@ -377,7 +391,10 @@ def _tleap_script(*, leg: str, protein_pdb: str, params_dir: str,
     # lands there, which makes every relative path in the script resolve against the wrong
     # directory -- and tleap's answer to a file it cannot open is `Fatal Error` followed by
     # carrying on to `saveamberparm`, which then writes nothing and exits 0.
-    mol2 = os.path.abspath(os.path.join(params_dir, artifact.files["mol2"]))
+    # The TRANSCODED unit when there is one, the committed one otherwise. Only its coordinates
+    # differ -- names, GAFF types, charges and bonds are copied from the committed file -- so
+    # `frcmod` is unconditionally the committed one and still describes this unit exactly.
+    mol2 = os.path.abspath(ligand_mol2 or os.path.join(params_dir, artifact.files["mol2"]))
     frcmod = os.path.abspath(os.path.join(params_dir, artifact.files["frcmod"]))
     protein_pdb = os.path.abspath(protein_pdb)
     out_dir = os.path.abspath(out_dir)

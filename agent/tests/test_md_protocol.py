@@ -66,8 +66,11 @@ def test_the_apo_leg_deletes_the_ligand_and_the_holo_leg_keeps_it(tmp_path):
         text = Path(protein).read_text()
         assert "A:R" not in text, "the protein file never carries the ligand, in either leg"
         assert "HIS" in text
-    # And the holo leg writes the pose out, where the apo leg does not.
-    assert (tmp_path / "holo" / "ligand_pose.pdb").exists()
+    # **And NEITHER leg writes a pose file.** The holo leg used to write `ligand_pose.pdb` here
+    # and nothing in the package ever opened it (backlog 167): tleap `combine`s a parameterised
+    # unit and superimposes nothing, so the ligand's coordinates have always come from the mol2.
+    # A dead file beside the live one is how a reader concludes the design's pose was in use.
+    assert not (tmp_path / "holo" / "ligand_pose.pdb").exists()
     assert not (tmp_path / "apo" / "ligand_pose.pdb").exists()
 
 
@@ -112,12 +115,12 @@ def test_rosetta_hydrogens_are_dropped_so_tleap_can_name_them_itself(tmp_path):
     kept = [l[12:16].strip() for l in open(protein_path) if l.startswith(("ATOM  ", "HETATM"))]
     assert kept == ["N", "CB"], "every protein hydrogen goes, whatever its spelling"
 
-    # The ligand keeps its own hydrogen: those coordinates come from K1's committed mol2 through
-    # tleap's parameterised unit, and nothing here is entitled to edit them.
+    # The ligand's own hydrogen is untouched because the splitter never writes the ligand at all:
+    # it reports that one is present and stops. Those coordinates reach tleap through a
+    # parameterised unit -- K1's committed mol2, or the transcode of it (backlog 167) -- and
+    # nothing in this module is entitled to edit them.
     assert found is True
-    ligand = [l[12:16].strip() for l in open(os.path.join(str(tmp_path), "ligand_pose.pdb"))
-              if l.startswith(("ATOM  ", "HETATM"))]
-    assert ligand == ["C1", "H1"]
+    assert "A:R" not in Path(protein_path).read_text()
 
 
 def test_the_tleap_script_uses_absolute_paths_for_everything_it_reads(tmp_path):
@@ -267,6 +270,309 @@ def test_both_legs_build_and_differ_by_exactly_the_ligands_counterions(tmp_path)
     # The apo leg has no ligand and therefore fewer atoms, and it refills the cavity with water.
     assert built["holo"].n_atoms > built["apo"].n_atoms
     assert built["apo"].n_waters >= built["holo"].n_waters
+
+
+# -- K2b: the transcode (backlog 167) ----------------------------------------
+#
+# **The fixture is built, not committed, and that is deliberate.** A boltz complex is a real
+# prediction and the only ones this project holds live in job run roots; copying one in would put
+# a run's output under version control and date the test to that run. What a boltz ligand IS,
+# structurally, is: heavy atoms only, under its own atom names, with CONECT records, in its own
+# frame. Every one of those is reproducible from the committed unit, and building it here means
+# the answer is known by construction -- the displacement applied is the displacement the output
+# must show.
+
+rdkit_chem = pytest.importorskip("rdkit.Chem", reason="the ligand transcode needs rdkit")
+
+from impress_a.md.transcode import (  # noqa: E402
+    LIGAND_CONTEXT,
+    REGISTERED,
+    TranscodeFailed,
+    detect_context,
+    transcode_ligand,
+)
+
+#: Far enough from K1's frame that no committed coordinate could pass for a transcoded one.
+POSE_SHIFT = (5.0, -3.0, 2.0)
+
+
+def _boltz_shaped(tmp_path, *, resname="LIG", shift=POSE_SHIFT, conect=True, sdf=None):
+    """A boltz-shaped complex: one protein residue plus the ligand's heavy atoms, displaced.
+
+    Atom names are boltz's style (`C1`..`O9`, by element and running index) and deliberately not
+    K1's, because a transcode that happened to work only when the names already agreed would not
+    be a transcode.
+    """
+    from rdkit import Chem
+
+    mol = Chem.MolFromMolFile(str(sdf or (PARAMS / "ligand_with_hydrogens.sdf")),
+                              removeHs=False, sanitize=True)
+    heavy = Chem.RemoveHs(mol)
+    conf = heavy.GetConformer()
+    lines = [
+        "ATOM      1  N   HIS A   1       0.000   0.000   0.000  1.00  0.00           N  \n",
+        "ATOM      2  CA  HIS A   1       1.500   0.000   0.000  1.00  0.00           C  \n",
+    ]
+    seen: dict[str, int] = {}
+    serial = 2
+    for index in range(heavy.GetNumAtoms()):
+        atom = heavy.GetAtomWithIdx(index)
+        element = atom.GetSymbol()
+        seen[element] = seen.get(element, 0) + 1
+        name = f"{element}{seen[element]}"
+        position = conf.GetAtomPosition(index)
+        serial += 1
+        lines.append(
+            f"HETATM{serial:>5} {name:<4}{resname:>4} B 386    "
+            f"{position.x + shift[0]:8.3f}{position.y + shift[1]:8.3f}"
+            f"{position.z + shift[2]:8.3f}  1.00  0.00          {element:>2}  \n")
+    if conect:
+        for bond in heavy.GetBonds():
+            a = bond.GetBeginAtomIdx() + 3
+            b = bond.GetEndAtomIdx() + 3
+            lines.append(f"CONECT{a:>5}{b:>5}\n")
+    lines.append("END\n")
+    path = tmp_path / "boltz_complex.pdb"
+    path.write_text("".join(lines))
+    return path
+
+
+def _mol2_coords(path):
+    rows = []
+    section = ""
+    for line in open(path):
+        if line.startswith("@<TRIPOS>"):
+            section = line.strip()
+            continue
+        if section == "@<TRIPOS>ATOM" and len(line.split()) >= 9:
+            parts = line.split()
+            rows.append((parts[1], float(parts[2]), float(parts[3]), float(parts[4])))
+    return rows
+
+
+def test_the_transcode_carries_the_design_pose_and_not_the_committed_one(tmp_path):
+    """**The whole scientific point of backlog 167, in one assertion.**
+
+    tleap `combine`s a parameterised unit with the protein and superimposes nothing, so the
+    unit's own coordinates are where the ligand lands. Before this, every design was measured
+    with K1's committed pose, which worked only because the anchored chain keeps one frame --
+    and boltz's is ~2 A outside it. The output must carry the structure's coordinates, exactly.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    complex_pdb = _boltz_shaped(tmp_path)
+    result = transcode_ligand(str(complex_pdb), source="boltz", target=LIGAND_CONTEXT,
+                              artifact=artifact, params_dir=str(PARAMS),
+                              out_dir=str(tmp_path / "out"))
+
+    assert result.n_atoms == artifact.n_atoms == 44
+    assert result.net_charge == artifact.net_charge == -2
+    assert result.target_resname == "ALR" and result.source_resname == "LIG"
+    # **A carry, not a fit.** No Kabsch step, so the heavy atoms land where the structure put
+    # them to the last decimal the mol2 holds. A non-zero drift means a superposition crept in.
+    assert result.heavy_atom_drift < 1e-3, result.heavy_atom_drift
+
+    written = _mol2_coords(result.mol2_path)
+    committed = _mol2_coords(PARAMS / artifact.files["mol2"])
+    assert [r[0] for r in written] == [r[0] for r in committed], "K1's names, in K1's order"
+    # And the pose is the displaced one, which is what says the committed coordinates were not
+    # simply copied through.
+    moved = max(abs(w[1] - c[1]) for w, c in zip(written, committed))
+    assert moved > 1.0, "the output is sitting in the committed frame, not the design's"
+
+
+def test_only_the_coordinate_columns_change(tmp_path):
+    """Names, GAFF types, charges and the whole bond block are copied byte for byte.
+
+    `ligand.frcmod` is written against those types and `md_label`'s numbers mean what the
+    committed force field says they mean. Re-deriving any of them here would be a second
+    parameterisation wearing K1's name -- and *"a force field is part of what a measured number
+    means"* is why `_require_md_params` refuses to default the params directory at all.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    result = transcode_ligand(str(_boltz_shaped(tmp_path)), source="boltz",
+                              target=LIGAND_CONTEXT, artifact=artifact,
+                              params_dir=str(PARAMS), out_dir=str(tmp_path / "out"))
+
+    def columns(path, wanted):
+        out, section = [], ""
+        for line in open(path):
+            if line.startswith("@<TRIPOS>"):
+                section = line.strip()
+                continue
+            if section == "@<TRIPOS>ATOM" and len(line.split()) >= 9:
+                out.append(tuple(line.split()[i] for i in wanted))
+        return out
+
+    def bonds(path):
+        out, section = [], ""
+        for line in open(path):
+            if line.startswith("@<TRIPOS>"):
+                section = line.strip()
+                continue
+            if section == "@<TRIPOS>BOND":
+                out.append(line.split())
+        return out
+
+    committed = str(PARAMS / artifact.files["mol2"])
+    # name, GAFF type, charge -- columns 1, 5, 8.
+    assert columns(result.mol2_path, (1, 5, 8)) == columns(committed, (1, 5, 8))
+    assert bonds(result.mol2_path) == bonds(committed)
+    assert bonds(result.mol2_path), "a mol2 with no bond block is not a parameterised unit"
+
+
+def test_which_equivalent_map_was_used_is_reported_and_stable(tmp_path):
+    """ALR's sulfonate oxygens are interchangeable, so the map is NOT unique.
+
+    All the maps are symmetry-equivalent and the built system is physically identical whichever
+    is chosen -- but `params.py`'s `template_match_ambiguous` already records why that is not a
+    reason to ignore it: *"which mapping was picked decides every atom NAME, so a later run that
+    picked the other one produces the same energies under different names."*
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    runs = [transcode_ligand(str(_boltz_shaped(tmp_path)), source="boltz",
+                             target=LIGAND_CONTEXT, artifact=artifact,
+                             params_dir=str(PARAMS), out_dir=str(tmp_path / f"out{i}"))
+            for i in range(3)]
+    assert runs[0].equivalent_maps > 1, "if this is ever 1 the hazard is gone and so is the test"
+    assert all(r.atom_map == runs[0].atom_map for r in runs), "the choice must not drift"
+    assert all(_mol2_coords(r.mol2_path) == _mol2_coords(runs[0].mol2_path) for r in runs)
+    assert set(runs[0].atom_map.values()) <= set(
+        r[0] for r in _mol2_coords(PARAMS / artifact.files["mol2"]))
+
+
+def test_a_structure_without_connectivity_is_refused_by_name(tmp_path):
+    """A PDB with no CONECT records cannot say which atom is which.
+
+    Bond orders are assigned from the artifact's SMILES against the structure's graph; with no
+    graph, RDKit infers bonds from distance and the refusal becomes a wrong answer.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    with pytest.raises(TranscodeFailed, match="no CONECT records"):
+        transcode_ligand(str(_boltz_shaped(tmp_path, conect=False)), source="boltz",
+                         target=LIGAND_CONTEXT, artifact=artifact,
+                         params_dir=str(PARAMS), out_dir=str(tmp_path / "out"))
+
+
+def test_a_different_molecule_is_refused_rather_than_parameterised(tmp_path):
+    """The artifact's SMILES is the authority on what this force field describes."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    other = Chem.AddHs(Chem.MolFromSmiles("c1ccccc1C(=O)O"))
+    AllChem.EmbedMolecule(other, randomSeed=11)
+    sdf = tmp_path / "other.sdf"
+    Chem.MolToMolFile(other, str(sdf))
+
+    artifact = LigandParameters.load(str(PARAMS))
+    with pytest.raises(TranscodeFailed):
+        transcode_ligand(str(_boltz_shaped(tmp_path, sdf=sdf)), source="boltz",
+                         target=LIGAND_CONTEXT, artifact=artifact,
+                         params_dir=str(PARAMS), out_dir=str(tmp_path / "out"))
+
+
+def test_an_unregistered_conversion_is_refused_even_though_both_names_are_known(tmp_path):
+    """`rosetta -> amber` is a pair the artifact can name and this module does not implement.
+
+    Inferring a conversion from the fact that both aliases exist is how backlog 149 happened one
+    layer up: both halves present, nothing joining them, three allocations to find out.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    assert ("rosetta", "amber") not in REGISTERED
+    with pytest.raises(TranscodeFailed, match="no registered transcode"):
+        transcode_ligand(str(COMPLEX), source="rosetta", target="amber", artifact=artifact,
+                         params_dir=str(PARAMS), out_dir=str(tmp_path))
+
+
+def test_the_context_is_read_from_the_structure_and_not_from_the_stage(tmp_path):
+    """Backlog 167 happened because a port's NAME was trusted over its contents.
+
+    So the caller does not say which convention the file is in; the file does.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    assert detect_context(str(_boltz_shaped(tmp_path)), artifact) == "boltz"
+    assert detect_context(str(COMPLEX), artifact) == "rosetta"
+
+    nothing = tmp_path / "none.pdb"
+    nothing.write_text(
+        "ATOM      1  N   HIS A   1       0.000   0.000   0.000  1.00  0.00           N  \nEND\n")
+    with pytest.raises(TranscodeFailed, match="carries none of this ligand"):
+        detect_context(str(nothing), artifact)
+
+
+def test_the_splitter_finds_the_ligand_under_boltz_s_name_through_the_alias(tmp_path):
+    """Without the alias the holo leg finds no ligand, and that failure is the quiet kind.
+
+    `build_leg` refuses it -- *"one leg is not a measurement"* -- but only because of that
+    explicit check: a splitter that silently wrote the ligand into `protein.pdb` would hand
+    tleap a residue ff14SB has never heard of, and tleap's answer to that is `Fatal Error`
+    followed by exiting 0 with nothing written.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    complex_pdb = _boltz_shaped(tmp_path)
+    assert artifact.alias("boltz") == "LIG"
+
+    (tmp_path / "holo").mkdir()
+    (tmp_path / "wrong").mkdir()
+    protein, found = _split_complex(str(complex_pdb), str(tmp_path / "holo"), "LIG", "holo")
+    assert found is True
+    assert "LIG" not in Path(protein).read_text()
+    assert "HIS" in Path(protein).read_text()
+
+    _, by_committed_name = _split_complex(
+        str(complex_pdb), str(tmp_path / "wrong"), artifact.pdb_resname, "holo")
+    assert by_committed_name is False, "which is the failure the alias prevents"
+
+
+def test_the_tleap_script_reads_the_transcoded_unit_when_there_is_one(tmp_path):
+    """And the frcmod is unconditionally the committed one, because only coordinates moved."""
+    artifact = LigandParameters.load(str(PARAMS))
+    posed = tmp_path / "transcode" / "posed_ligand.mol2"
+    posed.parent.mkdir()
+    posed.write_text("")
+
+    with_transcode = _tleap_script(leg="holo", protein_pdb="p.pdb", params_dir=str(PARAMS),
+                                   artifact=artifact, out_dir=str(tmp_path), padding_nm=1.0,
+                                   ligand_mol2=str(posed))
+    without = _tleap_script(leg="holo", protein_pdb="p.pdb", params_dir=str(PARAMS),
+                            artifact=artifact, out_dir=str(tmp_path), padding_nm=1.0)
+    assert str(posed) in with_transcode
+    assert artifact.files["mol2"] not in with_transcode.replace(str(posed), "")
+    assert artifact.files["mol2"] in without
+    assert artifact.files["frcmod"] in with_transcode and artifact.files["frcmod"] in without
+
+
+def test_the_free_energy_topologies_read_the_same_unit_as_the_legs(tmp_path):
+    """**The easiest thing in this change to miss.**
+
+    `build_dry_topologies` rebuilds `loadmol2 / loadpdb / combine` from scratch for MM/GBSA. Left
+    on the committed unit it would place the ligand in K1's frame while the trajectory it scores
+    has it in the design's -- and the result would be a number, not an error.
+    """
+    from impress_a.md.freeenergy import _dry_tleap_script
+
+    artifact = LigandParameters.load(str(PARAMS))
+    posed = tmp_path / "posed_ligand.mol2"
+    posed.write_text("")
+    script = _dry_tleap_script(protein_pdb="p.pdb", params_dir=str(PARAMS), artifact=artifact,
+                               out_dir=str(tmp_path), ligand_mol2=str(posed))
+    assert str(posed) in script
+    assert artifact.files["mol2"] not in script.replace(str(posed), "")
+
+
+def test_the_aliases_are_a_registry_and_every_old_reader_still_works():
+    """The artifact gained `aliases` and kept `pdb_resname`/`resname`, which is the contract.
+
+    `md/system.py` reads `pdb_resname or resname` and `resolve_pocket` takes an explicit
+    `ligand_resname`; neither has been asked to learn a new field.
+    """
+    artifact = LigandParameters.load(str(PARAMS))
+    assert artifact.pdb_resname == "A:R" and artifact.resname == "ALR"
+    assert artifact.alias("rosetta") == "A:R"
+    assert artifact.alias("amber") == "ALR"
+    assert artifact.alias("boltz") == "LIG"
+    # An undeclared context gets an empty string rather than a guess: the callers refuse by name
+    # on it, and a fallback here would be the normaliser determination 2 still forbids.
+    assert artifact.alias("rfd3") == ""
 
 
 # -- K3: the ensemble --------------------------------------------------------

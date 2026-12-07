@@ -122,6 +122,43 @@ def test_the_replicate_count_is_checked_against_the_specs_own_ceiling(tmp_path):
                          out_dir=str(tmp_path / "out"), md_replicates=9)
 
 
+def test_a_named_complex_beats_a_directory_scan_and_a_missing_one_is_refused(tmp_path):
+    """Backlog 167: the campaign KNOWS which structure it means, and used to throw it away.
+
+    `select_designs` held the chosen file and kept only its parent directory, so `md_label`
+    re-derived the subject by name order. Boltz writes eight models into one directory and
+    `boltz_agents` already chose between them by `complex_plddt`; rediscovering that choice by
+    filename is not the same choice.
+    """
+    design = tmp_path / "d0"
+    design.mkdir()
+    (design / "fastrelax.pdb").write_text("ATOM\n")
+    chosen = design / "model_3.pdb"
+    chosen.write_text("ATOM\n")
+
+    # `resolve_complex` would have said fastrelax.pdb; being told says otherwise.
+    assert protocol.resolve_complex(str(design))[1] == "fastrelax.pdb"
+    with pytest.raises(protocol.ProtocolFailed, match="does not exist"):
+        protocol.measure(design_dir=str(design), params_dir=str(PARAMS),
+                         out_dir=str(tmp_path / "out"),
+                         complex_path=str(design / "not_here.pdb"))
+
+
+def test_the_spec_declares_the_structure_path_as_operator_only(tmp_path):
+    """A filesystem path is set per launch by the dispatcher, never searched by an agent.
+
+    `design_dir` carries the same hazard and the same marking; a tool parameter an agent may
+    propose is one an agent may point anywhere.
+    """
+    import yaml
+
+    spec = yaml.safe_load(SPEC.read_text())
+    declared = spec["parameters"]["complex_path"]
+    assert declared["type"] == "str" and declared["default"] == ""
+    assert declared["operator_only"], "an agent must not be able to choose what is measured"
+    assert spec["parameters"]["design_dir"]["operator_only"]
+
+
 def test_a_measurement_with_no_parameter_directory_is_refused_by_the_protocol_too(tmp_path):
     """Refused in both places on purpose: the agent is one caller of the protocol, not the only
     one, and the reason the artifact cannot be defaulted is a property of the measurement."""

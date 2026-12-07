@@ -166,6 +166,7 @@ def build_dry_topologies(
     params_dir: str,
     out_dir: str = "",
     amberhome: str = "",
+    ligand_mol2: str = "",
 ) -> DryTopologies:
     """Three prmtops -- complex, receptor, ligand -- from the **same inputs K2 built from**.
 
@@ -173,6 +174,11 @@ def build_dry_topologies(
     `_split_complex` wrote there. Rebuilding it from the design complex would re-derive a file
     that already exists and could differ; reading K2's own is what makes the prefix property in
     `verify_against` true by construction rather than by luck.
+
+    **`ligand_mol2` must be the unit K2 built with, for exactly that reason.** This script runs
+    its own `loadmol2`/`loadpdb`/`combine`, so leaving it on the committed file while K2 used a
+    transcoded one would place the ligand somewhere else and make every MM/GBSA number describe
+    a complex the MD never sampled -- silently, because both builds succeed.
     """
     protein_pdb = os.path.join(holo_dir, "protein.pdb")
     if not os.path.exists(protein_pdb):
@@ -188,7 +194,8 @@ def build_dry_topologies(
     script_path = os.path.join(out_dir, "dry.leap")
     with open(script_path, "w") as handle:
         handle.write(_dry_tleap_script(
-            protein_pdb=protein_pdb, params_dir=params_dir, artifact=artifact, out_dir=out_dir))
+            protein_pdb=protein_pdb, params_dir=params_dir, artifact=artifact,
+            out_dir=out_dir, ligand_mol2=ligand_mol2))
     try:
         _run_tleap(script_path, out_dir=out_dir, amberhome=amberhome)
     except SystemBuildFailed as exc:  # one failure class out of this module, named
@@ -225,7 +232,8 @@ def build_dry_topologies(
 
 
 def _dry_tleap_script(*, protein_pdb: str, params_dir: str,
-                      artifact: LigandParameters, out_dir: str) -> str:
+                      artifact: LigandParameters, out_dir: str,
+                      ligand_mol2: str = "") -> str:
     """The same force field as K2's build, solvated by nothing.
 
     `set default PBRadii mbondi2` is **not** optional and **not** tleap's default. OBC2 reads
@@ -233,7 +241,8 @@ def _dry_tleap_script(*, protein_pdb: str, params_dir: str,
     different solvation energy for the same coordinates -- the kind of discrepancy that looks
     like a result.
     """
-    mol2 = os.path.abspath(os.path.join(params_dir, artifact.files["mol2"]))
+    # The same unit K2's build used: the transcoded one when there is one. See the caller.
+    mol2 = os.path.abspath(ligand_mol2 or os.path.join(params_dir, artifact.files["mol2"]))
     frcmod = os.path.abspath(os.path.join(params_dir, artifact.files["frcmod"]))
     protein_pdb = os.path.abspath(protein_pdb)
     out_dir = os.path.abspath(out_dir)

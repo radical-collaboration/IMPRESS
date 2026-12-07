@@ -207,6 +207,9 @@ class MDLabelAgent(TaskAgent):
         work = workdir_for(req, "md_label")
         measured = protocol.measure(
             design_dir=design_dir,
+            # Optional and NOT validated here: `protocol.measure` refuses a path that does not
+            # exist, and `_require_design_dir` stays the one place a missing root is named.
+            complex_path=str(params.get("complex_path") or ""),
             params_dir=params_dir,
             out_dir=str(work),
             apo_ns=float(params.get("apo_ns", 15.0)),
