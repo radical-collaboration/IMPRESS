@@ -52,17 +52,41 @@ SUBCOMMANDS = ("run", "serve", "control", "tools", "models", "preflight", "offer
                "trust", "validate-tasks", "compare", "mock-lab")
 
 
+#: The parameter-name suffixes that mean *this value is a path*. `_dir` joined `_path` on
+#: 2026-12-07 (backlog 165): `md_params_dir: campaigns/data/alr/md` was resolved against the
+#: CWD instead, and a one-hour shakedown spent 0.4571 GPU-h earning its way to the label half
+#: before all three tasks were refused in 7 ms. The two suffixes name the same kind of thing,
+#: and the only reason one of them was exempt is that this used to be a string literal below.
+PATH_PARAM_SUFFIXES = ("_path", "_dir")
+
+
+def _is_relative_path_param(key: str, value: Any) -> bool:
+    """A non-empty relative string under a path-ish name.
+
+    **Empty is left alone deliberately**: `design_dir: ""` is a per-launch placeholder that the
+    dispatcher overwrites from `LaunchRequest.context` *after* `load_spec` has run, and
+    resolving `""` would turn a placeholder the tool refuses by name into a real directory,
+    which it would not.
+    """
+    return (isinstance(value, str) and bool(value)
+            and key.endswith(PATH_PARAM_SUFFIXES) and not Path(value).is_absolute())
+
+
 def _resolve_path_params(params: dict[str, Any], base: Path) -> dict[str, Any]:
-    """A relative `*_path` tool parameter is relative to the campaign YAML, not the CWD.
+    """A relative `*_path` or `*_dir` tool parameter is relative to the campaign YAML,
+    not the CWD.
 
     The launcher cds into a per-job directory before loading the spec, so a CWD-relative
     path breaks there; an absolute one ties the spec to one checkout on one machine.
+
+    **`base` is the spec file's OWN directory**, so a spec living in `campaigns/` and naming
+    something under `campaigns/data/` writes `data/...` — writing `campaigns/data/...` gives
+    `campaigns/campaigns/data/...`, which is backlog item 41 and cost four runs once.
     """
     out: dict[str, Any] = {}
     for tool, p in params.items():
         if isinstance(p, dict):
-            p = {k: (str(base / v) if k.endswith("_path") and isinstance(v, str)
-                     and v and not Path(v).is_absolute() else v)
+            p = {k: (str(base / v) if _is_relative_path_param(k, v) else v)
                  for k, v in p.items()}
         out[tool] = p
     return out

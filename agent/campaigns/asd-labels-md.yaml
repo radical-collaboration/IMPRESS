@@ -61,7 +61,16 @@ params:
     # parameterisation once instead of carrying one per design. It is set here rather than
     # defaulted in the spec because this artifact records the force field -- GAFF2/AM1-BCC, not
     # CGenFF -- and a force field is part of what a measured number means (K1).
-    md_params_dir: campaigns/data/alr/md
+    #
+    # RELATIVE TO THIS FILE'S OWN DIRECTORY, not to the CWD and not to the IMPRESS root:
+    # `load_spec` resolves a `*_path` or `*_dir` parameter against the campaign YAML that
+    # declares it (`cli/__init__.py:55`-`:88`). It read `campaigns/data/alr/md` until
+    # 2026-12-07, which is this file's directory PLUS its own name -- and before the `_dir`
+    # suffix was honoured at all it was resolved against the CWD, where the campaign process
+    # sits in AuCaM's directory (`delta_sbatch.sh:284`) and nothing of this name exists.
+    # Job 25061224 spent 0.4571 GPU-h reaching the label half and lost all three tasks to it
+    # in 7 ms (backlog 165); writing `campaigns/data/...` here is backlog 41, four runs.
+    md_params_dir: data/alr/md
     # THE BASELINE ENSEMBLE (the baseline determination, 2026-11-24:
     # plans/2026-11-23-md-labels.md#sizing). Three replicas at 5 ns a leg rather than one at
     # 15: 30 ns per design either way, the same required sampling rate, the same walltime --
