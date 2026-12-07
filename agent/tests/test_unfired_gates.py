@@ -21,6 +21,7 @@ from impress_a.compose.interlock import Scrutiny
 from impress_a.compose.validate import SiteCaps
 from impress_a.core.pareto import Direction, Objective
 from impress_a.core.qc import GateOutcome, GateResult, QCReport, QCVerdict
+from impress_a.core.tree import NodeStatus
 from impress_a.core.types import Pattern
 from impress_a.exec.dispatch import ExecutionResults
 from impress_a.manager import CampaignSpec
@@ -219,3 +220,101 @@ def test_the_provenance_line_carries_the_bars_nobody_judged(tmp_path, reg):
                                                          "overall_confidence"]}
     assert lines[0]["qc"] == "suspect"
     assert "not_run" not in lines[1], "a full chain writes no such key"
+
+
+# -- backlog 163: the verdict is about the record, so the record says what happened --------
+#
+# A lineage whose task RAISED has no entry in `per_task`, so `qc_for` stamps FAIL with no
+# `GateResult` behind it. Decided 2026-12-07: that verdict is CORRECT - it is a claim about
+# the record, and `NodeStatus.FAILED` is what gates the node out of `tree.live()`. What was
+# wrong is that the node's provenance row carried neither `status` nor the reason, so the
+# shape `qc: "fail"` with `failed_gates: []` was the only visible signal and it cost two GPU
+# allocations to read (jobs `25061224` and `25064297`, 3 of 3 and 4 of 4 label nodes).
+
+RAISED = "ProtocolFailed: boltz_input holds none of ['fastrelax.pdb', 'packmin.pdb']"
+
+
+def _raised(tools, reason=RAISED, metrics=None):
+    """One lineage whose LAST task raised: in the graph and in `failures`, not in `per_task`.
+
+    `lineages()` reads the graph, not `per_task`, so the dead task is still part of the
+    lineage - which is exactly how a raised task reaches `qc_for` as a missing result.
+    """
+    graph, results = _ran(tools, metrics=metrics)
+    dead = f"r0_s{len(tools) - 1}_{tools[-1]}"
+    del results.per_task[dead]
+    results.failures[dead] = reason
+    return graph, results, dead
+
+
+def _rows(tmp_path):
+    return [json.loads(ln) for ln in
+            (tmp_path / "t-108" / "provenance" / "results.jsonl").read_text().splitlines()]
+
+
+def test_a_lineage_whose_task_raised_names_the_task_and_the_reason(tmp_path, reg):
+    """The row `25064297`'s label nodes should have written, asserted rather than described."""
+    ex = _executor(tmp_path, reg)
+    graph, results, dead = _raised(DECLARED)
+    node = _absorb(ex, graph, results)
+
+    assert node.status is NodeStatus.FAILED
+    row, = _rows(tmp_path)
+    assert row["status"] == "failed"
+    assert row["failed_tasks"] == {dead: RAISED}
+    # The shape that was the whole of the signal before: still FAIL, still no gate - because
+    # no bar was judged and missed. Both are deliberate, and the row no longer stops there.
+    assert row["qc"] == "fail"
+    assert row["failed_gates"] == []
+    assert node.qc.integrity_ok is True, (
+        "the misleading field stays as it is: no INTEGRITY gate failed, because no gate ran. "
+        "The trust ledger does not read it for this (executor gates promotion on "
+        "`results.ok`), and the row is where the truth now lives")
+
+
+def test_a_clean_lineage_says_live_and_names_no_failed_task(tmp_path, reg):
+    """`status` is unconditional so `live` is readable; `failed_tasks` is not, like `not_run`."""
+    ex = _executor(tmp_path, reg)
+    node = _absorb(ex, *_ran(DECLARED))
+
+    assert node.status is NodeStatus.LIVE
+    row, = _rows(tmp_path)
+    assert row["status"] == "live"
+    assert "failed_tasks" not in row, "a lineage that ran writes no such key"
+
+
+def test_a_failed_acceptance_gate_keeps_the_lineage_live(tmp_path, reg):
+    """The two channels are independent, and this is the regression that says so.
+
+    A design judged and rejected is `status: live` with a gate named; a design whose stage
+    raised is `status: failed` with none. Before this episode both read `qc: "fail"` and the
+    row could not tell them apart - which is [163]'s entire finding.
+    """
+    def missed():
+        return QCReport().add(GateResult(gate="metric_in_range[fa_rep]",
+                                         outcome=GateOutcome.FAIL, role="acceptance",
+                                         observed=167.0, threshold=[None, 168.0]))
+
+    ex = _executor(tmp_path, reg)
+    node = _absorb(ex, *_ran(DECLARED, qc=missed))
+
+    assert node.status is NodeStatus.LIVE
+    row, = _rows(tmp_path)
+    assert row["status"] == "live"
+    assert "failed_tasks" not in row
+    assert row["qc"] == "fail"
+    # A set: `_ran` gives every task in the chain the same report, so the bar appears
+    # once per stage. What matters is that the row names a bar at all.
+    assert {g["gate"] for g in row["failed_gates"]} == {"metric_in_range[fa_rep]"}
+
+
+def test_a_multi_line_reason_is_recorded_as_one_bounded_line(tmp_path, reg):
+    """A record, not a log: a raised task's message can carry a whole traceback."""
+    ex = _executor(tmp_path, reg)
+    _absorb(ex, *_raised(DECLARED, reason="Boom\n  File \"x.py\", line 1\n" + "z" * 900)[:2])
+
+    row, = _rows(tmp_path)
+    reason, = row["failed_tasks"].values()
+    assert "\n" not in reason and len(reason) <= 400
+    assert reason.startswith('Boom File "x.py", line 1 z')
+    assert reason.endswith("…")

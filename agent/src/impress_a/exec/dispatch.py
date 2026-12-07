@@ -63,6 +63,20 @@ class ExecutionResults:
         return out
 
     def qc_for(self, task_ids: list[str]) -> QCReport:
+        """One report for a lineage, folding in every task that produced one.
+
+        **The `r is None` branch is DELIBERATE and was re-affirmed 2026-12-07 (backlog 163).**
+        A task that raised has no entry in `per_task`, so the lineage is incomplete and the
+        verdict is FAIL with no `GateResult` behind it - which is right, because `verdict` is
+        a claim about the record and not a claim that some bar was judged and missed. Three
+        candidates to soften it (`mark_suspect` here, a non-raising refusal upstream, a
+        refused/broke distinction) were all declined.
+
+        **The reason is not lost and must not be reconstructed here.** It lives in
+        `self.failures`, keyed by the same task id, and `CampaignExecutor._absorb` writes it
+        into the design node's provenance row as `failed_tasks` beside `status`. A `GateResult`
+        synthesised at this point would be a bar nobody declared and nobody judged.
+        """
         q = QCReport()
         for tid in task_ids:
             r = self.per_task.get(tid)

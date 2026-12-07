@@ -76,6 +76,19 @@ from .reviewer import StageReviewer
 CONSEQUENTIAL_FAILURES = ("DependencyFailureError",)
 
 
+def one_line(text: Any, limit: int = 400) -> str:
+    """A failure message as one bounded line, for a record rather than a log.
+
+    Module scope since 2026-12-07 (backlog 163) because `_absorb` needs the same treatment
+    for the same reason `why_run_failed` does, and a second copy of a truncation rule is a
+    second place for the bound to drift. A raised task's message can carry a whole traceback;
+    `provenance/results.jsonl` is a record of what happened, and one row per design node is
+    what every analysis of this project reads.
+    """
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
+
+
 def why_run_failed(graph: Any, results: ExecutionResults) -> str:
     """One line naming the task, the tool and the reason a run counted as failed.
 
@@ -104,10 +117,6 @@ def why_run_failed(graph: Any, results: ExecutionResults) -> str:
     `analysis/mock_lab.py`'s `ABORT_RE` matches per line, so a newline here would silently throw
     away everything after it in the one report that reads this string.
     """
-    def _one_line(text: str, limit: int = 400) -> str:
-        flat = " ".join(str(text).split())
-        return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
-
     def _tool(tid: str) -> str:
         return getattr(getattr(graph, "nodes", {}).get(tid, None), "tool", "?")
 
@@ -118,7 +127,7 @@ def why_run_failed(graph: Any, results: ExecutionResults) -> str:
         tid, msg = next(iter(chosen.items()))
         tail = ("" if causes else " (every failure was a dependency failure, so the cause is "
                                  "upstream of this run)")
-        return f"first failing task {tid} ({_tool(tid)}): {_one_line(msg)}{tail}"
+        return f"first failing task {tid} ({_tool(tid)}): {one_line(msg)}{tail}"
 
     for tid, res in results.per_task.items():
         failed = [g for g in res.qc.failed() if g.get("role") == "integrity"]
@@ -126,7 +135,7 @@ def why_run_failed(graph: Any, results: ExecutionResults) -> str:
             g = failed[0]
             return (f"no task raised; integrity gate failed on {tid} ({_tool(tid)}): "
                     f"{g.get('gate')} observed={g.get('observed')!r} "
-                    f"threshold={g.get('threshold')!r} {_one_line(g.get('detail') or '')}")
+                    f"threshold={g.get('threshold')!r} {one_line(g.get('detail') or '')}")
 
     return ("no task failure and no failed integrity gate were recorded, which should be "
             "unreachable: _record_evidence counts a run as failed on one or the other")
@@ -771,7 +780,16 @@ class CampaignExecutor:
                     name=k, value=v,
                     source=PropertySource(name=tool or "unknown",
                                           authority=self._authority_of(tool)))
-            if any(t in results.failures for t in task_ids):
+            # Named rather than tested inline, because the row below has to report the same
+            # set. The verdict `qc_for` stamped for these is FAIL with NO gate behind it, and
+            # under the 2026-12-07 decision (backlog 163) that is CORRECT and stays: the
+            # verdict is a claim about the RECORD - this lineage is incomplete and unrankable -
+            # and `status` is what gates it out of `tree.live()`. What was wrong is that the
+            # row said neither, so a lineage whose task RAISED was indistinguishable here from
+            # one judged and rejected by nothing. It cost two allocations to read.
+            failed_tasks = {t: one_line(results.failures[t])
+                            for t in task_ids if t in results.failures}
+            if failed_tasks:
                 node.status = NodeStatus.FAILED
             self.tree.add(node)
             self._absorbed.append(node.id)
@@ -779,6 +797,12 @@ class CampaignExecutor:
             self._log("results", {"node": node.id, "cycle": turn,
                                   "run": decision_id, "lineage": lineage,
                                   "qc": qc.verdict.value, "failed_gates": qc.failed(),
+                                  # The two fields that say "did the run complete", beside the
+                                  # one that says "was it judged". `status` unconditionally, so
+                                  # `live` and `failed` are both readable without inferring
+                                  # either from the absence of the other.
+                                  "status": node.status.value,
+                                  **({"failed_tasks": failed_tasks} if failed_tasks else {}),
                                   # `failed()` reports FAIL rows only, and a bar that never
                                   # ran is not one. Written here because this file is the
                                   # evidence channel for how often the declared chain and

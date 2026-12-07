@@ -38,13 +38,31 @@ class QCVerdict(str, Enum):
 
 
 class QCReport(BaseModel):
+    """What is known about one lineage's quality, and how complete the knowing is.
+
+    **`verdict` is a claim about the RECORD, not about the design** (decided 2026-12-07,
+    backlog 163). FAIL means *this lineage is incomplete or out of bounds and is not
+    rankable, whatever the reason* - it does NOT mean the design was judged and fell short.
+    A lineage with a failed gate and one whose task RAISED both read FAIL, and the second
+    has no gate to show for it; `failed()` being empty on a FAIL report is therefore normal
+    and is not a defect to be repaired here. Which of the two happened is carried by
+    `DesignNode.status` and written to the node's provenance row by `_absorb`.
+    """
+
     gates: list[GateResult] = Field(default_factory=list)
     verdict: QCVerdict = QCVerdict.PASS
     notes: list[str] = Field(default_factory=list)
 
     @property
     def eligible_for_front(self) -> bool:
-        """FAIL is never rankable. SUSPECT is rankable but carries its flag."""
+        """FAIL is never rankable. SUSPECT is rankable but carries its flag.
+
+        **This is not the only gate, and for a lineage whose task raised it is not the
+        operative one.** `CampaignTree.live()` requires `status is LIVE` AND this, so a node
+        whose task raised is already excluded by `NodeStatus.FAILED` before the verdict is
+        consulted. Anything meant to make such a node rankable is a decision about `status`,
+        and changing this property alone would not do it.
+        """
         return self.verdict is not QCVerdict.FAIL
 
     def add(self, r: GateResult) -> QCReport:
