@@ -51,6 +51,25 @@ MIRRORS = {
     "mock_filter_shape": "filter_shape",
     "mock_boltz_predict": "boltz_predict",
 }
+#: **The gate thresholds a surrogate is ALLOWED to diverge on, and why.** Shaped like
+#: `difficulty`'s exception above it: declared in one place, held to exactly this set by
+#: `test_the_fa_rep_bar_is_the_only_declared_gate_divergence`, and pointing at the argument
+#: rather than restating it. The mirror test compares gates THRESHOLDS INCLUDED, which is the
+#: point of it -- the decay it catches is one-sided and quiet -- so a deliberate divergence has
+#: to be written down HERE and not only in the spec, which is what backlog 174 is: IMPRESS's
+#: suite carried a failure for a day because `410fe66` recorded the decision in
+#: `toolkits/mock/tools/mock_fastrelax/spec.yaml:32`-`:41` and in no test.
+#:
+#: (surrogate, gate id, metric) -> the reason, one line.
+GATE_THRESHOLD_DIVERGENCES = {
+    ("mock_fastrelax", "metric_in_range", "fa_rep"):
+        "asteer backlog 160 moved the real bar 100.0 -> 168.0 against poses measuring "
+        "140-199; this twin is a FIXTURE against a generator drawing `150 - 90q`, so at "
+        "168.0 the gate would never fire and the mock chain would stop exercising the "
+        "acceptance behaviour it exists to exercise. See the spec's own comment -- and the "
+        "number is NOT to be copied across, which that comment forbids in the same breath.",
+}
+
 #: The output port each stage's successor consumes. Declared here so the chain runner
 #: wires by port, exactly as `exec/dispatch` does, rather than guessing.
 OUT_PORT = {"mock_rfd3_design": "backbone", "mock_mpnn_design": "structure",
@@ -143,9 +162,16 @@ def test_each_surrogate_mirrors_its_real_spec(reg, surrogate, real):
     A surrogate whose `complex_plddt` bar has drifted from the campaign's still passes
     every other test in this file while teaching the wrong thing.
 
-    `difficulty` is the one allowed divergence - it has no rfd3 counterpart, and
+    `difficulty` is the one allowed PARAMETER divergence - it has no rfd3 counterpart, and
     `test_difficulty_is_the_only_parameter_without_a_real_counterpart` is what holds that
     exception to one.
+
+    **And `GATE_THRESHOLD_DIVERGENCES` is the same device for gate thresholds** (backlog 174).
+    A gate named there is compared on `(id, role, metric)` and not on its bound; every other
+    gate is still compared whole, and the divergences are held to exactly one entry by
+    `test_the_fa_rep_bar_is_the_only_declared_gate_divergence`. **The alternative was copying
+    the real bar into the twin, and the mock spec forbids exactly that**: the divergence is
+    deliberate, so what was missing was its declaration where the test enforces it.
     """
     m, r = reg.get(surrogate), reg.get(real)
     assert m.pattern is r.pattern
@@ -155,11 +181,51 @@ def test_each_surrogate_mirrors_its_real_spec(reg, surrogate, real):
            {p: s.type for p, s in r.outputs.items()}
     assert set(m.parameters) - {"difficulty"} == set(r.parameters)
     assert m.metrics == r.metrics
-    # Gates compared as (id, role, params), which is the whole of what a gate does.
+    # Gates compared as (id, role, params), which is the whole of what a gate does -- except
+    # for a threshold this file DECLARES as divergent, which is compared without its bound.
     def shape(spec):
-        return sorted((g.id, g.role, tuple(sorted(g.params.items(), key=repr)))
-                      for g in spec.qc_gates)
+        out = []
+        for g in spec.qc_gates:
+            params = dict(g.params)
+            metric = params.get("metric")
+            if (surrogate, g.id, metric) in GATE_THRESHOLD_DIVERGENCES:
+                # The gate still has to EXIST, on the same metric, in the same role: only the
+                # number is excused, and only for the pair written down above.
+                params = {"metric": metric, "__threshold__": "declared divergence"}
+            out.append((g.id, g.role, tuple(sorted(params.items(), key=repr))))
+        return sorted(out)
     assert shape(m) == shape(r), f"{surrogate} no longer measures against {real}'s bars"
+
+
+def test_the_fa_rep_bar_is_the_only_declared_gate_divergence(reg):
+    """An excused threshold is a hole in the mirror, so there is exactly one and it is real.
+
+    Three things asserted, because a declaration that does not correspond to anything is worse
+    than no declaration: the set is exactly the one entry; that entry's gate EXISTS on both
+    specs on the named metric; and the two bounds genuinely DIFFER -- if backlog 160's decision
+    were ever reversed and the twin resynchronised, this test fails and the exception is
+    deleted rather than left standing as a licence nobody needs.
+    """
+    assert set(GATE_THRESHOLD_DIVERGENCES) == {("mock_fastrelax", "metric_in_range", "fa_rep")}
+
+    for (surrogate, gate_id, metric), reason in GATE_THRESHOLD_DIVERGENCES.items():
+        assert reason.strip(), (surrogate, metric)
+
+        def bound(spec):
+            hits = [g.params for g in spec.qc_gates
+                    if g.id == gate_id and g.params.get("metric") == metric
+                    and g.role == "acceptance"]
+            assert len(hits) == 1, f"{spec.id}: {gate_id} on {metric} is not declared once"
+            return hits[0].get("max")
+
+        mock_max = bound(reg.get(surrogate))
+        real_max = bound(reg.get(MIRRORS[surrogate]))
+        assert mock_max != real_max, (
+            f"{surrogate}'s {metric} bar is {mock_max} and {MIRRORS[surrogate]}'s is "
+            f"{real_max}: they agree, so the declared divergence is stale and goes")
+        # The direction is the whole argument: the twin's bar is the TIGHTER one, because the
+        # generator it fixtures draws lower than real poses measure.
+        assert float(mock_max) < float(real_max)
 
 
 def test_difficulty_is_the_only_parameter_without_a_real_counterpart(reg):
