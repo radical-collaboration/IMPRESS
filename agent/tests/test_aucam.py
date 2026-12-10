@@ -5,7 +5,8 @@ that nothing runs is worse, because it looks finished. So this drives a real cam
 a real `WorkflowReporter` and asserts the far side sees what an enclosing campaign manager
 would - no fake reporter, no stub config, because AuCaM is a declared dev dependency and a
 test written against a double would not have caught the thing that actually bit: its importable
-name is `src.aucam`, not `aucam`.
+name. That was `src.aucam` until the fork merged upstream `devel` on 2026-12-09, which moved
+AuCaM to a true src layout; it is `aucam` now.
 
 Skipped, not failed, when the extra is absent: the adapter is optional and nothing else in the
 package imports it.
@@ -14,10 +15,10 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("src.aucam", reason="the aucam extra is not installed")
+pytest.importorskip("aucam", reason="the aucam extra is not installed")
 
-from src.aucam import CampaignDecision, WorkflowConfig  # noqa: E402
-from src.aucam.reporter import LocalDictReporter  # noqa: E402
+from aucam import CampaignDecision, WorkflowConfig  # noqa: E402
+from aucam.reporter import LocalDictReporter  # noqa: E402
 
 from impress_a.cli import load_spec  # noqa: E402
 from impress_a.integrations.aucam import (  # noqa: E402
@@ -205,7 +206,7 @@ async def test_an_aucam_campaign_launches_a_whole_impress_campaign_and_charges_w
     sits multiples above measurement on purpose - so a charge near it would mean AuCaM
     billed us for headroom we never used (backlog G20).
     """
-    from src.aucam import (
+    from aucam import (
         BanditSchedulingPolicy,
         CampaignBudget,
         CampaignController,

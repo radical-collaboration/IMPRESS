@@ -46,7 +46,17 @@ http = ["httpx"]          # the HTTP control-plane adapter
 #
 # Pinned to a COMMIT, not to branch `impress_a` that currently points at it, for the reason
 # the agentbridge extra states: `aucam` has no PyPI release, and a branch pin reinstalls
-# something different next week. Its import path is `src.aucam`, not `aucam`: the
+# something different next week.
+#
+# THE PINNED COMMIT IS FROM BEFORE THE RENAME, and that is why the note below still holds for
+# it. The fork merged upstream `devel` on 2026-12-09 and took a true src layout, so AuCaM's
+# import path is `aucam` from that merge onward; `c44a11a` predates it and still installs the
+# old shape. `impress_a.integrations.aucam._aucam()` tries both names and
+# `tests/test_toolchain.py` asserts whichever one answered is not one of OUR `src/`
+# directories, so both work -- but if this pin is ever moved past the merge, the note below
+# stops applying.
+#
+# Its import path (AT c44a11a) is `src.aucam`, not `aucam`: the
 # distribution is named `aucam` but its `[tool.setuptools.packages.find]` declares
 # `include = ["src*"]`, so the importable package is the generic name `src` - which
 # setuptools itself warns about on install, and which `tests/test_toolchain.py` pins,

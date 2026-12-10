@@ -45,20 +45,25 @@ _BILLED = ("gpu_hours", "cpu_hours")
 def _aucam() -> Any:
     """Import AuCaM, under whichever name this install exposes it.
 
-    Its distribution is named `aucam`, but upstream's
-    `[tool.setuptools.packages.find]` declares `include = ["src*"]`, so the importable
-    package is the generic name `src` - which setuptools itself warns about at install time.
-    This repository has `src/` at its root and `agent/src/` under it, neither a package, so a
-    same-named namespace portion sits ahead of AuCaM's on the path whenever the working
-    directory is either one. It resolves because a regular package beats a namespace portion,
-    but when it does not, the error must say so rather than blame this adapter.
+    `aucam` is tried FIRST since 2026-12-09, when the fork merged upstream `devel`: upstream
+    moved to a true src layout (`package-dir = {"" = "src"}`), so the importable package is
+    `aucam` and the old hazard below is GONE.
+
+    It is worth saying what that hazard was, because the fallback arm still exists for a
+    checkout from before the merge. Until then AuCaM's
+    `[tool.setuptools.packages.find]` declared `include = ["src*"]`, so the importable
+    package was the generic name `src` - which setuptools itself warns about at install
+    time. This repository has `src/` at its root and `agent/src/` under it, neither a
+    package, so a same-named namespace portion sat ahead of AuCaM's on the path whenever the
+    working directory was either one. It resolved because a regular package beats a namespace
+    portion, but when it did not, the error had to say so rather than blame this adapter.
     """
     try:
-        import src.aucam as mod  # noqa: PLC0415 - optional dependency
+        import aucam as mod  # noqa: PLC0415 - optional dependency, post-merge name
         return mod
     except ImportError as first:
         try:
-            import aucam as mod  # noqa: PLC0415 - if upstream ever renames
+            import src.aucam as mod  # noqa: PLC0415 - a checkout from before the merge
             return mod
         except ImportError:
             try:
@@ -67,12 +72,12 @@ def _aucam() -> Any:
             except ImportError:
                 where = []
             raise ImportError(
-                f"AuCaM is not importable as `src.aucam` or `aucam` ({first}). Install the "
-                f"extra: `pip install -e '.[aucam]'`. Note its import path is `src.aucam`, "
-                f"not `aucam` - the distribution is named `aucam` but it ships a top-level "
-                f"package called `src`. Resolved `src.__path__` = {where or '<not found>'}; "
+                f"AuCaM is not importable as `aucam` or `src.aucam` ({first}). Install the "
+                f"extra: `pip install -e '.[aucam]'`. Since 2026-12-09 its import path is "
+                f"`aucam`; a checkout from before that merge ships a top-level package "
+                f"called `src` instead. Resolved `src.__path__` = {where or '<not found>'}; "
                 f"if that names a directory in THIS repository, a same-named namespace "
-                f"package has shadowed it."
+                f"package has shadowed the old name."
             ) from first
 
 

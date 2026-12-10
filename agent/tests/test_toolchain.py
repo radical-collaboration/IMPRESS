@@ -74,13 +74,13 @@ def test_aucam_imports_as_src_aucam_and_not_from_this_repository():
     blames the adapter for a packaging decision made in another repository.
     """
     import pytest
-    aucam = pytest.importorskip("src.aucam", reason="the aucam extra is not installed")
+    aucam = pytest.importorskip("aucam", reason="the aucam extra is not installed")
     resolved = pathlib.Path(aucam.__file__).resolve()
     assert not resolved.is_relative_to(REPO), (
-        f"`src.aucam` resolved to {resolved}, inside this repository - one of our own `src/` "
+        f"`aucam` resolved to {resolved}, inside this repository - one of our own `src/` "
         f"directories captured the name instead of AuCaM's package")
     for name in ("WorkflowConfig", "WorkflowReporter", "WorkflowResult", "CampaignDecision"):
-        assert hasattr(aucam, name), f"src.aucam does not export {name}"
+        assert hasattr(aucam, name), f"aucam does not export {name}"
 
 
 def test_ruff_config_is_local():
