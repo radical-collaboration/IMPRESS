@@ -224,7 +224,12 @@ class MDLabelAgent(TaskAgent):
             # one default rather than being re-spelled here.
             hmr=params.get("hmr"),
             mmgbsa=bool(params.get("mmgbsa", True)),
-            mmgbsa_stride=int(params.get("mmgbsa_stride") or 1),
+            # **`or 0`, not `or 1`/`or 500`.** Both defaults live in the md module --
+            # `freeenergy.DEFAULT_MMGBSA_STRIDE` and `ensemble.FRAMES_PER_NS` -- and the spec
+            # mirrors them with a test. A literal written here would be a second default, which
+            # is the mistake `md_replicates` above already carries a note about.
+            mmgbsa_stride=int(params.get("mmgbsa_stride") or 0),
+            frames_per_ns=int(params.get("frames_per_ns") or 0),
             amberhome=str(params.get("amberhome") or ""),
         )
         measured.save()

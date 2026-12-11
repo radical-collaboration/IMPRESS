@@ -57,10 +57,32 @@ DEFAULT_REPLICATES = 3
 #: The spec's own ceiling. Above it the cost model stops being the one that was declared.
 MAX_REPLICATES = 8
 
-#: Frames per nanosecond written to the trajectory. 100 is 10 ps between frames: fine enough for
-#: a sidechain rotamer to be counted in the bin it occupied, coarse enough that 15 ns of a 18k
-#: atom system is a file somebody can copy.
-FRAMES_PER_NS = 100
+#: Frames per nanosecond written to the trajectory. **500, i.e. one frame every 2 ps**, at the
+#: user's decision 2026-12-10 (asteer row 197).
+#:
+#: ~~100 is 10 ps between frames: fine enough for a sidechain rotamer to be counted in the bin it
+#: occupied, coarse enough that 15 ns of a 18k atom system is a file somebody can copy.~~ The old
+#: value is kept here because the first half of its reasoning was the problem: at the **1 ns** leg
+#: this project actually runs, 100 frames/ns and ``analysis.LABEL_WINDOW = 0.5`` leave the label
+#: window holding **50 frames**, and all three metrics are statistics over that window.
+#:
+#: **The arithmetic, so the 2 ps is checkable rather than asserted.** ``frame_every`` below is
+#: ``1e6 / femtoseconds / frames_per_ns``; at the 4 fs HMR timestep that is ``1e6/4/500 = 500``
+#: steps, and 500 x 4 fs = **exactly 2 ps**. At the 2 fs non-HMR timestep it is 1000 steps, also
+#: 2 ps -- the interval is in TIME, not in steps, which is what keeps it comparable across a
+#: timestep change.
+#:
+#: **This is not a free change, and ``LabelRecord`` is what makes it safe to make.**
+#: ``rotamer_entropy`` is a plug-in Shannon entropy over three bins, so the frame count moves its
+#: VALUE and not only its scatter: a 500-frames/ns label and a 100-frames/ns one are **two
+#: protocols**. That is now provable from the record -- ``timestep_fs`` and ``frames_per_ns`` are
+#: part of ``LabelRecord.protocol_signature`` -- where before the two pooled silently. What the
+#: record used to carry was the free-text note ``"hmr"`` per replicate and no timestep at all.
+#:
+#: ``LOG_INTERVAL_PS`` and ``CHECKPOINT_INTERVAL_PS`` are deliberately NOT changed: the energy log
+#: is integrity telemetry read by ``energy_drift_kcal_per_ns``, and a checkpoint is a restart
+#: point. Neither is a sample of the ensemble.
+FRAMES_PER_NS = 500
 
 #: How often the energy is logged, and how often a checkpoint is written, in picoseconds.
 LOG_INTERVAL_PS = 10.0

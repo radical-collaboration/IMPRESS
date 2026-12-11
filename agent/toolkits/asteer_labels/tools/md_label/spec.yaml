@@ -129,7 +129,38 @@ parameters:
   # frames that already exist. It buys a candidate prior for Model C for no GPU time at all.
   mmgbsa: {type: bool, default: true,
            trades: "an endpoint free-energy sample per frame vs a few CPU-minutes per design"}
-  mmgbsa_stride: {type: int, default: 1, min: 1, max: 100,
+  # **500, i.e. one frame every 2 ps**, at the user's decision 2026-12-10 (asteer row 197).
+  # `md.ensemble.FRAMES_PER_NS` carries the same number and the arithmetic, and a test asserts the
+  # two agree -- the pattern `md_replicates` and `hmr` already follow, after two defaults for one
+  # meaning cost a day.
+  #
+  # ~~100 frames/ns, 10 ps apart~~ left the label window holding **50 frames** at the 1 ns leg
+  # (`analysis.LABEL_WINDOW = 0.5`), and all three metrics are statistics over that window.
+  #
+  # **It is NOT free, and that is why `LabelRecord` now carries the number.** `rotamer_entropy` is
+  # a plug-in Shannon entropy over three bins, so the frame count moves its VALUE and not only its
+  # scatter -- 500 frames/ns and 100 frames/ns are two protocols, and `protocol_signature` says so.
+  frames_per_ns: {type: int, default: 500, min: 1, max: 2000,
+                  trades: "samples per nanosecond vs trajectory size and analysis time; 500 is one
+                           frame every 2 ps at either timestep, and it CHANGES rotamer_entropy's
+                           value, not only its noise"}
+  # **5, not 1, since 2026-12-10, and it is what keeps `dg_mmgbsa` comparable.** With
+  # `frames_per_ns: 500` a stride of 5 evaluates frames **10 ps apart -- exactly the spacing every
+  # record written before this used** -- so this label keeps its meaning and its sigma statistics
+  # while the three MD labels get five times the frames. A test asserts
+  # `frames_per_ns / mmgbsa_stride == 100`, because that RATIO and not either number is the
+  # invariant.
+  #
+  # Left at 1 it would have scored 1500 frames instead of 300 -- 4500 single-point energies -- and
+  # **the stage's wall is recorded NOWHERE**: `md_label.json`'s `wall_seconds` is the whole tool
+  # (449.2 s against the task's own 449.768 s in job 25166319), so `ns_per_day` is an EFFECTIVE
+  # rate over build, equilibration, production, MM/GBSA and analysis together. The per-stage
+  # breakdown added in the same episode is what will price it.
+  #
+  # **The contrary case is real and deferred, not dismissed**: `dg_mmgbsa`'s sigma is 3.25 kcal/mol
+  # on a value of -39.08, about 8 %, so 5x the frames would tighten it. Revisit once the stage has
+  # a measured cost.
+  mmgbsa_stride: {type: int, default: 5, min: 1, max: 100,
                   trades: "frames evaluated vs CPU time; the frames are already written, so
                            this only trades the energy evaluations"}
 metrics:

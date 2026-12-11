@@ -75,6 +75,25 @@ class Measured:
     wall_seconds: float = 0.0
     gpu_hours_observed: float = 0.0
     ns_per_day: Optional[float] = None
+    #: **The sampling, as fields rather than as free text** (asteer row 197, 2026-12-10).
+    #: `hmr` was previously recorded only as the literal note ``"hmr"`` on each replicate -- which
+    #: nothing validates and nothing compares -- and the timestep appeared **nowhere at all**, so
+    #: answering "what timestep did this label run at" meant deriving it from a spec default and
+    #: confirming it against ``scalars.csv``'s step column. These travel into
+    #: ``LabelRecord.protocol_signature``, which is what makes two frame rates distinguishable.
+    hmr: Optional[bool] = None
+    timestep_fs: Optional[float] = None
+    frames_per_ns: Optional[int] = None
+    #: Seconds per stage: ``build``, ``equilibrate``, ``production``, ``analysis``, ``mmgbsa``.
+    #:
+    #: **``wall_seconds`` is the WHOLE TOOL, and that was not obvious**: in job ``25166319`` it
+    #: read 449.2 s against the ``md_label`` task's own 449.768 s in ``provenance/tasks.jsonl`` --
+    #: the same number -- so ``ns_per_day`` is an **effective** rate over build, equilibration,
+    #: production, MM/GBSA and analysis together, and not the integration rate. Without this
+    #: breakdown a change to the frame count moves the total and nothing says which stage moved.
+    #: The frame count multiplies ``analysis`` and the trajectory writes inside ``production``;
+    #: ``mmgbsa_stride`` is what holds ``mmgbsa`` fixed against it.
+    stage_seconds: Dict[str, float] = field(default_factory=dict)
     notes: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
@@ -147,7 +166,7 @@ def measure(
     seed: int = 0,
     platform: str = "",
     mmgbsa: bool = True,
-    mmgbsa_stride: int = 1,
+    mmgbsa_stride: int = 0,
     amberhome: str = "",
     padding_nm: float = 0.0,
     heat_ps: float = 0.0,
@@ -173,11 +192,15 @@ def measure(
     from .system import (  # noqa: PLC0415
         DEFAULT_HMR,
         HEAT_PS,
+        HMR_TIMESTEP_FS,
         NPT_PS,
         SOLVENT_PADDING_NM,
+        TIMESTEP_FS,
         build_leg,
         equilibrate,
     )
+    from .ensemble import FRAMES_PER_NS  # noqa: PLC0415
+    from .freeenergy import DEFAULT_MMGBSA_STRIDE  # noqa: PLC0415
 
     if not params_dir:
         raise ProtocolFailed(
@@ -189,6 +212,13 @@ def measure(
     md_replicates = int(md_replicates or DEFAULT_REPLICATES)
     # `None`, not `False`, so "nothing said" is distinguishable from "2 fs was asked for".
     hmr = DEFAULT_HMR if hmr is None else bool(hmr)
+    # **Resolved here, once, and then RECORDED.** The timestep is a consequence of `hmr` and was
+    # never written down, so "what timestep did this label run at" had to be answered from a spec
+    # default. `frames_per_ns` and `mmgbsa_stride` resolve the same way -- `or <module default>`,
+    # never a literal re-spelled here, which is the rule `md_replicates` above already follows.
+    timestep_fs = float(HMR_TIMESTEP_FS if hmr else TIMESTEP_FS)
+    frames_per_ns = int(frames_per_ns or FRAMES_PER_NS)
+    mmgbsa_stride = int(mmgbsa_stride or DEFAULT_MMGBSA_STRIDE)
     if not 1 <= md_replicates <= MAX_REPLICATES:
         raise ProtocolFailed(
             f"md_replicates={md_replicates} is outside the spec's own 1-{MAX_REPLICATES}")
@@ -220,33 +250,48 @@ def measure(
         ligand_mol2 = transcoded.mol2_path
     ns = {"apo": float(apo_ns), "holo": float(holo_ns)}
     started = time.time()
+    # Seconds per stage, accumulated as the call runs. See `Measured.stage_seconds` for why a
+    # breakdown exists at all: `wall_seconds` is the whole tool and nothing said what was in it.
+    stage: Dict[str, float] = {}
+
+    def _spent(name: str, since: float) -> None:
+        stage[name] = round(stage.get(name, 0.0) + (time.time() - since), 1)
 
     legs: Dict[str, Any] = {}
     reps: Dict[str, List[Any]] = {}
     for leg in LEGS:
+        mark = time.time()
         built = build_leg(leg=leg, complex_pdb=complex_pdb, params_dir=params_dir,
                           out_dir=os.path.join(out_dir, leg), amberhome=amberhome,
                           padding_nm=padding_nm or SOLVENT_PADDING_NM,
                           ligand_resname=design_ligand_resname, ligand_mol2=ligand_mol2)
+        _spent("build", mark)
+        mark = time.time()
         legs[leg] = equilibrate(built, platform=platform, heat_ps=heat_ps or HEAT_PS,
                                 npt_ps=npt_ps or NPT_PS, hmr=hmr, seed=seed)
+        _spent("equilibrate", mark)
+        mark = time.time()
         reps[leg] = [
             run_replicate(legs[leg], index=i, base_seed=seed, ns=ns[leg], platform=platform,
-                          hmr=hmr,
-                          **({"frames_per_ns": frames_per_ns} if frames_per_ns else {}))
+                          hmr=hmr, frames_per_ns=frames_per_ns)
             for i in range(md_replicates)
         ]
+        _spent("production", mark)
 
+    mark = time.time()
     metrics = measure_all(
         legs=legs, replicates=reps, complex_pdb=complex_pdb,
         design_ligand_resname=design_ligand_resname,
         ligand_resname=artifact.resname,
     )
+    _spent("analysis", mark)
     free_energy = None
     if mmgbsa:
+        mark = time.time()
         free_energy = _free_energy(
             legs["holo"], reps["holo"], params_dir=params_dir, amberhome=amberhome,
             stride=mmgbsa_stride, ligand_mol2=ligand_mol2)
+        _spent("mmgbsa", mark)
 
     wall = time.time() - started
     sampled = sum(ns[leg] * md_replicates for leg in LEGS)
@@ -269,6 +314,8 @@ def measure(
         # platform travels beside it.
         gpu_hours_observed=round(wall / 3600.0, 4),
         ns_per_day=(round(sampled * 86400.0 / wall, 2) if wall > 0 else None),
+        hmr=bool(hmr), timestep_fs=timestep_fs, frames_per_ns=frames_per_ns,
+        stage_seconds=dict(stage),
         notes=(f"{md_replicates} replicas per leg, {sampled:.3f} ns sampled in total, "
                f"platform {platform}"),
     )

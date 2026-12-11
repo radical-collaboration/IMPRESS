@@ -117,6 +117,27 @@ params:
     # NOT cut. Three replicates is what gives the measurement a sigma, and the sigma path is
     # one of the things this run is here to execute for the first time (backlog 145).
     md_replicates: 3
+    # **PINNED HERE AS WELL AS IN THE SPEC, 2026-12-10, because this file is the one that lists
+    # every deviation exhaustively** (asteer row 197). Both match the module defaults
+    # -- `md.ensemble.FRAMES_PER_NS` and `md.freeenergy.DEFAULT_MMGBSA_STRIDE` -- and tests assert
+    # that agreement, so this is a declaration and not a second default.
+    #
+    #   frames_per_ns   100 -> 500   one frame every **2 ps** instead of 10 ps. At the 1 ns leg
+    #                                and `analysis.LABEL_WINDOW = 0.5` the label window held
+    #                                **50 frames**, and all three metrics are statistics over it.
+    #                                **It is NOT cosmetic**: `rotamer_entropy` is a plug-in
+    #                                Shannon entropy over three bins, so the frame count moves
+    #                                its VALUE. Measured on the 23 labels already on disk,
+    #                                halving the window frames moved it **-0.0024 nats at the
+    #                                median, 17 of 23 the same sign**. `LabelRecord` now carries
+    #                                `timestep_fs` and `frames_per_ns` so the two protocols are
+    #                                distinguishable instead of pooling silently.
+    #   mmgbsa_stride     1 -> 5     so `dg_mmgbsa` still scores frames **10 ps apart -- exactly
+    #                                the spacing every record before this used**. The ratio
+    #                                `frames_per_ns / mmgbsa_stride == 100` is the invariant, and
+    #                                a test asserts it rather than either number.
+    frames_per_ns: 500
+    mmgbsa_stride: 5
 
 replicas: 1
 concurrency: 2

@@ -8,6 +8,7 @@ is the reason it is a separate function rather than a block inside `run`.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -329,6 +330,76 @@ def test_the_replicate_default_is_spelled_once_and_the_spec_agrees_with_it():
     assert 'params.get("md_replicates") or 1' not in source, (
         "the agent must not carry a default of its own; the protocol's constant is the one"
     )
+
+
+def test_the_frame_rate_default_is_spelled_once_and_the_spec_agrees_with_it():
+    """500 frames/ns, under the same one-default rule as `md_replicates` (asteer row 197).
+
+    The frame rate is not cosmetic: `analysis.rotamer_entropy` is a plug-in Shannon entropy over
+    three bins, so how many frames land in the label window moves its **value**. Two spellings of
+    this number would be two protocols coming out of one campaign.
+    """
+    yaml = pytest.importorskip("yaml")
+    from impress_a.md.ensemble import FRAMES_PER_NS
+
+    assert FRAMES_PER_NS == 500
+    spec = yaml.safe_load(SPEC.read_text())
+    param = spec["parameters"]["frames_per_ns"]
+    assert param["default"] == FRAMES_PER_NS, (
+        f"{SPEC.name} declares {param['default']} and the code defaults to {FRAMES_PER_NS}; "
+        "two defaults for one meaning is how a corpus silently holds two protocols"
+    )
+    source = (REPO / "src" / "impress_a" / "tools" / "asteer_labels_agents.py").read_text()
+    assert 'params.get("frames_per_ns") or 0' in source, (
+        "the agent must resolve to 0 and let the protocol apply the module default"
+    )
+
+
+def test_the_evaluated_frame_spacing_of_dg_mmgbsa_does_not_move_with_the_frame_rate():
+    """**The ratio is the invariant, not either number** (asteer row 197).
+
+    `dg_mmgbsa` is a mean over the frames it evaluates, so it stays comparable across the
+    frame-rate change only if the *evaluated* spacing is unchanged. Before 2026-12-10 that was
+    100 frames/ns at `stride: 1` -- 10 ps apart, 300 frames over three holo replicates. After it,
+    500 frames/ns at `stride: 5` is **the same 10 ps and the same 300 frames**.
+
+    So this asserts `FRAMES_PER_NS / DEFAULT_MMGBSA_STRIDE == 100`. Move one alone and every
+    `dg_mmgbsa` written afterwards stops being comparable with the records on disk -- a silent
+    break rather than a loud one, which is exactly what this guards.
+    """
+    yaml = pytest.importorskip("yaml")
+    from impress_a.md.ensemble import FRAMES_PER_NS
+    from impress_a.md.freeenergy import DEFAULT_MMGBSA_STRIDE
+
+    assert FRAMES_PER_NS % DEFAULT_MMGBSA_STRIDE == 0, (
+        "a non-integer evaluated spacing would drift against the written frames"
+    )
+    assert FRAMES_PER_NS // DEFAULT_MMGBSA_STRIDE == 100, (
+        f"evaluated spacing is {FRAMES_PER_NS // DEFAULT_MMGBSA_STRIDE} frames/ns, not the 100 "
+        "(10 ps) every existing dg_mmgbsa was measured at"
+    )
+    spec = yaml.safe_load(SPEC.read_text())
+    assert spec["parameters"]["mmgbsa_stride"]["default"] == DEFAULT_MMGBSA_STRIDE
+
+
+def test_a_label_proves_its_own_timestep_and_frame_rate():
+    """**It could not before 2026-12-10, and that is why this test exists** (asteer row 197).
+
+    The nearest thing the artifact carried was the literal note `"hmr"` on each replicate -- free
+    text that nothing validates and nothing compares -- and the timestep appeared **nowhere at
+    all**, so answering "what timestep did this label run at" meant reading a spec default and
+    confirming it against `scalars.csv`'s step column by hand.
+    """
+    from impress_a.md.ensemble import FRAMES_PER_NS
+    from impress_a.md.protocol import Measured
+    from impress_a.md.system import HMR_TIMESTEP_FS, TIMESTEP_FS
+
+    fields = {f.name for f in dataclasses.fields(Measured)}
+    for name in ("hmr", "timestep_fs", "frames_per_ns", "stage_seconds"):
+        assert name in fields, f"Measured must record {name}"
+    # The timestep is a CONSEQUENCE of hmr, so the two must never disagree in a record.
+    assert HMR_TIMESTEP_FS == 4.0 and TIMESTEP_FS == 2.0
+    assert FRAMES_PER_NS == 500
 
 
 def test_the_md_campaign_asks_for_the_baseline_ensemble():

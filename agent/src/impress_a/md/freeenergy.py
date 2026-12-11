@@ -73,6 +73,26 @@ METHOD = "MM/GBSA, single trajectory, endpoint, holo leg; no entropy term"
 #: workhorse, and `mbondi2` is the radius set it expects -- which is why the dry build sets
 #: `PBRadii` explicitly rather than taking tleap's default.
 GB_MODEL = "OBC2 (igb=5), ACE nonpolar surface term"
+
+#: Every how-many-th frame the endpoint energies are evaluated on. **5, not 1, since
+#: 2026-12-10, and it exists so that `dg_mmgbsa` survives a change to the frame rate**
+#: (asteer row 197).
+#:
+#: `ensemble.FRAMES_PER_NS` went 100 -> 500 that day, i.e. one frame every 2 ps instead of
+#: every 10 ps. At `stride=5` this stage still scores frames **10 ps apart -- exactly the
+#: spacing every record written before the change used** -- so the label keeps its value, its
+#: sigma statistics and its comparability while the three MD labels get five times the frames.
+#: **The invariant is the RATIO** `FRAMES_PER_NS / DEFAULT_MMGBSA_STRIDE == 100`, and a test
+#: asserts that rather than either number: changing one alone is what would move this label.
+#:
+#: Left at 1 the stage would have scored 1500 frames instead of 300 -- 4500 single-point
+#: energies on the dry ~2076-atom system, on the CPU platform. **Whether that is seconds or
+#: minutes is not known**, because the stage had no recorded wall until
+#: `Measured.stage_seconds` was added in the same episode; `md_label.json`'s `wall_seconds` is
+#: the whole tool. **The contrary case is real and deferred**: this label's sigma is 3.25
+#: kcal/mol on a value of -39.08, about 8 %, so more frames would tighten it. Revisit once the
+#: breakdown has priced the stage.
+DEFAULT_MMGBSA_STRIDE = 5
 PB_RADII = "mbondi2"
 SOLUTE_DIELECTRIC = 1.0
 SOLVENT_DIELECTRIC = 78.5
