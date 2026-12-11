@@ -347,3 +347,85 @@ async def test_under_dragon_the_walltime_is_dragons_and_the_command_is_not_wrapp
     finally:
         await flow.shutdown()
     assert submitted == {"n_dragon.true": "true", "n_concurrent.true": "timeout"}, submitted
+
+
+# -- which device, not just how many (asteer row 192 shape A, 2026-12-10) ----------------
+
+
+def test_a_one_lineage_campaign_uses_the_device_the_caller_granted():
+    """**The defect: a count is not an identity, and it cost two allocations.**
+
+    AuCaM grants `gpus: 1` and `_gpu_for` picks `lineage % gpus_per_node` out of THIS
+    campaign's own lineage numbering. An `md_label` campaign has exactly ONE lineage, so every
+    concurrent label campaign computed device **0** while the other three idled: all seven
+    label records across three jobs and three nodes read `cuda_visible_devices: "0"`, and two
+    of them time-sharing one A100 measured **2.13x** slower than running them serially.
+    """
+    from impress_a.exec.stage import StageExecutor
+
+    one_lineage = 0
+    pinned = [StageExecutor(None, None, "concurrent", gpus_per_node=4,
+                            gpu_base=base)._gpu_for(one_lineage)
+              for base in range(4)]
+    assert pinned == [0, 1, 2, 3], (
+        "four single-lineage campaigns granted four different devices must land on four "
+        f"different devices; got {pinned}")
+
+
+def test_the_base_rotates_the_round_robin_and_does_not_narrow_it():
+    """**This is what distinguishes `gpu_base` from `gpu_offset`.**
+
+    `gpu_offset` reserves the first devices for a local model and so takes them out of the
+    pool; a granted device must not shrink what a multi-lineage campaign can use, or a design
+    campaign granted device 2 would be confined to half the node.
+    """
+    from impress_a.exec.stage import StageExecutor
+
+    d = StageExecutor(None, None, "concurrent", gpus_per_node=4, gpu_base=2)
+    assert [d._gpu_for(i) for i in range(4)] == [2, 3, 0, 1]
+    assert len({d._gpu_for(i) for i in range(4)}) == 4, "the whole node must stay reachable"
+
+
+def test_the_base_composes_with_a_local_models_reserved_devices():
+    """A granted base inside a campaign whose own model holds the first GPUs."""
+    from impress_a.exec.stage import StageExecutor
+
+    d = StageExecutor(None, None, "concurrent", gpus_per_node=4, gpu_offset=1, gpu_base=1)
+    # One device reserved, three usable (1..3), rotated by one.
+    assert [d._gpu_for(i) for i in range(3)] == [2, 3, 1]
+    assert all(g >= 1 for g in (d._gpu_for(i) for i in range(3))), (
+        "a tool must never be placed on the model's device")
+
+
+def test_no_grant_behaves_exactly_as_before():
+    """Every standalone run, mock chain and older caller keeps its current placement."""
+    from impress_a.exec.stage import StageExecutor
+
+    plain = StageExecutor(None, None, "concurrent", gpus_per_node=4)
+    assert [plain._gpu_for(i) for i in range(5)] == [0, 1, 2, 3, 0]
+    assert StageExecutor(None, None, "concurrent", gpus_per_node=1)._gpu_for(0) is None, (
+        "one GPU still means do not pin")
+
+
+def test_the_granted_device_reaches_the_spec_from_the_callers_context():
+    """`_fit_device` is the seam, and the carrier is the CONTEXT rather than `resources`.
+
+    `resources` is validated against AuCaM's `RESOURCE_KEYS` and is what the campaign is
+    charged for; a device identity is neither a quantity nor a cost.
+    """
+    from impress_a.compose.validate import SiteCaps
+    from impress_a.integrations.aucam import _fit_device
+
+    class _Spec:
+        def __init__(self):
+            self.site = SiteCaps(gpus_per_node=4)
+
+    spec = _Spec()
+    _fit_device(spec, 3)
+    assert spec.site.gpu_base == 3
+
+    # Absent, unreadable or negative all mean "start at 0", i.e. today's behaviour.
+    for bad in (None, "two", -1):
+        spec = _Spec()
+        _fit_device(spec, bad)
+        assert spec.site.gpu_base == 0, f"{bad!r} must leave the base at 0"

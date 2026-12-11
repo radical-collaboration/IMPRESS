@@ -297,6 +297,38 @@ def _fit_resources(spec: Any, resources: dict[str, float] | None) -> None:
              dict(resources), spec.concurrency, spec.replicas)
 
 
+def _fit_device(spec: Any, gpu_index: Any) -> None:
+    """Start this campaign's device round-robin where the caller said to.
+
+    **A count is not an identity, and that cost two allocations** (asteer row 192 shape A).
+    AuCaM grants `gpus: 1` and `StageExecutor._gpu_for` picks `lineage % gpus_per_node` out of
+    THIS campaign's lineage numbering -- and every inner campaign numbers its lineages from 0,
+    so concurrent `md_label` campaigns all pinned device 0 while the rest of the node idled.
+    All seven label records across three jobs and three nodes read `cuda_visible_devices: "0"`;
+    two of them time-sharing one A100 measured **2.13x** slower than running them serially.
+
+    The caller passes it in the CONTEXT rather than in `resources`, because `resources` is
+    validated against AuCaM's `RESOURCE_KEYS` and is what the campaign is charged for, and a
+    device identity is neither a quantity nor a cost.
+
+    **Absent or unreadable means 0**, which is exactly today's behaviour -- a standalone
+    campaign, a mock chain and an older AuCaM all keep working unchanged.
+    """
+    if gpu_index is None:
+        return
+    try:
+        base = int(gpu_index)
+    except (TypeError, ValueError):
+        log.warning("the caller's gpu_index %r is not an integer; starting at device 0",
+                    gpu_index)
+        return
+    if base < 0:
+        log.warning("the caller's gpu_index %d is negative; starting at device 0", base)
+        return
+    spec.site.gpu_base = base
+    log.info("the caller granted device %d; this campaign's tools start there", base)
+
+
 def make_impress_worker(spec_path: str | Path, *, model: str = "D", guard: bool = True,
                         report_interval_s: float = 30.0, on_message: Any = None,
                         spec_patch: Any = None, extra_metrics: Any = None) -> Any:
@@ -376,6 +408,7 @@ def make_impress_worker(spec_path: str | Path, *, model: str = "D", guard: bool 
             log.info("the caller's spending limit is now this campaign's budget: %s",
                      "; ".join(narrowed))
         _fit_resources(spec, ctx.get("resources"))
+        _fit_device(spec, ctx.get("gpu_index"))
 
         # The cgroup is shared with every sibling workflow under an enclosing manager, so
         # `sched_getaffinity` describes the allocation rather than our share of it: the

@@ -1842,7 +1842,8 @@ class CampaignExecutor:
                                         threads=threads, hosts=hosts,
                                         command_slots=command_slots(self.spec.backend,
                                                                     self.spec.backend_config),
-                                        gpu_offset=self._model_gpus())
+                                        gpu_offset=self._model_gpus(),
+                                        gpu_base=getattr(self.spec.site, 'gpu_base', 0))
         self._started.set()
         self.jobs.record(event="campaign_started",
                          campaign=self.spec.campaign_id,

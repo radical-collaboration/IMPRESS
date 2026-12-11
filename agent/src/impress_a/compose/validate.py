@@ -29,6 +29,20 @@ class SiteCaps:
     gpus_per_node: int = 1
     nodes: int = 1
     allow_external: bool = False
+    #: The first device this campaign's tools may use, from the CALLER's grant (asteer row
+    #: 192 shape A). 0 is "start at device 0", which is every standalone run.
+    #:
+    #: **It exists because a count is not an identity.** AuCaM grants `gpus: 1` and
+    #: `StageExecutor._gpu_for` then picks `lineage % gpus_per_node` out of this campaign's
+    #: OWN lineage numbering -- and every inner campaign numbers its lineages from 0, so
+    #: concurrent label campaigns all pinned device 0 while the rest of the node idled. Two of
+    #: them time-sharing one A100 measured **2.13x** slower than running them one after the
+    #: other, which is not a scheduling nuisance but the whole throughput of the leg.
+    #:
+    #: Deliberately NOT validated against `gpus_per_node` here: a caller that grants a device
+    #: outside the node's range is a bug in the caller, and `_gpu_for` wraps rather than
+    #: raising, because refusing to run is worse than running on the wrong device.
+    gpu_base: int = 0
 
 
 class Validator:
