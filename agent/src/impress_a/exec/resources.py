@@ -24,11 +24,27 @@ from ..tools.spec import ResourceShape
 
 log = logging.getLogger(__name__)
 
-#: The variables that hold a CPU-bound child to its share of threads. The same five the
-#: reference pipeline sets, for the same measured reason: uncapped, one tool took about 30
-#: cores of the Dragon primary on smoke job 22670942.
+#: The variables that hold a CPU-bound child to its share of threads. The first four are the
+#: ones the reference pipeline sets, for the same measured reason: uncapped, one tool took about
+#: 30 cores of the Dragon primary on smoke job 22670942.
+#:
+#: **`OPENMM_CPU_THREADS` was added 2026-12-11 because OpenMM's CPU platform reads NONE of the
+#: other four.** It sizes its own thread pool from the `Threads` platform property, else from
+#: `OPENMM_CPU_THREADS`, else from every logical core it can see -- and on a Delta node `nproc`
+#: reports 128 whatever the cgroup allows. So an MD on the CPU platform ran unbounded *even with
+#: thread caps applied*, and the cap was silently describing a limit it did not impose.
+#:
+#: **Attributed, not supposed.** A 4 ps CPU label run straight from `python -m impress_a.md` was
+#: stopped by NCSA's safeguard **246 s** after it started, having accumulated **01:03:58 of CPU
+#: time** -- 15.6x its wall, i.e. the whole 16-core per-user quota. NCSA named the pid and the
+#: figure by email; the cgroup showed `oom_kill 0` and a 3.72 GiB peak against a 16 GiB
+#: `memory.high`, so it was not memory. **Production has never hit this because production is
+#: CUDA, where the variable is inert** -- but asteer row 196, *"can the MD label run as an
+#: external CPU job"*, walks straight into it, and so does any CPU-platform smoke.
+#:
+#: Harmless on every other command: nothing but OpenMM reads it.
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-               "NUMEXPR_NUM_THREADS")
+               "NUMEXPR_NUM_THREADS", "OPENMM_CPU_THREADS")
 
 #: Seconds a command may outlive its walltime after SIGTERM before it is killed. Long enough
 #: for a tool to flush what it has; short enough not to hold a GPU for a dead stage.

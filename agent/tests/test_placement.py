@@ -118,15 +118,23 @@ def test_a_dragon_cpu_stage_on_one_host_carries_no_policy(fake_dragon):
 def test_an_operator_who_exported_a_cap_keeps_it(monkeypatch):
     """The documented rule, asserted on every variable rather than one.
 
-    It is asserted on all four because `delta_env_setup.sh:170-172` exports THREE of them, so a
-    test that only checks `OMP_NUM_THREADS` cannot tell the rule from the shell. Whether this
-    rule should hold at all is backlog 105's open decision - which is exactly why it has a test:
+    It is asserted on all of them because `delta_env_setup.sh:170-172` exports three, so a test
+    that only checks `OMP_NUM_THREADS` cannot tell the rule from the shell. Whether this rule
+    should hold at all is backlog 105's open decision - which is exactly why it has a test:
     changing it then fails here instead of quietly changing a cluster's performance.
+
+    **Counted from `THREAD_VARS` rather than written out.** This asserted a literal
+    `["2", "2", "2"]`, so adding `OPENMM_CPU_THREADS` on 2026-12-11 failed it for the one reason
+    that is not a finding - the list got longer. The rule is "ours everywhere they did not
+    export", and that is what is checked now, at whatever length the tuple is.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    others = [v for v in THREAD_VARS if v != "OMP_NUM_THREADS"]
+    for name in others:
+        monkeypatch.delenv(name, raising=False)
     caps = thread_caps(2)
     assert caps["OMP_NUM_THREADS"] == "16", "the operator's value"
-    assert [caps[v] for v in THREAD_VARS if v != "OMP_NUM_THREADS"] == ["2", "2", "2"], \
+    assert [caps[v] for v in others] == ["2"] * len(others), \
         "and ours everywhere they did not export"
     assert caps["OMP_WAIT_POLICY"] == "PASSIVE"
 
