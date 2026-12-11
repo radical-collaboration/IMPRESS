@@ -166,6 +166,55 @@ def _require_tleap(spec_id: str, params: dict[str, Any]) -> str:
     )
 
 
+#: Fixed allowance for everything that is not integration: tleap, parameterisation,
+#: minimisation, equilibration, analysis and MM/GBSA.
+#:
+#: **Sized from job `25179321`'s `stage_seconds`**, the first run to record them: build 7.5 s,
+#: equilibrate 34.9 s, analysis 9.8 s, mmgbsa 8.1 s -- about 60 s together. 900 s is a 15x
+#: margin, and it is this loose on purpose: `antechamber`/`sqm` normally does not run at all
+#: (K1's GAFF2 artifact is committed and `LigandParameters.load` reads it), so the one time
+#: this allowance matters is the one time that cache misses and AM1-BCC runs for real.
+MD_SETUP_ALLOWANCE_S = 900.0
+
+#: Seconds of bound per nanosecond of total sampling.
+#:
+#: **Measured: 757.8 s of wall for 6.0 ns** (1 ns apo + 1 ns holo, 3 replicates) on an A100 at
+#: the 4 fs HMR timestep, job `25179321` -- **126 s/ns**. 300 is ~2.4x that, and the margin is
+#: chosen against a measured worst case rather than a guess: two labels sharing one GPU read
+#: **654.5 s against 543-604 s** run serially ([192](BACKLOG.md)), i.e. ~1.2x, so 2.4x covers
+#: contention twice over.
+#:
+#: **This bound exists to catch a HANG, not to enforce a rate.** Before 2026-12-11 the
+#: measurement ran in-process with no bound at all, and `tleap`/`antechamber` still have none
+#: of their own -- so an `sqm` that never returns used to hold an adapter thread until the
+#: allocation ended. See `MDLabelAgent.run`.
+#:
+#: **On the CPU platform this is deliberately too tight for a production leg**, and that is
+#: correct rather than overlooked: the measured CPU rate is ~11 ns/day (~7855 s/ns), so a 1 ns
+#: CPU label would need hours and is not something to run unnoticed. The 20 ps CPU smoke
+#: (0.12 ns total) gets 936 s against a measured ~150 s. Pass `md_timeout_s` to override.
+MD_SECONDS_PER_NS = 300.0
+
+
+def _md_timeout_s(params: dict[str, Any], *, apo_ns: float, holo_ns: float) -> float:
+    """The command's wall bound: an explicit `md_timeout_s`, else derived from the sampling.
+
+    Derived rather than fixed because the one thing that legitimately moves this tool's wall by
+    an order of magnitude is how much sampling it was asked for, and that is a declared
+    parameter. A constant would either strangle a 5 ns leg or be useless on a 1 ns one.
+    """
+    override = float(params.get("md_timeout_s") or 0.0)
+    if override > 0:
+        return override
+    replicates = int(params.get("md_replicates") or 0)
+    if replicates <= 0:
+        from ..md.ensemble import DEFAULT_REPLICATES  # noqa: PLC0415
+
+        replicates = int(DEFAULT_REPLICATES)
+    total_ns = max(0.0, (apo_ns + holo_ns)) * replicates
+    return MD_SETUP_ALLOWANCE_S + MD_SECONDS_PER_NS * total_ns
+
+
 def _refuse(spec_id: str, needs: str, owner: str) -> LabelAdapterNotImplemented:
     return LabelAdapterNotImplemented(
         f"{spec_id}: the ToolSpec is complete but the protocol body is not implemented. "
@@ -197,7 +246,32 @@ class MDLabelAgent(TaskAgent):
     """
 
     async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
-        from ._subprocess import workdir_for  # noqa: PLC0415
+        """Build the command, let the engine place and bound it, read the artifact back.
+
+        **THE MEASUREMENT RUNS IN A CHILD PROCESS AS OF 2026-12-11** (asteer rows 192, 195,
+        199; episode `2026-12-11-md-label-route`). It used to call `protocol.measure`
+        in-process, which made `md_label` the **only** tool in this package whose science ran
+        on the engine's `local` adapter thread instead of as an executable task on `compute` --
+        contrary to `make_node`'s own account of what a node is. What that cost, measured:
+
+        * **no device.** No executable task means no Dragon `Policy` and no `gpu_affinity`;
+          nothing sets `CUDA_VISIBLE_DEVICES` in the driver; and every OpenMM platform in
+          `impress_a.md` is built with no `properties` dict. So every replicate took the
+          driver's default GPU. Job `25179321`: GPU 0 busy 94.7 % / 96.0 % inside the two
+          label windows against 11.6 % outside, GPU 2 at 0.0 % through a label-only window.
+        * **no bound**, because `tleap` and `antechamber` are bare `subprocess.run` with no
+          `timeout=`. They still are, *inside the child* -- but the child is bounded, so a
+          hung `sqm` is killed instead of holding an adapter thread to the wall.
+        * **no accounting**: `launcher.records` was empty on all 78 labels on disk.
+        * **no isolation**: an OpenMM or `sqm` crash took the driver with it.
+
+        `run_cmd` routes through `LAUNCHER` when there is one -- so under a campaign this is an
+        engine task on `compute`, and outside one (a unit test, a login-node CPU smoke) it is a
+        plain subprocess. Both paths work and neither is a special case.
+        """
+        import sys  # noqa: PLC0415
+
+        from ._subprocess import run_cmd, workdir_for  # noqa: PLC0415
 
         design_dir = _require_design_dir(self.spec.id, params)
         params_dir = _require_md_params(self.spec.id, params)
@@ -205,35 +279,46 @@ class MDLabelAgent(TaskAgent):
         from ..md import protocol  # noqa: PLC0415
 
         work = workdir_for(req, "md_label")
-        measured = protocol.measure(
-            design_dir=design_dir,
+        apo_ns = float(params.get("apo_ns", 15.0))
+        holo_ns = float(params.get("holo_ns", 15.0))
+        cmd = [
+            sys.executable, "-m", "impress_a.md",
+            "--design-dir", str(design_dir),
+            "--params-dir", str(params_dir),
+            "--out-dir", str(work),
             # Optional and NOT validated here: `protocol.measure` refuses a path that does not
             # exist, and `_require_design_dir` stays the one place a missing root is named.
-            complex_path=str(params.get("complex_path") or ""),
-            params_dir=params_dir,
-            out_dir=str(work),
-            apo_ns=float(params.get("apo_ns", 15.0)),
-            holo_ns=float(params.get("holo_ns", 15.0)),
+            "--complex-path", str(params.get("complex_path") or ""),
+            "--apo-ns", repr(apo_ns),
+            "--holo-ns", repr(holo_ns),
             # **No `or 1` here.** The one default lives in `md.ensemble.DEFAULT_REPLICATES`
             # and the spec mirrors it; a fallback written a third time is a third default.
-            md_replicates=int(params.get("md_replicates") or 0),
+            "--md-replicates", str(int(params.get("md_replicates") or 0)),
             # `req.seed` and not a draw: the engine owns the seed, and two replicates are only
             # independent if the per-replica derivation gets a stable base to mix.
-            seed=int(params.get("seed") or getattr(req, "seed", None) or 0),
-            # `None` when the campaign said nothing, so `md.system.DEFAULT_HMR` stays the
-            # one default rather than being re-spelled here.
-            hmr=params.get("hmr"),
-            mmgbsa=bool(params.get("mmgbsa", True)),
-            # **`or 0`, not `or 1`/`or 500`.** Both defaults live in the md module --
+            "--seed", str(int(params.get("seed") or getattr(req, "seed", None) or 0)),
+            # **`0`, not `1`/`500`.** Both defaults live in the md module --
             # `freeenergy.DEFAULT_MMGBSA_STRIDE` and `ensemble.FRAMES_PER_NS` -- and the spec
-            # mirrors them with a test. A literal written here would be a second default, which
-            # is the mistake `md_replicates` above already carries a note about.
-            mmgbsa_stride=int(params.get("mmgbsa_stride") or 0),
-            frames_per_ns=int(params.get("frames_per_ns") or 0),
-            amberhome=str(params.get("amberhome") or ""),
-        )
-        measured.save()
-        return protocol.as_task_result(measured)
+            # mirrors them with a test. A literal written here would be a second default,
+            # which is the mistake `md_replicates` above already carries a note about.
+            "--mmgbsa-stride", str(int(params.get("mmgbsa_stride") or 0)),
+            "--frames-per-ns", str(int(params.get("frames_per_ns") or 0)),
+            "--amberhome", str(params.get("amberhome") or ""),
+        ]
+        if not bool(params.get("mmgbsa", True)):
+            cmd.append("--no-mmgbsa")
+        # Three-valued: silence must not become `--no-hmr`. `None` leaves the flag off
+        # entirely, so `md.system.DEFAULT_HMR` stays the one default.
+        if params.get("hmr") is not None:
+            cmd.append("--hmr" if bool(params.get("hmr")) else "--no-hmr")
+        if str(params.get("platform") or ""):
+            cmd += ["--platform", str(params["platform"])]
+
+        await run_cmd(cmd, cwd=str(work),
+                      timeout_s=_md_timeout_s(params, apo_ns=apo_ns, holo_ns=holo_ns))
+        # The child already wrote the artifact; `load` refuses an absent, unreadable or skewed
+        # one BY NAME rather than letting a `KeyError` surface three frames away.
+        return protocol.as_task_result(protocol.Measured.load(str(work)))
 
 
 class ABFELabelAgent(TaskAgent):

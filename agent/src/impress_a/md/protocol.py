@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 from .system import LEGS
@@ -104,6 +104,46 @@ class Measured:
         with open(path, "w") as handle:
             json.dump(self.as_dict(), handle, indent=1, default=str)
         return path
+
+    @classmethod
+    def load(cls, directory: str) -> "Measured":
+        """Read back a saved artifact. **The round trip `md_label` now crosses a process on.**
+
+        Since 2026-12-11 the measurement runs in a child process (`python -m impress_a.md`) and
+        the adapter reads its result here, so this is the one place the artifact is parsed and
+        the one place a truncated or truncating change is caught. Every field is a plain type,
+        so `cls(**blob)` is exact -- but an UNKNOWN key is refused rather than dropped, because
+        a child that wrote a field this class does not have is a version skew between the
+        adapter and the module it shelled out to, and silently discarding it would lose a
+        measurement while reporting success.
+
+        An absent file, bad JSON or a missing key raises `ProtocolFailed` naming the path:
+        the command exited 0 and produced nothing usable, which is a QC failure of the tool
+        and not an infrastructure crash of the campaign.
+        """
+        path = os.path.join(directory, ARTIFACT_NAME)
+        try:
+            with open(path) as handle:
+                blob = json.load(handle)
+        except FileNotFoundError as exc:
+            raise ProtocolFailed(
+                f"the measurement wrote no {ARTIFACT_NAME} in {directory}. The command exited "
+                "without error and produced no artifact, so there is nothing to report"
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise ProtocolFailed(f"{path} is not readable JSON: {exc}") from exc
+        if not isinstance(blob, dict):
+            raise ProtocolFailed(f"{path} holds {type(blob).__name__}, not an object")
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(blob) - known)
+        if unknown:
+            raise ProtocolFailed(
+                f"{path} carries field(s) {unknown} that this `Measured` does not define. "
+                "That is a skew between the adapter and the `impress_a.md` it ran, not a bad "
+                "label -- refused rather than dropped, because a dropped field is a lost "
+                "measurement reported as a success."
+            )
+        return cls(**blob)
 
 
 def resolve_complex(design_dir: str) -> tuple:

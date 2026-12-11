@@ -163,6 +163,21 @@ parameters:
   mmgbsa_stride: {type: int, default: 5, min: 1, max: 100,
                   trades: "frames evaluated vs CPU time; the frames are already written, so
                            this only trades the energy evaluations"}
+  # THE MEASUREMENT RUNS AS A COMMAND AS OF 2026-12-11, AND A COMMAND NEEDS A BOUND
+  # (asteer rows 192/195/199, episode 2026-12-11-md-label-route). `0` means DERIVE, from
+  # `_md_timeout_s`: `MD_SETUP_ALLOWANCE_S + MD_SECONDS_PER_NS * (apo_ns + holo_ns) *
+  # replicates`, both constants sized from job 25179321's measured 757.8 s for 6.0 ns.
+  # Derived rather than fixed because the sampling is declared and legitimately moves the wall
+  # by an order of magnitude. An override exists for the one case the derivation is wrong by
+  # design: the CPU platform, which is ~60x slower per ns and is only ever a smoke test.
+  # `operator_only` because it is an infrastructure bound, not a science knob -- a reasoner
+  # that could lower it would turn a slow label into a failed one and learn the wrong thing.
+  md_timeout_s: {type: float, default: 0, min: 0, max: 86400,
+                 operator_only: "an infrastructure wall bound, derived from the declared
+                                 sampling when 0; a planner lowering it would convert slow
+                                 labels into failures",
+                 trades: "how long a hung tleap/sqm or a wedged OpenMM is tolerated before the
+                          command is killed, against the risk of killing a slow but live run"}
 metrics:
   # The three measured quantities, named to match what they supersede (item 36's naming table).
   - preorg_rmsd

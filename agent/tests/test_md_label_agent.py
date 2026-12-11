@@ -446,6 +446,256 @@ def test_the_hmr_default_is_spelled_once_too_and_is_the_measured_one():
         assert spec["parameters"]["hmr"]["default"] is DEFAULT_HMR, path.name
     # `None` and not `False` from the agent, so "nothing said" is distinguishable from "2 fs was
     # asked for" -- otherwise the constant could never be reached through a campaign at all.
-    source = (REPO / "src" / "impress_a" / "tools" / "asteer_labels_agents.py").read_text()
-    assert 'hmr=params.get("hmr")' in source
+    #
+    # **This used to grep the adapter for the literal `hmr=params.get("hmr")`.** That string went
+    # when the measurement became a command (episode `2026-12-11-md-label-route`): the adapter
+    # now OMITS the flag entirely when nothing was said, which is the same three-valued contract
+    # expressed through argv. The guard MOVED rather than went -- it is
+    # `test_silence_about_hmr_is_not_the_same_as_asking_for_two_femtoseconds`, which asserts the
+    # behaviour instead of the spelling, and that is strictly stronger: a source grep passes on
+    # code that is never reached. What stays here is the half still about defaults.
     assert inspect.signature(protocol.measure).parameters["hmr"].default is None
+    source = (REPO / "src" / "impress_a" / "tools" / "asteer_labels_agents.py").read_text()
+    assert 'params.get("hmr") is not None' in source, (
+        "the adapter must still distinguish silence from `hmr: false`; if that handling moved "
+        "again, point this at whatever now carries it")
+
+
+# -- the measurement runs as a COMMAND, not on the adapter thread ------------------------
+#
+# Episode `2026-12-11-md-label-route`, asteer rows 192/195/199. `md_label` was the only tool
+# in the package whose science ran in-process on the engine's `local` adapter thread, so it
+# received no Dragon placement, no wall bound and no command record. These tests are the
+# standing guard on the move, and they are written to ask PRODUCTION rather than a fixture --
+# the lesson 192 shape A and the ddict bound each paid for by passing their own tests while
+# changing nothing in a campaign.
+
+
+def _capture_cmd(monkeypatch, tmp_path, params=None, *, measured=None):
+    """Run the adapter with `run_cmd` captured, and return the argv it built.
+
+    `run_cmd` is patched where the adapter LOOKS IT UP -- `impress_a.tools._subprocess` -- so
+    the test exercises the real import in `MDLabelAgent.run`. Patching a local alias would
+    prove nothing about what production calls.
+    """
+    seen: dict[str, object] = {}
+
+    async def _fake_run_cmd(cmd, cwd=None, env=None, timeout_s=None):
+        seen["cmd"] = list(cmd)
+        seen["cwd"] = cwd
+        seen["timeout_s"] = timeout_s
+        # The child would have written the artifact; stand in for it so `run` can finish.
+        out = Path([c for i, c in enumerate(cmd) if cmd[i - 1] == "--out-dir"][0])
+        out.mkdir(parents=True, exist_ok=True)
+        (measured or protocol.Measured(out_dir=str(out))).save(str(out))
+        return ("", "")
+
+    monkeypatch.setattr("impress_a.tools._subprocess.run_cmd", _fake_run_cmd)
+    monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/tleap")
+    design = tmp_path / "d0"
+    design.mkdir(exist_ok=True)
+    (design / "fastrelax.pdb").write_text("ATOM\n")
+    base = {"design_dir": str(design), "md_params_dir": str(PARAMS)}
+    base.update(params or {})
+    result = _run(base, req=SimpleNamespace(seed=7, node_id="n0", workdir=str(tmp_path)))
+    seen["result"] = result
+    return seen
+
+
+def test_the_measurement_is_a_command_and_not_an_in_process_call(monkeypatch, tmp_path):
+    """**Criterion 4.** The adapter must shell out, so the engine can place and bound it.
+
+    Reverting `run` to call `protocol.measure` directly makes this fail: nothing would reach
+    `run_cmd` and `seen` would be empty.
+    """
+    seen = _capture_cmd(monkeypatch, tmp_path)
+    cmd = seen["cmd"]
+    assert cmd is not None, "the adapter never called run_cmd: the MD is back in-process"
+    # The module, not a script path: `-m` is what makes the child import the installed package
+    # rather than a file whose location the adapter would have to know.
+    assert cmd[1:3] == ["-m", "impress_a.md"]
+    assert cmd[0].endswith("python") or "python" in Path(cmd[0]).name
+
+
+def test_every_measure_keyword_is_reachable_from_the_cli(monkeypatch, tmp_path):
+    """**The drift guard, and the reason the CLI is not hand-checked.**
+
+    `protocol.measure` is keyword-only. If it gains a parameter and the CLI does not, the
+    adapter silently stops being able to pass it and the label runs at a default nobody chose
+    -- which is exactly the class of silent protocol drift row 186 exists to prevent. So this
+    compares the two surfaces rather than trusting that they were updated together.
+    """
+    import inspect
+
+    from impress_a.md.__main__ import build_parser
+
+    wanted = {name for name, p in inspect.signature(protocol.measure).parameters.items()
+              if p.kind is inspect.Parameter.KEYWORD_ONLY}
+    have = {action.dest for action in build_parser()._actions}
+    missing = sorted(wanted - have)
+    assert not missing, (
+        f"`protocol.measure` takes {missing} and `python -m impress_a.md` cannot pass it, so "
+        "the adapter has no way to set it and the child will use a default nobody chose")
+
+
+def test_the_command_carries_the_declared_sampling_and_the_engines_seed(monkeypatch, tmp_path):
+    seen = _capture_cmd(monkeypatch, tmp_path,
+                        {"apo_ns": 1.0, "holo_ns": 1.0, "frames_per_ns": 500,
+                         "mmgbsa_stride": 5, "md_replicates": 3})
+    cmd = seen["cmd"]
+    pairs = dict(zip(cmd, cmd[1:]))
+    assert pairs["--frames-per-ns"] == "500"
+    assert pairs["--mmgbsa-stride"] == "5"
+    assert pairs["--md-replicates"] == "3"
+    # `req.seed`, not a draw: replicates are only independent off a stable base.
+    assert pairs["--seed"] == "7"
+
+
+def test_silence_about_hmr_is_not_the_same_as_asking_for_two_femtoseconds(monkeypatch,
+                                                                         tmp_path):
+    """Three-valued, and a flag cannot express that -- so silence must omit it entirely."""
+    quiet = _capture_cmd(monkeypatch, tmp_path)["cmd"]
+    assert "--hmr" not in quiet and "--no-hmr" not in quiet
+    assert "--no-hmr" in _capture_cmd(monkeypatch, tmp_path, {"hmr": False})["cmd"]
+    assert "--hmr" in _capture_cmd(monkeypatch, tmp_path, {"hmr": True})["cmd"]
+
+
+def test_the_command_is_bounded_and_the_bound_scales_with_the_sampling(monkeypatch, tmp_path):
+    """**The bound is the point of the move as much as the device is.**
+
+    `tleap` and `antechamber` are bare `subprocess.run` with no `timeout=` of their own, so
+    before this episode a hung `sqm` held an adapter thread until the allocation ended.
+    """
+    from impress_a.tools.asteer_labels_agents import (
+        MD_SECONDS_PER_NS,
+        MD_SETUP_ALLOWANCE_S,
+        _md_timeout_s,
+    )
+
+    short = _capture_cmd(monkeypatch, tmp_path, {"apo_ns": 0.02, "holo_ns": 0.02})["timeout_s"]
+    long_ = _capture_cmd(monkeypatch, tmp_path, {"apo_ns": 1.0, "holo_ns": 1.0})["timeout_s"]
+    assert short and long_ and long_ > short, "the bound must scale with declared sampling"
+    # Derived from the module's own constants, not re-spelled here.
+    assert long_ == MD_SETUP_ALLOWANCE_S + MD_SECONDS_PER_NS * 2.0 * 3
+    # An explicit override wins, which is what makes a CPU smoke run possible at all.
+    assert _md_timeout_s({"md_timeout_s": 42.0}, apo_ns=1.0, holo_ns=1.0) == 42.0
+    # And it is never unbounded.
+    assert _md_timeout_s({}, apo_ns=0.0, holo_ns=0.0) > 0
+
+
+def test_the_provenance_fields_survive_the_process_boundary(monkeypatch, tmp_path):
+    """**Criterion 6.** `stage_seconds`, `timestep_fs` and `frames_per_ns` landed 2026-12-10.
+
+    They now cross a process boundary, and a silent loss would be invisible: the label would
+    simply stop proving its own sampling, which is what [197](BACKLOG.md) was written to fix.
+    Drop one from the artifact and `Measured.load` refuses; drop one from `Measured` and this
+    fails.
+    """
+    rich = protocol.Measured(
+        out_dir=str(tmp_path / "w"),
+        ns_per_leg={"apo": 1.0, "holo": 1.0},
+        timestep_fs=4.0, frames_per_ns=500, hmr=True,
+        stage_seconds={"build": 7.5, "equilibrate": 34.9, "production": 697.6,
+                       "analysis": 9.8, "mmgbsa": 8.1},
+        metrics={"preorg_rmsd": {"value": 1.0}},
+    )
+    seen = _capture_cmd(monkeypatch, tmp_path, measured=rich)
+    out = Path(dict(zip(seen["cmd"], seen["cmd"][1:]))["--out-dir"])
+    back = protocol.Measured.load(str(out))
+    assert back.timestep_fs == 4.0
+    assert back.frames_per_ns == 500
+    assert back.hmr is True
+    assert back.ns_per_leg == {"apo": 1.0, "holo": 1.0}
+    assert back.stage_seconds["production"] == 697.6
+
+
+def test_an_artifact_the_child_never_wrote_is_refused_by_name(tmp_path):
+    """A command can exit 0 and produce nothing. That is a QC failure, not a crash."""
+    with pytest.raises(protocol.ProtocolFailed, match="no md_label.json"):
+        protocol.Measured.load(str(tmp_path))
+
+
+def test_a_field_this_measured_does_not_define_is_refused_rather_than_dropped(tmp_path):
+    """A dropped field is a lost measurement reported as a success, which is worse than a stop."""
+    import json
+
+    protocol.Measured(out_dir=str(tmp_path)).save(str(tmp_path))
+    path = tmp_path / "md_label.json"
+    blob = json.loads(path.read_text())
+    blob["a_field_from_a_newer_md_module"] = 1
+    path.write_text(json.dumps(blob))
+    with pytest.raises(protocol.ProtocolFailed, match="skew"):
+        protocol.Measured.load(str(tmp_path))
+
+
+def test_no_openmm_platform_in_the_package_is_built_with_a_device(monkeypatch):
+    """**Criterion 1, kept as a standing guard rather than a one-off reading.**
+
+    Step 0a found that every OpenMM platform in `impress_a.md` is constructed with the platform
+    POSITIONALLY and no `properties` dict, so no device index can reach OpenMM -- which is why
+    every replicate took the driver's default GPU however `placement.gpu_index` was set. After
+    the route move the device arrives as `CUDA_VISIBLE_DEVICES` in the child, set by Dragon's
+    `Policy(gpu_affinity=[g])`, so a `properties` dict appearing here later would be a SECOND
+    placement mechanism beside Dragon's -- the thing this episode deliberately did not build.
+    """
+    import ast
+
+    # The legitimate arities, which are what makes a device detectable as an EXTRA argument:
+    #   app.Simulation(topology, system, integrator, platform)   -> 4; a 5th is `properties`
+    #   openmm.Context(system, integrator, platform)             -> 3; a 4th is `properties`
+    positional_limit = {"Simulation": 4, "Context": 3}
+    md = Path(protocol.__file__).parent
+    offenders = []
+    for path in sorted(md.glob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "attr", "")
+            if name not in positional_limit:
+                continue
+            if (len(node.args) > positional_limit[name]
+                    or any(k.arg == "properties" for k in node.keywords)):
+                offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, (
+        "an OpenMM platform is being given a device here: " + ", ".join(offenders) +
+        ". The device is Dragon's job via gpu_affinity on the command; a properties dict "
+        "would be a second placement mechanism (episode 2026-12-11-md-label-route)")
+
+
+def test_every_md_failure_is_classified_as_a_refusal_and_not_a_crash():
+    """**The first CPU smoke of the route move caught this, and it is worth a standing test.**
+
+    `impress_a.md` declares SIX independent `RuntimeError` subclasses and none inherits from
+    another, so a CLI that catches `ProtocolFailed` alone reports five kinds of legitimate QC
+    failure as an infrastructure crash. Measured 2026-12-11: a 2 ps leg wrote one frame,
+    `analysis` refused correctly -- *"one frame makes all of them zero"* -- and the CLI returned
+    `EXIT_CRASHED` instead of `EXIT_REFUSED`.
+
+    Declare a seventh `*Failed` in the package and this fails, naming it. That is the point: the
+    exit code is the only thing separating "the instrument says no" from "the instrument broke",
+    and `run_cmd` raises on either, so nothing downstream would notice the misclassification.
+    """
+    import importlib
+    import inspect
+    import pkgutil
+
+    from impress_a.md.__main__ import refusals
+
+    classified = set(refusals())
+    md = importlib.import_module("impress_a.md")
+    declared: dict[str, type] = {}
+    for info in pkgutil.iter_modules(md.__path__):
+        module = importlib.import_module(f"impress_a.md.{info.name}")
+        for name, obj in vars(module).items():
+            if (inspect.isclass(obj) and issubclass(obj, Exception)
+                    and obj.__module__.startswith("impress_a.md")
+                    and (name.endswith("Failed") or name.endswith("Error"))):
+                declared[obj.__qualname__] = obj
+    unclassified = sorted(
+        name for name, obj in declared.items()
+        if not any(issubclass(obj, known) for known in classified))
+    assert not unclassified, (
+        f"`impress_a.md` declares {unclassified} and `python -m impress_a.md` would report "
+        "it as EXIT_CRASHED. Decide whether it is a refusal of the instrument (add it to "
+        "`refusals()`) or a real crash (say so here), but do not leave it unclassified")
