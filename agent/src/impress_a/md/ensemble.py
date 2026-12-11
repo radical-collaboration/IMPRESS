@@ -112,6 +112,15 @@ class Replicate:
     resumed_from_ps: float = 0.0
     platform: str = ""
     notes: str = ""
+    #: What this replica's MD actually ran on, measured -- see `md/device.observed_device`.
+    #:
+    #: **Per replica rather than per measurement, and that is deliberate.** Three replicas could
+    #: land on three cards ([197](asteer BACKLOG)'s replicate spreading would do it on purpose),
+    #: so a single value for the measurement would hide exactly what somebody later wants to see.
+    #: `protocol.measure` resolves these only when they agree, and reports a disagreement as one.
+    #:
+    #: `None` means CANNOT PROVE: no `pynvml`, no NVML driver, or a pid NVML does not list.
+    device: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -221,12 +230,20 @@ def run_replicate(
     with open(checkpoint, "wb") as handle:
         handle.write(simulation.context.createCheckpoint())
 
+    # **Read from the LIVE context, before it goes out of scope.** A device is only bound once a
+    # context exists, so "which card" has no answer earlier and no answer afterwards -- which is
+    # why this is measured here rather than reconstructed by the caller.
+    from .device import observed_device  # noqa: PLC0415
+
+    device = observed_device(simulation.context, platform)
+
     return Replicate(
         leg=leg.leg, index=index, seed=seed, directory=directory,
         trajectory=trajectory, scalars=scalars,
         n_frames=_frame_count(trajectory), ns=ns, resumed_from_ps=resumed_ps,
         platform=platform,
         notes=("hmr" if hmr else "no-hmr"),
+        device=device,
     )
 
 

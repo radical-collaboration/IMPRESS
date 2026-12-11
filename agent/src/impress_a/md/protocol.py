@@ -95,6 +95,19 @@ class Measured:
     #: ``mmgbsa_stride`` is what holds ``mmgbsa`` fixed against it.
     stage_seconds: Dict[str, float] = field(default_factory=dict)
     notes: str = ""
+    #: **Which device the MD actually ran on, MEASURED** (asteer rows 203, 192, 2026-12-11).
+    #:
+    #: The third of a family, and the last one still missing: leg length became provable with
+    #: ``ns_per_leg`` ([186]) and sampling with ``timestep_fs``/``frames_per_ns`` ([197]), while
+    #: the device remained something only the *dispatcher* claimed -- ``usage.cuda_visible_devices``
+    #: is written from ``placement.gpu_index``, the device it INTENDED. Job ``25191085`` showed it
+    #: come back ``None`` off a node, and there was never a second value for it to disagree with.
+    #:
+    #: Carries a **PCI bus id** rather than an index, because OpenMM's ``DeviceIndex`` is relative
+    #: to ``CUDA_VISIBLE_DEVICES`` and would answer a placement question with the variable the
+    #: question is about. ``None`` means CANNOT PROVE; ``{"disagreement": [...]}`` means the
+    #: replicates did not all run on one card, which is reported rather than collapsed.
+    device: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -221,6 +234,7 @@ def measure(
     only what `md_label`'s spec declares gets the protocol as specified.
     """
     from .analysis import measure_all  # noqa: PLC0415
+    from .device import resolve_device as _resolve_device  # noqa: PLC0415
     from .ensemble import DEFAULT_REPLICATES, MAX_REPLICATES, run_replicate  # noqa: PLC0415
     from .params import LigandParameters  # noqa: PLC0415
     from .transcode import (  # noqa: PLC0415
@@ -356,6 +370,9 @@ def measure(
         ns_per_day=(round(sampled * 86400.0 / wall, 2) if wall > 0 else None),
         hmr=bool(hmr), timestep_fs=timestep_fs, frames_per_ns=frames_per_ns,
         stage_seconds=dict(stage),
+        # Resolved from the replicates ONLY when they agree; a disagreement is reported as one.
+        # Never the first replicate's value as a stand-in -- see `device.resolve_device`.
+        device=_resolve_device([r.device for v in reps.values() for r in v]),
         notes=(f"{md_replicates} replicas per leg, {sampled:.3f} ns sampled in total, "
                f"platform {platform}"),
     )
