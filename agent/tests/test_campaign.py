@@ -1583,10 +1583,17 @@ async def test_a_task_reports_its_own_wall_clock(reg, tmp_path):
     timed = [r for r in telemetry if r.get("wall_s") is not None]
     assert timed, "every settled task carries its own wall clock"
     assert all(r["wall_s"] > 0 for r in timed)
-    assert all(set(r["phases"]) == {"pre_process", "parameterize", "run", "post_process"}
+    # Waits OUTSIDE the adapter are recorded beside its phases, never inside them: `queued` for
+    # commands (only when there are any), `local_queued` for the adapter's own wait for a
+    # `local` thread (asteer row 198 - every task, because every adapter takes one).
+    outside = {"queued", "local_queued"}
+    assert all(set(r["phases"]) - outside == {"pre_process", "parameterize", "run",
+                                              "post_process"}
                for r in timed), (
         "per-phase, so import time is separable from work - `import pyrosetta` alone took "
         "471s off HDD against a 300s budget, and a timeout names a budget, not a cause")
+    assert all(r["phases"].get("local_queued", -1) >= 0 for r in timed), \
+        "a campaign's tasks carry the local queue wait, which nothing measured before row 198"
     assert all(r["host"] and r["pid"] for r in timed), \
         "recorded where the task ran, which is the only place that can know"
     assert all(r["commands"] == [] for r in timed), \

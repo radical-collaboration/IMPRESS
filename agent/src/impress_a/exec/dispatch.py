@@ -24,7 +24,7 @@ from ..core.results import RunOutcome, RunState, TaskOutcome
 from ..tools._subprocess import LAUNCHER
 from ..tools.agent import TaskRequest, TaskResult, TaskUsage
 from ..tools.registry import Registry
-from .backend import LOCAL
+from .backend import LOCAL, local_queued_s
 from .launch import Launcher
 from .resources import Placement, placement_for
 
@@ -193,6 +193,8 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
         launchers.append(launcher)
 
     async def _run(*deps: Any) -> dict[str, Any]:
+        # Read first, on the pool thread that took this task (asteer row 198).
+        pool_wait = local_queued_s()
         agent = agent_cls(spec)
         by_dep = dict(zip(dep_order, deps, strict=False))
         # Keyed by PORT where the composer named one, which is what `input_ref` resolves
@@ -231,6 +233,11 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
             usage.phases["queued"] = round(launcher.queued_s, 6)
             usage.wall_s = round(max(0.0, usage.wall_s - launcher.queued_s), 6)
             res.cost_measured = usage.as_cost(spec.resources.gpus, spec.resources.cores)
+        if pool_wait is not None:
+            # Time this ADAPTER waited for a `local` thread before it started. `wall_s` is
+            # measured inside the adapter, so it never included this: nothing subtracts it.
+            # Until row 198 nothing measured local queueing at all.
+            usage.phases["local_queued"] = pool_wait
         usage.cuda_visible_devices = ("" if placement.gpu_index is None
                                       else str(placement.gpu_index))
         return {"tool": res.tool, "outputs": res.outputs, "metrics": res.metrics,
