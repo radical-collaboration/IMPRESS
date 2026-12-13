@@ -21,6 +21,7 @@ sharing a file, not as one subject.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import json
@@ -1570,11 +1571,19 @@ class StreamUnavailable(RuntimeError):
 
 
 class SurrogateStream(Protocol):
-    """What a client needs from ROME, which is one method.
+    """What a client needs from ROME, which is one method -- and optionally its async twin.
 
     Deliberately narrower than `rome.Stream`: a protocol this small is satisfied by the real
     stream, by `tests/fake_stream.py`, and by whatever phase II's item 9 ends up writing,
     without any of them inheriting from us.
+
+    **`async def score_async(request) -> SurrogateResponse` is optional and preferred**
+    (additive, the user's decision 2026-12-11; episode `2026-12-11-async-surrogate-score`).
+    `_ask` awaits it when a stream has it, so the adapter's loop stays free while it waits, and
+    otherwise runs `score` on a worker thread. ROME's `RomeSurrogateStream` has both, and both
+    read the answer by a point pop rather than scanning the group (asteer rows 183, 198). A
+    `Protocol` cannot declare a method optional, so it is documented here and detected with
+    `getattr`.
     """
 
     def score(self, request: SurrogateRequest) -> SurrogateResponse:
@@ -1633,9 +1642,17 @@ def stream_for(model_id: str) -> SurrogateStream:
     return stream
 
 
-def _ask(model_id: str, features: Mapping[str, Any], req: TaskRequest | None,
-         campaign_id: str | None) -> SurrogateResponse:
-    """One round trip, with every failure mode collapsed into `StreamUnavailable`."""
+async def _ask(model_id: str, features: Mapping[str, Any], req: TaskRequest | None,
+               campaign_id: str | None) -> SurrogateResponse:
+    """One round trip, with every failure mode collapsed into `StreamUnavailable`.
+
+    **Awaited, not called** (episode `2026-12-11-async-surrogate-score`). It used to call the
+    synchronous `score` directly, which held the adapter's loop for the whole wait -- up to the
+    110 s budget -- so nothing else on that loop could run, including any bound the agent puts
+    around its own body. Now it awaits `score_async` when the stream has one and otherwise moves
+    `score` to a worker thread. **It does not free the `local` pool thread** the adapter runs
+    on (asteer row 198): that is held for the adapter's whole life, awaits included.
+    """
     request = SurrogateRequest(
         request_id=uuid.uuid4().hex,
         model_id=model_id,
@@ -1644,8 +1661,12 @@ def _ask(model_id: str, features: Mapping[str, Any], req: TaskRequest | None,
         node_id=getattr(req, "node_id", None),
     )
     stream = stream_for(model_id)
+    score_async = getattr(stream, "score_async", None)
     try:
-        response = stream.score(request)
+        if callable(score_async):
+            response = await score_async(request)
+        else:
+            response = await asyncio.to_thread(stream.score, request)
     except StreamUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 -- every transport failure is the same refusal
@@ -1721,7 +1742,7 @@ class _ScoreAgent(TaskAgent):
                 "nothing to score. The upstream stage produced an artifact ref carrying "
                 "neither a path nor a value."
             )
-        response = _ask(
+        response = await _ask(
             self.model_id,
             self._features(structure, params, req),
             req,
