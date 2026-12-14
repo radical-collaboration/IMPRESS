@@ -34,6 +34,7 @@ from .runtime.executor import (
     CampaignResult,
     CampaignSpec,
     RunRecord,
+    ToolVocabularyRefused,
 )
 from .runtime.roles import RolesDriver, goal_from_spec
 from .runtime.runservice import RunService
@@ -41,7 +42,7 @@ from .runtime.session import InProcessSession
 from .tools.registry import Registry
 
 __all__ = ["CampaignAborted", "CampaignManager", "CampaignResult", "CampaignSpec",
-           "RunRecord"]
+           "RunRecord", "ToolVocabularyRefused"]
 
 _DELEGATED = ("tree", "budget", "prov", "jobs", "trust", "reg", "root", "cycle",
               "run_seq", "dispatched", "observe", "composer", "validator",
@@ -49,9 +50,11 @@ _DELEGATED = ("tree", "budget", "prov", "jobs", "trust", "reg", "root", "cycle",
 
 
 class CampaignManager:
-    def __init__(self, spec: CampaignSpec, policy: Any, registry: Registry | None = None):
+    def __init__(self, spec: CampaignSpec, policy: Any, registry: Registry | None = None,
+                 flow: Any = None):
         self.spec, self.policy = spec, policy
-        self.executor = CampaignExecutor(spec, policy, registry)
+        #: `flow`: an engine the caller owns (AuCaM's, CON-1); see `CampaignExecutor`.
+        self.executor = CampaignExecutor(spec, policy, registry, flow=flow)
         self.session = InProcessSession(self.executor)
         self.runs = RunService(self.executor)
         #: The role driver, once `run()` has built one. See `_roles`.
@@ -105,7 +108,8 @@ class CampaignManager:
         self._roles_driver = RolesDriver(
             goal_from_spec(self.spec), self.policy.specifier, self.policy.planner,
             max_turns=self.spec.max_cycles, max_attempts=self.spec.max_attempts,
-            concurrency=self.spec.concurrency, publish=self.executor.publish_spec)
+            concurrency=self.spec.concurrency, publish=self.executor.publish_spec,
+            stop_on_satisfaction=self.spec.stop_on_satisfaction)
         return self._roles_driver
 
     def _reasoner(self) -> Any:

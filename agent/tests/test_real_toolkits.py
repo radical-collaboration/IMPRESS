@@ -184,6 +184,216 @@ def test_boltz_spec_is_valid_yaml():
     assert parsed["sequences"][1]["ligand"]["smiles"].startswith("CC(=O)")
 
 
+# -- the affinity head (J13) --------------------------------------------------------------
+#
+# `boltz` 2.2.1 downloads `boltz2_aff.ckpt` whether or not anything asks for it, and until this
+# episode nothing did: no archived `boltz_input.yaml` carries a `properties:` block and no
+# archived `confidence_*.json` holds an affinity key. These tests pin the request, the refusal,
+# the reader and - first - the promise that a campaign which does not ask is unchanged.
+
+def _affinity_params(reg, **over):
+    """Parameters as the agent would resolve them, so a default that moves in the spec moves
+    here too rather than being restated."""
+    from impress_a.tools.agent import TaskRequest
+
+    agent = reg.agent_for("boltz_predict")(reg.get("boltz_predict"))
+    return agent.parameterize(TaskRequest(
+        tool="boltz_predict",
+        params={"ligand_smiles": "COc1cc(S(=O)(=O)[O-])c(C)cc1/N=N/c1c(O)ccc2cc"
+                                 "(S(=O)(=O)[O-])ccc12", **over}))
+
+
+def test_affinity_off_leaves_the_request_exactly_as_it_was(reg, tmp_path):
+    """The compatibility half of J13, and the one worth having a test for: every run this
+    project has ever done left `predict_affinity` unset, so with it unset the document and the
+    argv must be what they were before the parameter existed - not merely equivalent."""
+    from impress_a.tools.boltz_agents import boltz_command, boltz_input
+
+    params = _affinity_params(reg)
+    assert params["predict_affinity"] is False, "the default is the compatibility contract"
+
+    doc = boltz_input(params, "MKVLAA")
+    assert set(doc) == {"version", "sequences"}, \
+        "an affinity-free input must carry no `properties:` key at all, not an empty one"
+    assert [next(iter(s)) for s in doc["sequences"]] == ["protein", "ligand"]
+
+    cmd = boltz_command(params, input_yaml="in.yaml", out_dir="out", cache="cache")
+    assert not [a for a in cmd if "affinity" in a], \
+        f"affinity flags leaked into an affinity-free command: {cmd}"
+
+
+def test_affinity_on_asks_for_the_ligand_chain_the_document_actually_declares(reg):
+    """`properties: [{affinity: {binder: B}}]`, with `binder` a bare string. Upstream refuses
+    a non-string binder ("Binder must be a single chain.") and a binder naming no ligand chain
+    in the same document, so the id here and the ligand's own `id` have to agree."""
+    from impress_a.tools.boltz_agents import LIGAND_CHAIN, boltz_command, boltz_input
+
+    params = _affinity_params(reg, predict_affinity=True)
+    doc = boltz_input(params, "MKVLAA")
+
+    assert doc["properties"] == [{"affinity": {"binder": LIGAND_CHAIN}}]
+    ligand = next(s["ligand"] for s in doc["sequences"] if "ligand" in s)
+    assert ligand["id"] == [LIGAND_CHAIN], \
+        "the binder must name a ligand chain that exists in this same document"
+    assert isinstance(doc["properties"][0]["affinity"]["binder"], str), \
+        "a one-element list here is refused upstream, not silently unwrapped"
+
+    cmd = boltz_command(params, input_yaml="in.yaml", out_dir="out", cache="cache")
+    assert "--sampling_steps_affinity" in cmd and "--diffusion_samples_affinity" in cmd
+    # `is_flag=True` upstream: present or absent, never `--affinity_mw_correction false`.
+    assert "--affinity_mw_correction" not in cmd
+    assert "--affinity_mw_correction" in boltz_command(
+        _affinity_params(reg, predict_affinity=True, affinity_mw_correction=True),
+        input_yaml="in.yaml", out_dir="out", cache="cache")
+
+
+def test_affinity_without_a_ligand_is_refused_here_not_on_the_gpu(reg):
+    """An empty `ligand_smiles` does not fail, it models no ligand (backlog A2). Asking for the
+    affinity of a ligand that is not in the input is that mistake twice, and `boltz predict`
+    would only find it after the task had been scheduled onto a GPU."""
+    from impress_a.tools.boltz_agents import AffinityWithoutLigand, boltz_input
+
+    params = _affinity_params(reg, predict_affinity=True, ligand_smiles="")
+    with pytest.raises(AffinityWithoutLigand):
+        boltz_input(params, "MKVLAA")
+
+
+def test_the_affinity_reader_omits_what_it_cannot_read(tmp_path):
+    """Same rule as `_boltz_metrics`: absent is omitted, never defaulted. A fabricated 0.0 for
+    `affinity_pred_value` reads as `log10(IC50/1uM) == 0` - a 1 micromolar binder, plausible
+    and entirely invented."""
+    from impress_a.tools.boltz_agents import _affinity_metrics
+
+    assert _affinity_metrics({"affinity_pred_value": -0.5,
+                              "affinity_probability_binary": 0.77}) == \
+        {"affinity_pred_value": -0.5, "affinity_probability_binary": 0.77}
+    assert _affinity_metrics({}) == {}
+    assert _affinity_metrics({"affinity_pred_value": float("nan")}) == {}
+    assert _affinity_metrics({"affinity_pred_value": None}) == {}
+    # The two ensemble heads stay out of the corpus: their mean IS the reported value, and a
+    # residual fitted against one head and served against the mean is the J11 failure again.
+    assert _affinity_metrics({"affinity_pred_value1": -0.5}) == {}
+
+
+def test_the_affinity_value_says_whether_it_describes_the_reported_co_fold():
+    """Boltz scores affinity on ITS rank 0 (`confidence_score`); this adapter carries forward
+    the best `complex_plddt`. Those are different numbers, so with `diffusion_samples > 1` the
+    two can disagree - and a value silently describing another structure is worse than one
+    that says so."""
+    from impress_a.tools.boltz_agents import affinity_on_reported_sample
+
+    assert affinity_on_reported_sample("/w/out/boltz_input_model_0.pdb") == 1.0
+    assert affinity_on_reported_sample("/w/out/boltz_input_model_3.pdb") == 0.0
+
+
+def test_the_affinity_metrics_are_declared_but_not_demanded(reg):
+    """Declared in `metrics:` so a producer can be found; deliberately NOT in the
+    `metrics_reported` integrity gate, because they exist only when `predict_affinity` is set
+    and a gate demanding them would fail every ordinary run - manufacturing exactly the
+    integrity failure the gate exists to catch."""
+    spec = reg.get("boltz_predict")
+    affinity_metrics = {"affinity_pred_value", "affinity_probability_binary",
+                        "affinity_on_reported_sample"}
+    assert affinity_metrics <= set(spec.metrics)
+
+    demanded = {m for g in spec.qc_gates if g.id == "metrics_reported"
+                for m in g.params.get("metrics", [])}
+    assert not (affinity_metrics & demanded), \
+        "a metric produced only under a parameter must not be demanded unconditionally"
+    gated = {g.params.get("metric") for g in spec.qc_gates if g.id == "metric_in_range"}
+    assert not (affinity_metrics & gated), \
+        "nothing may be scored against an affinity threshold before a residual is fitted"
+
+
+def test_the_affinity_unit_is_recorded_in_words(reg):
+    """`affinity_pred_value` is log10(IC50) with the IC50 in micromolar, not a kcal/mol dG. A
+    conversion nobody wrote down is how a residual gets fitted in one space and served in
+    another, so the unit is a field, checked here, and carried into provenance."""
+    units = reg.get("boltz_predict").metric_units
+    value = units["affinity_pred_value"].lower()
+    assert "log10" in value and ("um" in value or "micromolar" in value), units
+    assert "kcal" in value, "the unit must say what it is NOT; readers will assume a dG"
+    assert "probability" in units["affinity_probability_binary"].lower()
+    # The 0-1 vs 0-100 trap next door, which this project has already paid for once (G4).
+    assert "0-1" in units["complex_plddt"]
+
+
+def test_a_unit_declared_for_a_metric_nothing_reports_is_refused():
+    """The likeliest cause is a typo in one of the two names, which would leave the real metric
+    undeclared and the declaration bound to a name nothing produces."""
+    from impress_a.tools.spec import ToolSpec
+
+    base = {"id": "t", "toolkit": "tk", "pattern": "P2", "metrics": ["a"]}
+    assert ToolSpec(**base, metric_units={"a": "widgets"}).metric_units == {"a": "widgets"}
+    with pytest.raises(ValueError, match="metric_units"):
+        ToolSpec(**base, metric_units={"affinty_pred_value": "log10(IC50)"})
+
+
+def test_the_affinity_metrics_declare_the_parameter_that_produces_them(reg):
+    """Boltz computes the affinity head only when `predict_affinity` is true.
+
+    Declared, not left to each reader to guard: the qc gate below was hand-guarded and
+    `impress-a validate-tasks` was not, so job 24721674 failed the four-arm experiment's own
+    prerequisite on three metrics the campaign never asked for.
+    """
+    spec = reg.get("boltz_predict")
+    for metric in ("affinity_pred_value", "affinity_probability_binary",
+                   "affinity_on_reported_sample"):
+        assert spec.metrics_when.get(metric) == "predict_affinity", metric
+    # And the unconditional ones stay unconditional, which is what makes the field useful.
+    assert "complex_plddt" not in spec.metrics_when
+    assert "ligand_iptm" not in spec.metrics_when
+
+
+def test_metrics_when_must_name_a_real_metric_and_a_real_parameter():
+    """A typo on either side silently makes the metric unconditional again - which is the
+    failure the field exists to prevent, and would be invisible until a validation run spent
+    an allocation finding it."""
+    from impress_a.tools.spec import ToolSpec
+
+    base = {"id": "t", "toolkit": "tk", "pattern": "P2", "metrics": ["a"],
+            "parameters": {"flag": {"type": "bool", "default": False}}}
+    assert ToolSpec(**base, metrics_when={"a": "flag"}).metrics_when == {"a": "flag"}
+    with pytest.raises(ValueError, match="metrics_when"):
+        ToolSpec(**base, metrics_when={"typo": "flag"})
+    with pytest.raises(ValueError, match="metrics_when"):
+        ToolSpec(**base, metrics_when={"a": "flagg"})
+
+
+def test_the_unit_travels_with_the_value_into_provenance(reg):
+    """A corpus outlives the checkout that produced it. A reader who has to find the spec to
+    learn that `affinity_pred_value` is not a kcal/mol dG is a reader who will guess.
+
+    Driven through the executor's own method with a stand-in `self`, in the style of
+    `test_the_failed_gate_list_is_logged_in_the_shape_failed_actually_returns`: the assertion
+    is about what the line carries, and running a whole campaign to see one dict would pin the
+    campaign instead.
+    """
+    from types import SimpleNamespace
+
+    from impress_a.runtime.executor import CampaignExecutor
+
+    written: list[dict[str, Any]] = []
+    fake_self = SimpleNamespace(reg=reg, _log=lambda kind, rec: written.append((kind, rec)))
+    outcome = RunOutcome(run_id="r1", graph_id="g1", tasks=[TaskOutcome(
+        task_id="t1", tool="boltz_predict",
+        metrics={"complex_plddt": 0.51, "affinity_pred_value": -0.42,
+                 "affinity_on_reported_sample": 1.0})])
+    rec = SimpleNamespace(graph=SimpleNamespace(id="g1", nodes={}), turn=0, stage=None)
+
+    CampaignExecutor._log_task_telemetry(fake_self, rec, outcome)
+
+    kind, row = written[0]
+    assert kind == "tasks"
+    units = row["metric_units"]
+    assert "log10" in units["affinity_pred_value"] and "kcal" in units["affinity_pred_value"]
+    assert set(units) == {"complex_plddt", "affinity_pred_value",
+                          "affinity_on_reported_sample"}, \
+        ("only the metrics this task reported - a line must say what it holds, not what the "
+         "tool could hold")
+    assert "affinity_probability_binary" not in units
+
+
 async def test_rosetta_reports_a_missing_worker_result_as_qc_failure(reg, tmp_path):
     """A worker can exit 0 and leave no readable JSON. Reading it unconditionally made
     that a FileNotFoundError escaping run() - recorded as an infrastructure crash rather
@@ -230,6 +440,80 @@ def test_work_directory_defaults_to_cwd_and_is_per_task(tmp_path, monkeypatch):
     class Pinned(Req):
         workdir = str(explicit)
     assert explicit in workdir_for(Pinned(), "rfd3").parents
+
+
+def test_two_campaigns_with_different_roots_do_not_collide(tmp_path):
+    """J4's own prescribed test, and the behavioural half of asteer item 151.
+
+    THE NAMES COLLIDE BY CONSTRUCTION, which is why this matters and why the collision was
+    systematic rather than unlucky: run labels restart at `r0001` in every process
+    (`runtime/executor.py:388`), so `r0003_l0_s1_rfd3_anchored_design` is the name job A and
+    job B both produce. The ONLY thing that can separate them is the root, so the root is
+    what this pins -- the same node_id under two roots must give two directories, neither
+    inside the other.
+    """
+    from impress_a.tools._subprocess import workdir_for
+
+    a_root, b_root = tmp_path / "job_a", tmp_path / "job_b"
+
+    class Req:
+        node_id = "r0003:r0003_l0_s1_rfd3_anchored_design"
+        workdir = None
+
+    class A(Req):
+        workdir = str(a_root)
+
+    class B(Req):
+        workdir = str(b_root)
+
+    a, b = workdir_for(A(), "rfd3"), workdir_for(B(), "rfd3")
+    assert a != b, "two jobs' identically-named tasks must not share a directory"
+    assert a.name == b.name, "the names SHOULD match -- that is the hazard being contained"
+    assert a_root in a.parents and b_root in b.parents
+    assert b_root not in a.parents and a_root not in b.parents
+
+    # And the harvest that made this a correctness bug rather than clutter: an adapter globs
+    # its own workdir after the run, so a stray file in one must not be visible from the other.
+    (a / "backbone_0.pdb").write_text("from the previous job")
+    assert not list(b.glob("*.pdb")), (
+        "job B can see job A's artifacts, which is how a second job adopts the first's "
+        "outputs as its own (item 151)"
+    )
+
+
+def test_the_campaign_hands_its_own_root_to_the_dispatcher():
+    """J4 / asteer item 151: a task's workdir is the campaign's, not the process CWD's.
+
+    `workdir_for` falls back to `Path.cwd()` when `TaskRequest.workdir` is None, and the
+    executor never passed one -- so under a launcher that does not `cd` into a job-scoped
+    directory first, EVERY JOB WROTE INTO THE SAME TASK DIRECTORIES. Measured in job
+    24981542: 37 of 37 task directories predated that job and 0 were created by it, with the
+    previous job's `backbone_0.pdb` beside this one's `.cif.gz`. Adapters harvest results by
+    globbing their own workdir afterwards, so that is a correctness bug and not only clutter.
+
+    Read as source rather than exercised, because the call sits inside `start()` behind a
+    live engine. The two halves it rests on are covered behaviourally elsewhere:
+    `test_stage_block` drives `StageExecutor(workdir=...)` through to `req.workdir`, and
+    `test_work_directory_defaults_to_cwd_and_is_per_task` above pins what `workdir_for` does
+    with it. What is left -- and all this guards -- is that the argument is passed at all. It
+    was plumbed end to end and simply never supplied.
+    """
+    import inspect
+
+    from impress_a.runtime.executor import CampaignExecutor
+
+    source = inspect.getsource(CampaignExecutor)
+    call = source.split("StageExecutor(", 1)
+    assert len(call) == 2, "the executor no longer constructs a StageExecutor"
+    head = call[1].split(")", 1)[0]
+    assert "workdir=" in head, (
+        "CampaignExecutor builds its StageExecutor without a workdir, so every task falls "
+        "back to the process CWD and two jobs share one directory tree (item 151)"
+    )
+    assert "self.root" in head, (
+        "the workdir must be the campaign's own root -- the directory ProvenanceLog, "
+        "JobLedger and TaskLedger are already given -- and not some other path"
+    )
 
 
 def test_a_campaign_that_never_mentions_replicas_is_not_capped():
@@ -912,8 +1196,10 @@ def test_ligandmpnn_walltime_covers_the_measured_import_cost(reg):
     ("packmin", "cpu_hours", 15.9),
     ("fastrelax", "cpu_hours", 25.9),
     ("filter_shape", "cpu_hours", 10.2),
-    # Job 22692304, the first run in which boltz_predict executed at all.
-    ("boltz_predict", "gpu_hours", 57.8),
+    # Job 24469400 (J13), with the affinity head ON and at the spec's own 8 diffusion samples:
+    # 110.2s, against 86.9s for the same design with it off. It replaces job 22692304's 57.8s,
+    # which measured ONE diffusion sample and so priced a tool this spec no longer describes.
+    ("boltz_predict", "gpu_hours", 110.2),
 ])
 def test_cost_models_are_within_an_order_of_magnitude_of_measurement(
         reg, tool, dim, measured_s):
@@ -1061,7 +1347,8 @@ def test_packmin_does_not_gate_on_a_relaxed_score(reg):
         "fastrelax converging is still the only judgement of an exploded pose, so the WIDE " \
         "divergence bounds must stay integrity whatever the acceptance thresholds are"
     assert relax[("total_score", "acceptance")] == -250.0
-    assert relax[("fa_rep", "acceptance")] == 100.0
+    assert relax[("fa_rep", "acceptance")] == 168.0, \
+        "this one is no longer upstream's: backlog 160 moved it 100.0 -> 168.0 on 2026-12-06"
     assert relax[("interaction_energy", "acceptance")] == -8.0, \
         "upstream's own calibrated PROD values, as acceptance gates (backlog G4)"
 
@@ -1753,7 +2040,7 @@ def test_no_rosetta_metric_is_defaulted_to_zero(reg):
             f"a broken score function reads as a perfectly packed structure")
 
 
-def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
+def test_every_calibrated_threshold_is_upstreams_prod_value_or_says_why_not(reg):
     """The four numbers, once, with their source - so a later edit has to argue with it.
 
     Read off `examples/small_molecule_binding/run_small_molecule_binding.py`'s `PROD`
@@ -1761,6 +2048,15 @@ def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
     `fastrelax_max_fa_rep=100.0`, `fastrelax_max_score=-250.0` (data range -193 to -510),
     `fastrelax_max_interact=-8.0` (p75 = -8.8), `interface_min_sc=0.55`,
     `backbone_min_ss_fraction=0.5`, `fold_min_plddt=75.0`.
+
+    **ONE OF THEM IS NO LONGER UPSTREAM'S, AND THIS TEST IS WHERE THAT IS DECLARED.**
+    `fastrelax.fa_rep` moved 100.0 -> 168.0 on 2026-12-06 (backlog 160). The guard did its
+    job: it is the thing a later edit had to argue with, so the argument is written down
+    rather than lost. At 100.0 the gate rejected every design the steered arm had ever
+    produced - 80 nodes over five jobs, 0 `pass`, fa_rep 140.2 to 198.7 - and `tree.live()`
+    drops a FAIL, so nothing was ever selectable to label. 168.0 is the first whole number not
+    tighter than those designs' median of 167.0006, which is the rule the user set. The test
+    name changed with the fact: five of the six still match PROD and the sixth says why not.
 
     `fold_min_plddt` is the one that needs its rescale stated: it is a 0-100 figure upstream
     and `complex_plddt` here is the 0-1 one, so 75.0 becomes 0.75. And `fold_min_ligand_iptm`
@@ -1774,7 +2070,8 @@ def test_every_calibrated_threshold_matches_upstreams_prod_value(reg):
                 return g.params.get("min"), g.params.get("max")
         raise AssertionError(f"no acceptance gate on {tool}.{metric}")
 
-    assert acceptance("fastrelax", "fa_rep") == (None, 100.0)
+    assert acceptance("fastrelax", "fa_rep") == (None, 168.0), \
+        "backlog 160, 2026-12-06: no tighter than the observed designs' median of 167.0006"
     assert acceptance("fastrelax", "total_score") == (None, -250.0)
     assert acceptance("fastrelax", "interaction_energy") == (None, -8.0)
     assert acceptance("filter_shape", "shape_complementarity")[0] == 0.55
@@ -2051,14 +2348,330 @@ _NOT_IN_THE_COMMAND = {
 }
 
 
+#: What a tool must be ASKED for before the optional half of its command builder is reachable at
+#: all. `boltz_predict.predict_affinity` gates three parameters and one `properties:` block:
+#: with it false the builder never looks at the affinity sampling sizes, so "declared but not
+#: read" would be true of a build nobody runs when they want affinity and false of every build
+#: that does. The ligand travels with it because an affinity request naming no ligand chain is
+#: refused outright - asserted separately, in
+#: `test_affinity_without_a_ligand_is_refused_here_not_on_the_gpu`.
+_BUILD_ASKING_FOR = {
+    "boltz_predict": {"predict_affinity": True, "ligand_smiles": "CCO"},
+}
+
+
 @pytest.mark.parametrize("tool", CHAIN)
 def test_every_declared_parameter_reaches_its_command(reg, tool):
     """A parameter the spec declares and the adapter never reads validates, is offered to a
     planner, lands in provenance - and changes nothing. `ligandmpnn_design.num_seqs` was
     exactly that, unnoticed, because nothing compared the two lists."""
-    params, _, _ = _build(reg, tool)
+    params, _, _ = _build(reg, tool, **_BUILD_ASKING_FOR.get(tool, {}))
     unread = set(reg.get(tool).parameters) - params.read
     exempt = {k for t, k in _NOT_IN_THE_COMMAND if t == tool}
     assert unread == exempt, (
         f"{tool}: declared but not read by its command builder: {sorted(unread - exempt)}; "
         f"exempted but in fact read: {sorted(exempt - unread)}")
+
+
+# ---------------------------------------------------------------------------
+# the refusals every adapter makes and nothing asserted
+# ---------------------------------------------------------------------------
+#
+# Found by the tool-by-tool audit in `docs/impress-a/reference/tool-coverage.md`. Every
+# adapter in this package honours the authoring guide's own rule -- "Check environment
+# variables first, and raise: a missing variable should name itself, not surface as a tool's
+# own confusing failure" -- and **no test asserted a single one of those refusals**. The whole
+# suite set the variables and never removed one: before these tests there was exactly one
+# `monkeypatch.delenv` in 2,064 lines, and it was for `WORK_DIR` in a different test.
+#
+# Two reasons that is worth closing rather than noting. A refusal nobody exercises is a
+# refusal that can be deleted or weakened by a refactor with every test still green -- and the
+# message is the deliverable here, not the exception: these fire on a login node during a dry
+# run, where "FOUNDRY_SIF_PATH is not set" ends the investigation and a bare FileNotFoundError
+# three frames into a container starts one.
+
+#: tool -> the environment variable its adapter requires, and the text it must name.
+_REQUIRED_ENV = [
+    ("rfd3_design", "FOUNDRY_SIF_PATH"),
+    ("ligandmpnn_design", "MPNN_DIR"),
+    ("boltz_predict", "BOLTZ_CACHE"),
+]
+
+#: tool -> the input port whose absence its adapter refuses. `rosetta` holds three of them,
+#: and all three refuse by the same rule with their own tool id in the message.
+_REQUIRED_PORT = [
+    ("ligandmpnn_design", "backbone"),
+    ("packmin", "structure"),
+    ("fastrelax", "structure"),
+    ("filter_shape", "structure"),
+    ("boltz_predict", "structure"),
+]
+
+
+@pytest.mark.parametrize("tool,var", _REQUIRED_ENV)
+async def test_a_missing_environment_variable_names_itself(reg, tmp_path, monkeypatch,
+                                                           tool, var):
+    """The adapter contract's rule, asserted for the first time.
+
+    The message matters more than the exception: this fires on a login node in a dry run, and
+    naming the variable is what makes it a one-line fix rather than an investigation.
+    """
+    from impress_a.tools.agent import TaskRequest
+
+    monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
+    agent = reg.agent_for(tool)(reg.get(tool))
+    req = TaskRequest(tool=tool, node_id=f"r0001:r0_s0_{tool}")
+    with pytest.raises(RuntimeError, match=var):
+        await agent.run(req, agent.parameterize(req))
+
+
+@pytest.mark.parametrize("tool,port", _REQUIRED_PORT)
+async def test_an_unwired_required_input_refuses_and_names_the_port(reg, tmp_path,
+                                                                    monkeypatch, tool, port):
+    """A required input that never arrived must not be read as an empty one.
+
+    `compose/validate.py` waves an unsatisfied required input through for a node with no
+    dependencies ("roots may be satisfied from campaign inputs"), so the adapter is the only
+    layer that can catch it -- and until now nothing checked that any of the five do.
+    """
+    from impress_a.tools.agent import TaskRequest
+
+    for var in ("FOUNDRY_SIF_PATH", "MPNN_DIR", "BOLTZ_CACHE"):
+        monkeypatch.setenv(var, str(tmp_path / "fake"))
+    (tmp_path / "fake").mkdir(exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+
+    agent = reg.agent_for(tool)(reg.get(tool))
+    req = TaskRequest(tool=tool, node_id=f"r0001:r0_s0_{tool}")
+    with pytest.raises(RuntimeError, match=port):
+        await agent.run(req, agent.parameterize(req))
+
+
+def test_every_adapter_refusal_in_the_package_is_exercised_by_one_of_the_above():
+    """The check that keeps the two tests above honest as adapters gain refusals.
+
+    Greps the four adapter modules for `is not set` and `no upstream` refusals and asserts the
+    count matches what the parametrised lists cover. A new refusal added without a case here
+    fails this rather than sitting unexercised -- which is how the eight above came to exist.
+    """
+    import pathlib
+    import re
+
+    total = 0
+    for name in ("rfd3_agents", "ligandmpnn_agents", "boltz_agents", "rosetta_agents"):
+        text = pathlib.Path(f"src/impress_a/tools/{name}.py").read_text()
+        total += len(re.findall(r'"[^"]*is not set', text))
+        total += len(re.findall(r"no upstream '", text))
+    assert total == len(_REQUIRED_ENV) + len(_REQUIRED_PORT), (
+        f"{total} adapter refusals in the package against "
+        f"{len(_REQUIRED_ENV) + len(_REQUIRED_PORT)} covered above: a refusal was added or "
+        "removed without a case here. Add it to _REQUIRED_ENV or _REQUIRED_PORT."
+    )
+
+
+# ---------------------------------------------------------------------------
+# rfd3_anchored_design -- one invocation, two callers (E3)
+# ---------------------------------------------------------------------------
+
+
+def _alr_anchor():
+    """Model A's artifact for this repo's own ligand, through the real builder."""
+    from impress_a.tools.asteer_design_agents import anchor_spec_from_params
+
+    params_file = pathlib.Path(__file__).resolve().parents[1] / "campaigns/data/alr/ALR.params"
+    if not params_file.exists():
+        pytest.skip("this repo's committed ALR params are missing")
+    return anchor_spec_from_params(params_file).as_artifact()
+
+
+async def test_the_anchored_tool_and_the_control_arm_build_the_same_container_call(
+        reg, monkeypatch, tmp_path):
+    """**The claim this episode is named for, and the only place it can be made.**
+
+    E3's whole argument is "one invocation, two callers": `rfd3_design` and
+    `rfd3_anchored_design` differ in WHICH spec they hand the container and in nothing else.
+    EI.31 is why that has to stay literally true rather than approximately -- the steered arm
+    was once refused by a floor the control arm did not have, and an arm comparison is readable
+    only when one thing differs. Two functions that agree today are not one thing.
+
+    So: run both, strip the two arguments that are allowed to differ (`inputs=`, `out_dir=`),
+    and require the rest of the argv to be identical token for token.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "campaigns" / "data"
+    data.mkdir(parents=True)
+    template = data / "ALR_binder_design.json"
+    template.write_text(json.dumps(json.loads(
+        (pathlib.Path(__file__).resolve().parents[1]
+         / "campaigns/data/alr/ALR_binder_design.json").read_text())))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    seen: list[list[str]] = []
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        seen.append(list(cmd))
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    shared = {"input_spec_path": str(template), "num_designs": 3, "diffusion_steps": 42,
+              "seed": 7}
+    anchor = _alr_anchor()
+    for tool, inputs, ports in (
+        ("rfd3_design", {}, {}),
+        ("rfd3_anchored_design",
+         {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+         {"anchor_spec": "anchor_spec"}),
+    ):
+        agent = reg.agent_for(tool)(reg.get(tool))
+        req = TaskRequest(tool=tool, node_id=f"r0001:r0_s0_{tool}",
+                          inputs=inputs, input_ports=ports)
+        params = agent.parameterize(TaskRequest(
+            tool=tool, node_id=req.node_id, params=dict(shared),
+            inputs=inputs, input_ports=ports))
+        await agent.run(req, params)
+
+    assert len(seen) == 2
+    def skeleton(cmd):
+        return [a for a in cmd
+                if not a.startswith(("inputs=", "out_dir=", "--bind"))
+                and not a.startswith(str(tmp_path))]
+
+    control, anchored = seen
+    assert skeleton(control) == skeleton(anchored), (
+        "the anchored arm must reach the container through the control arm's own invocation; "
+        "every Hydra override, the image and the apptainer flags are shared"
+    )
+    assert "diffusion_batch_size=3" in anchored and "seed=7" in anchored
+
+
+async def test_the_anchored_tool_resolves_its_scaffold_against_the_template_not_the_render(
+        reg, monkeypatch, tmp_path):
+    """**The defect this seam has and `rfd3_design` cannot.**
+
+    The anchored tool hands over a spec RENDERED into the task workdir, and the template's
+    `input` is relative to the TEMPLATE's folder. Resolving it against the render's own parent
+    -- which is what `_inputs_with_absolute_paths` does by default, correctly, for every other
+    caller -- would silently build an absolute path into a scratch directory holding no
+    structures, and the failure would surface from inside rfd3 as a missing file rather than as
+    anything about the move. The same mistake in the bind is IMPRESS 3c7c67d exactly: the
+    container sees nothing and every input JSON raises FileNotFoundError.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "campaigns" / "data" / "alr"
+    (data / "input_pdbs").mkdir(parents=True)
+    (data / "input_pdbs" / "scaffold-with-ALR.pdb").write_text("ATOM\n")
+    template = data / "ALR_binder_design.json"
+    template.write_text(json.dumps(json.loads(
+        (pathlib.Path(__file__).resolve().parents[1]
+         / "campaigns/data/alr/ALR_binder_design.json").read_text())))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.setenv("WORK_DIR", str(tmp_path / "nvme"))
+    (tmp_path / "nvme").mkdir()
+    monkeypatch.chdir(tmp_path / "nvme")
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        captured["cmd"] = list(cmd)
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    anchor = _alr_anchor()
+    wiring = {"inputs": {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+              "input_ports": {"anchor_spec": "anchor_spec"}}
+    agent = reg.agent_for("rfd3_anchored_design")(reg.get("rfd3_anchored_design"))
+    req = TaskRequest(tool="rfd3_anchored_design", node_id="r0001:r0_s0_anchored", **wiring)
+    params = agent.parameterize(TaskRequest(
+        tool="rfd3_anchored_design", node_id=req.node_id,
+        params={"input_spec_path": str(template)}, **wiring))
+    await agent.run(req, params)
+
+    cmd = captured["cmd"]
+    staged = next(a for a in cmd if a.startswith("inputs="))[len("inputs="):]
+    rendered = json.loads(pathlib.Path(staged).read_text())
+    scaffold = rendered["partial"]["input"]
+    assert scaffold == str(data / "input_pdbs" / "scaffold-with-ALR.pdb"), scaffold
+    assert pathlib.Path(scaffold).exists(), (
+        "resolved against the render's own folder, this path would not exist")
+
+    bound = {cmd[i + 1].split(":")[0] for i, a in enumerate(cmd) if a == "--bind"}
+    assert str(data.resolve()) in bound, "the structures' tree has to reach the container"
+
+    # The committed target identity is never edited: the render is a new file beside the run.
+    assert json.loads(template.read_text())["partial"]["input"] == \
+        "input_pdbs/scaffold-with-ALR.pdb"
+    assert pathlib.Path(staged).resolve() != template.resolve()
+
+
+async def test_the_anchored_tool_writes_the_anchor_into_the_spec_the_container_gets(
+        reg, monkeypatch, tmp_path):
+    """Rendering it is not enough: the rendered file is what has to reach `inputs=`.
+
+    `length` is asserted present on purpose -- this arm renders at `partial_t=None` so that it
+    differs from the control arm (912 production draws on this exact template) in the anchor
+    and nothing else. See the episode's decision 3 and backlog C8.
+    """
+    import json
+
+    from impress_a.tools import rfd3_agents
+    from impress_a.tools.agent import TaskRequest
+
+    data = tmp_path / "data"
+    (data / "input_pdbs").mkdir(parents=True)
+    (data / "input_pdbs" / "scaffold-with-ALR.pdb").write_text("ATOM\n")
+    template = data / "ALR_binder_design.json"
+    source = json.loads((pathlib.Path(__file__).resolve().parents[1]
+                         / "campaigns/data/alr/ALR_binder_design.json").read_text())
+    template.write_text(json.dumps(source))
+
+    monkeypatch.setenv("FOUNDRY_SIF_PATH", "/fake/foundry.sif")
+    monkeypatch.chdir(tmp_path)
+
+    captured: dict[str, Any] = {}
+
+    async def fake_run_cmd(cmd, env=None, timeout_s=None):
+        captured["cmd"] = list(cmd)
+        return "", ""
+
+    monkeypatch.setattr(rfd3_agents, "run_cmd", fake_run_cmd)
+
+    anchor = _alr_anchor()
+    wiring = {"inputs": {"anchor_spec": {"outputs": {"anchor_spec": {"value": anchor}}}},
+              "input_ports": {"anchor_spec": "anchor_spec"}}
+    agent = reg.agent_for("rfd3_anchored_design")(reg.get("rfd3_anchored_design"))
+    req = TaskRequest(tool="rfd3_anchored_design", node_id="r0001:r0_s0_anchored", **wiring)
+    params = agent.parameterize(TaskRequest(
+        tool="rfd3_anchored_design", node_id=req.node_id,
+        params={"input_spec_path": str(template)}, **wiring))
+    out = await agent.run(req, params)
+
+    staged = next(a for a in captured["cmd"]
+                  if a.startswith("inputs="))[len("inputs="):]
+    rendered = json.loads(pathlib.Path(staged).read_text())["partial"]
+    engaged = set(anchor["engaged_atoms"])
+    written = {n for key in ("select_buried", "select_exposed", "select_partially_buried")
+               for n in str((rendered.get(key) or {}).get("A:R") or "").split(",") if n}
+    assert engaged <= written, "Model A's instruction has to be IN the file rfd3 is handed"
+    assert rendered["length"] == "70-170", (
+        "`partial_t` is None here so `length` survives -- the control arm ran 912 draws on "
+        "this template with it (job array 24782594)")
+
+    # An out_dir with no models at all is the quiet `count: 0` the `output_present` gate
+    # catches, carried through the extraction unchanged.
+    assert out["count"] == 0
+    assert out["metrics"]["conditioning_applied"] == float(len(engaged))

@@ -215,6 +215,13 @@ class ControlPlaneServer:
         if head == "infer":
             body = req.json()
             return 200, {"text": await p.infer(cid, body["node"], body["prompt"])}
+        if head == "reasoning":
+            # 200 whether or not the record landed. A refused `kind` is the CALLER's
+            # mistake and travels in the body, where the sink counts it; answering 4xx
+            # would make an httpx error something a reasoning loop has to handle, which is
+            # the shape this operation exists to avoid.
+            body = req.json()
+            return 200, await p.record_reasoning(cid, body["kind"], body["record"])
         if head == "steer":
             return 200, await p.steer(cid, req.json())
         if head in ("pause", "resume"):
@@ -277,6 +284,29 @@ class ControlPlaneServer:
             return 200, result
 
         raise KeyError(req.path)
+
+
+def _answer_or_fault(call: str, response: Any) -> dict[str, Any]:
+    """The body, unless the server faulted - in which case raise rather than return it.
+
+    Synchronous admission has two legitimate answers and they are both bodies: accepted with
+    an id (202), and refused with a gate and a reason (409). A **500 is neither**, and handing
+    one back as a dict is how `AttributeError: 'NoneType' object has no attribute 'submit'`
+    reached a caller as `KeyError: 'run_id'` three lines later and cost backlog 113 an hour of
+    looking in the wrong place. 4xx passes through untouched: those are the plane's own
+    answers and a caller is meant to read them.
+
+    `infer` raises on >= 400 and `record_reasoning` returns a structured reason; this is the
+    third case - the answers are structured, the faults are not.
+    """
+    if response.status_code >= 500:
+        try:
+            detail = response.json().get("error", "")
+        except Exception:                                   # noqa: BLE001 - a fault's body
+            detail = (response.text or "")[:200]
+        raise RuntimeError(f"{call}: the control plane faulted "
+                           f"({response.status_code}): {detail}")
+    return dict(response.json())
 
 
 class ControlPlaneClient:
@@ -366,8 +396,9 @@ class ControlPlaneClient:
     # -- runs ---------------------------------------------------------------
     async def submit_stage(self, campaign_id: str,
                            stage: dict[str, Any]) -> dict[str, Any]:
-        return (await self._c.post(f"/campaigns/{campaign_id}/stages",
-                                   json=stage)).json()
+        return _answer_or_fault(
+            "submit_stage",
+            await self._c.post(f"/campaigns/{campaign_id}/stages", json=stage))
 
     async def publish_spec(self, campaign_id: str,
                            payload: dict[str, Any]) -> dict[str, Any]:
@@ -376,8 +407,9 @@ class ControlPlaneClient:
 
     async def submit_run(self, campaign_id: str,
                          intent: dict[str, Any]) -> dict[str, Any]:
-        return (await self._c.post(f"/campaigns/{campaign_id}/runs",
-                                   json=intent)).json()
+        return _answer_or_fault(
+            "submit_run",
+            await self._c.post(f"/campaigns/{campaign_id}/runs", json=intent))
 
     async def list_runs(self, campaign_id: str,
                         state: str | None = None) -> list[dict[str, Any]]:
@@ -443,3 +475,22 @@ class ControlPlaneClient:
         if r.status_code >= 400:
             raise RuntimeError(f"infer: {r.json().get('error', r.status_code)}")
         return r.json()["text"]
+
+    async def record_reasoning(self, campaign_id: str, kind: str,
+                               record: dict[str, Any]) -> dict[str, Any]:
+        """One reasoner record, to be written by the executor at the other end (backlog H8).
+
+        A transport error comes back as `{"recorded": False, "reason": ...}` rather than
+        propagating. The caller of this is a transcript sink draining in the background; an
+        exception there would either take down the drain or have to be swallowed somewhere
+        less visible, and in both cases the count of what was lost is the thing worth having.
+        """
+        try:
+            r = await self._c.post(f"/campaigns/{campaign_id}/reasoning",
+                                   json={"kind": kind, "record": record})
+        except Exception as broken:                         # noqa: BLE001 - see docstring
+            return {"recorded": False, "reason": f"{type(broken).__name__}: {broken}"}
+        if r.status_code >= 400:
+            return {"recorded": False,
+                    "reason": str(r.json().get("error", r.status_code))}
+        return dict(r.json())

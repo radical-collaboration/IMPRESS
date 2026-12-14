@@ -1,0 +1,28 @@
+{
+  "why": "The pass ran, produced a healthy backbone, and conditioned on NOTHING. `conditioning_requested` is 6 and `conditioning_applied` is 0: Model A named six atoms of `A:R` and none of them reached the input spec RFD3 was handed. Every other number is ordinary -- ss_fraction 0.612, one model, no ligand clashes -- so nothing about this payload looks wrong, and THAT IS THE POINT. It is the failure M0 measured on job 24155612 in the one form this tool can still produce: there, `select_hotspots` resolved and `build()` dropped the annotation, so the model was conditioned on zeros while the run reported success; here the atoms never reached the file at all. Without the anchor this tool is `rfd3_design` with a longer name, and a campaign would read its output as a steered-toward-the-target design. INTEGRITY, not acceptance (decision 0013): nothing about the molecule is weak, the instruction was lost, so the pattern's trust must take the hit or the next batch runs the same broken wiring. The agent refuses this case before the container is reached, which is cheaper and is tested separately -- this fixture is the gate's own half, for the payload that arrives anyway. Note what the `metrics_reported` row beside it buys: a payload that OMITTED the two counts rather than reporting zero would fail that gate instead, which is why both are declared. `length_dropped` is 0 on purpose and is not an error: this tool renders at `partial_t=None` so the template's `length` survives, matching the 912 production draws of job array 24782594 (backlog 136).",
+  "failing_gates": [
+    "metric_in_range[conditioning_applied]"
+  ],
+  "output": {
+    "result": "backbone",
+    "count": 1,
+    "outputs": {
+      "backbone": "work/rfd3_anchored_n1/backbone_0.pdb"
+    },
+    "metrics": {
+      "conditioning_requested": 6.0,
+      "conditioning_applied": 0.0,
+      "length_dropped": 0.0,
+      "template_lists_overridden": 2.0,
+      "burial_levels_written": 0.0,
+      "partial_folded": 0.0,
+      "template_atoms_known": 30.0,
+      "ss_fraction": 0.612,
+      "num_models": 1.0,
+      "ca_deviation": 0.683,
+      "ligand_clashes": 0.0,
+      "helix_fraction": 0.397,
+      "sheet_fraction": 0.215
+    }
+  }
+}

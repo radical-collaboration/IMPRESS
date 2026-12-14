@@ -233,3 +233,28 @@ class RemoteSession:
     async def infer(self, node: str, prompt: str) -> str:
         """The model runs on the execution side's engine; only the text crosses the socket."""
         return await self._client.infer(self._cid, node, prompt)
+
+    async def record_reasoning(self, kind: str, record: dict[str, Any]) -> None:
+        """This reasoner's own transcript, written by the executor across the socket.
+
+        The whole point of backlog H8's caller-side half. Before this, a campaign driven
+        from outside the allocation produced a `provenance/` with no `decisions.jsonl` and
+        no `reasoner_degraded` row - so the one arm of the four-arm experiment that claims
+        an external model steered it was the one arm that could not be audited, and could
+        show neither evidence of a silent fallback nor its absence.
+
+        **A record that did not land raises here**, the way `infer` raises, so that the one
+        contract `CampaignSession` offers is "it was written or you were told". The client
+        below turns a dead socket into `{"recorded": False, "reason": ...}` rather than an
+        httpx error, and this turns that back into one exception shape. Swallowing it here
+        instead would put the decision about a lost transcript row in the transport, which
+        is the layer with the least idea what the row was worth.
+
+        `cli.ReasonerSink.drain` is the designated catcher: it counts, logs, and keeps the
+        campaign running - the same bargain the in-process path makes in
+        `policy/reasoning._record`.
+        """
+        out = await self._client.record_reasoning(self._cid, kind, record)
+        if isinstance(out, dict) and not out.get("recorded", False):
+            raise RuntimeError(
+                f"record_reasoning({kind!r}): {out.get('reason', 'refused')}")

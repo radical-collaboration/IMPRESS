@@ -254,3 +254,37 @@ async def test_the_blocking_result_route_answers_all_four_ways(reg, tmp_path):
             assert "stopped with a caller waiting" in stopped["reason"]
     finally:
         await mgr.executor.shutdown()
+
+
+async def test_a_control_plane_fault_is_raised_and_not_returned_as_an_answer():
+    """Backlog 113: a 500 handed back as a dict is how `AttributeError: 'NoneType' object has
+    no attribute 'submit'` reached a caller as `KeyError: 'run_id'` three lines later.
+
+    Synchronous admission has exactly two answers and both are bodies - accepted with an id,
+    refused with a gate and a reason. A server fault is neither.
+    """
+    class _Faults(InProcessControlPlane):
+        async def submit_run(self, campaign_id, intent):
+            raise AttributeError("'NoneType' object has no attribute 'submit'")
+
+    plane = _Faults()
+    async with ControlPlaneServer(plane) as server:
+        async with ControlPlaneClient(server.base_url) as api:
+            with pytest.raises(RuntimeError) as exc:
+                await api.submit_run("any", {"goal": "g"})
+    assert "faulted" in str(exc.value) and "submit" in str(exc.value)
+
+
+async def test_a_refused_submission_is_still_an_answer_and_does_not_raise():
+    """409 is the plane's own word and a caller is meant to read it. Only >= 500 raises."""
+    class _Refuses(InProcessControlPlane):
+        async def submit_run(self, campaign_id, intent):
+            return {"accepted": False,
+                    "failure": {"gate": "budget", "reason": "no room", "transient": True}}
+
+    plane = _Refuses()
+    async with ControlPlaneServer(plane) as server:
+        async with ControlPlaneClient(server.base_url) as api:
+            out = await api.submit_run("any", {"goal": "g"})
+    assert out["accepted"] is False
+    assert out["failure"]["gate"] == "budget"

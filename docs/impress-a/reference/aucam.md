@@ -5,14 +5,14 @@ what that relationship is not.
 
 AuCaM (`radical-project/campaign_manager`) is the canonical superstrate: it orchestrates many
 heterogeneous workflows toward a higher goal, launches each as an `async def` taking a reporter,
-sizes it from a declared cost, bounds its spending, may pause or cancel it, and reads its progress
+gives it a spending limit and resources, bounds its spending, may pause or cancel it, and reads its progress
 back through `reporter.emit()`. One IMPRESS-A campaign is one such workflow.
 
 ## The seam
 
 ```
-   AuCaM  ── launches the block ──►   impress_a_<spec>(reporter, context)
-     │       declared_spending            │
+   AuCaM  ── launches the block ──►   impress_a_<spec>(reporter, context, flow)
+     │       flow (AuCaM's engine) ───────┤  our tasks run on its compute/local routes
      │       spending_limit ──────────────┤  narrows CampaignSpec.budget
      │       resources ───────────────────┤  fits concurrency
      │                                    │
@@ -20,8 +20,8 @@ back through `reporter.emit()`. One IMPRESS-A campaign is one such workflow.
      │       metrics, iteration)          │
      └──── PAUSE / RESUME ───────────────►┘  gates admission only
                                           │
-                                   the campaign keeps its own engine,
-                                   its own cycle loop, and the decision to stop
+                                   the campaign keeps its own cycle loop
+                                   and the decision to stop
 ```
 
 Two modules, and the split is deliberate:
@@ -56,14 +56,16 @@ What `integrations/aucam.py` exposes:
 | Function | What it is for |
 |---|---|
 | `workflow_config(spec_path, …)` | An AuCaM `WorkflowConfig` for one whole campaign, built from the same `impress-a offer` a caller could read for itself |
-| `make_impress_worker(spec_path, …)` | The block function AuCaM launches. Builds the campaign *inside* the coroutine |
-| `launch_bounds(offer)` | `{dimension: (floor, ceiling)}` for the caller's own `LaunchRequest.bounds` |
+| `impress_backends(spec_path)` | The backends to build AuCaM's engine over: `CampaignManager(backend=await impress_backends(spec))` |
+| `make_impress_worker(spec_path, …)` | The block function AuCaM launches. Builds the campaign *inside* the coroutine, on the `flow` AuCaM passes |
 | `reward_fn(result)` | A `WorkflowResult` as a reward in `[0, 1]`, for `BanditSchedulingPolicy(reward_fn=…)` |
 | `report_once(manager, reporter)` | One digest on demand, for a campaign somebody else is driving |
 
-`launch_bounds` is separate from `workflow_config` because `bounds` is a `LaunchRequest` field
-and not a `WorkflowConfig` one: the controller attaches it per launch, and `SchedulingPolicy.size()`
-then picks a point inside it using learned costs this side never sees.
+`workflow_config` sets `spending_limit` to the offer's ceiling for each billed dimension
+(`cpu_hours`, `gpu_hours`), `budget_floor` to the cost of one minimal cycle, `resources` from the
+offer's resource shape and `max_wall_time_s` from its wall ceiling. AuCaM uses that limit for the
+first launches and sizes later ones from what it has learned (learned cost + margin); a caller
+that wants a different amount for one launch sets `LaunchRequest.spending_limit`.
 
 `reward_fn` exists because AuCaM's default bandit reward is `1.0 if returncode == 0 else 0.0` —
 throughput — and no shipped AuCaM policy can rank a dict. A cancelled or failed campaign scores 0
@@ -116,7 +118,7 @@ impress-a offer campaigns/<spec>.yaml --validation validate_tasks.json
 ```
 
 The handshake is a **caller-side function call made before the caller's own spec exists**, not a
-plane operation — AuCaM's `declared_spending`, `spending_limit` and `resources` are static dicts
+plane operation — AuCaM's `spending_limit`, `budget_floor` and `resources` are static dicts
 fixed when the caller builds its spec, so there is nothing to negotiate at launch.
 
 A different question from `preflight`: that asks whether this machine can run the binaries, this
@@ -166,8 +168,8 @@ cannot express is *which* ref the commit came from:
 
 | Ref | Relationship to the pin |
 |---|---|
-| `aucam-v2` | the pinned commit is this branch's **tip** |
-| `devel` (upstream default) | a different, **older** commit — the pin is ahead of it |
+| `impress_a` | the pinned commit is this branch's **tip**: `devel` plus the fixes for IMPRESS-A (guarded policy cycle, backend list, workflow messages) |
+| `devel` (upstream default) | an **older** commit — the pin is ahead of it until `impress_a` is merged |
 | `main` / `master`, newest tag `v0.2.1` | the pre-v2 line |
 
 So the adapter is written against an in-progress branch that upstream has not merged or tagged,
@@ -177,14 +179,31 @@ And if that branch is rebased, force-pushed or deleted once it lands, a pinned S
 fetchable and `pip install -e ".[aucam]"` fails — a red CI run whose cause is in another
 repository. `aucam` is not on PyPI, which is why the extra is a git requirement at all.
 
-**The adapter does not take AuCaM's engine.** AuCaM passes its shared `WorkflowEngine` to a block
-that asks for one; this block does not declare `flow`. `WorkflowEngine.__init__` captures the loop
-it is built on, and the executor builds its own through the only sanctioned constructor,
-`exec.backend.make_engine_bounded`, which also bounds Dragon's synchronous startup. There is no
-"use this engine instead" seam, and inventing one is how two allocations were spent on an engine
-that dispatched nothing. The cost of not taking it is that our tasks are invisible to AuCaM's
-per-task telemetry, so its task-level charging never applies — which is why spending travels in our
-own reports.
+**The campaign runs on AuCaM's engine** (CON-1). AuCaM creates one `WorkflowEngine` per campaign
+and passes it to a block that declares `flow`; this one does. The caller builds its manager over
+`impress_backends(spec)` — the `compute` and `local` routes (and `ai` for a locally hosted
+reasoner), built and bounded exactly as a standalone campaign's own are — so the engine carries
+every route our tasks are sent to, and the executor checks that at start. Our tasks then run
+inside AuCaM's block for this workflow: cancelling the workflow cancels them, and they are in
+AuCaM's telemetry and load. The engine is built on AuCaM's running loop, which is the loop the
+block runs on, so the hazard behind jobs 22328172 and 22328262 (an engine built on a throwaway
+loop) does not arise. The executor neither starts the engine's telemetry nor shuts it down; AuCaM
+owns both, and leaves backends it was given to the caller to shut down. Run standalone, with no
+`flow`, the executor builds its own engine as before. Spending still travels in our own reports
+until AsyncFlow puts a task's requested resources on its events (AuCaM gap X1).
+
+**Messages from AuCaM's controller reach `on_message`.** AuCaM's controller can send running
+workflows data with `PolicyResult.messages` — for IMPRESS-A, typically `("model", {...})` when a
+fine-tuned model is promoted. `workflow_config(…, on_message=fn)` / `make_impress_worker(…,
+on_message=fn)` takes the handler, called as `fn(manager, name, payload)`. A *sticky* message
+(sent to the workflow type) is also given to every campaign AuCaM launches later, in
+`context["messages"]`; the worker applies those before the campaign starts. Messages sent while
+it runs come through the bridge's tick (`_ReporterSink.messages()` → `Bridge._messages`),
+between the executor's mutating blocks, like `observe()`. The handler therefore may change
+campaign state but must not block — loading weights belongs in a task it starts — and one that
+raises costs a log line, not the run. Without a handler, messages are logged and dropped. What a
+message means to the campaign (which role or tool uses which model) is the handler's decision;
+the adapter only delivers it.
 
 **Liveness runs outward.** `control_liveness_timeout_s` cannot protect a campaign under an
 enclosing manager: the pump calls `observe()`, and `observe()` calls `touch()`, which refreshes the
@@ -192,10 +211,9 @@ very clock that bound reads. A campaign with a pump attached therefore cannot de
 by silence, and liveness has to come from the enclosing manager's own staleness bound. Recorded as
 finding 7 of [Observation](observation.md).
 
-**`wall_hours` is declared but never offered as a limit.** It is an input to AuCaM's proration, not
-a dimension it bills, and offering it as a limit would cancel a campaign for taking the time it
-said it would take. It *is* reported in `declared_spending`, at the offer's ceiling, because too
-small a figure makes AuCaM's proration exceed 100% and cancel a campaign that is behaving normally.
+**`wall_hours` is never offered as a spending limit.** AuCaM refuses it there; run time is bounded
+by `max_wall_time_s`, set to the offer's wall ceiling, so a campaign is not cancelled for taking
+the time it said it would take.
 
 ## What is not built
 

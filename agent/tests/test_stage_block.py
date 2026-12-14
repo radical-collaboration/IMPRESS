@@ -33,7 +33,13 @@ OBJS = [Objective(name="sc_rmsd", direction=Direction.MIN, max=3.0),
 REPORTS = {"mock_generate": {"ss_fraction", "designability"},
            "mock_design": {"seq_recovery", "diversity"},
            "mock_fold": {"iptm", "sc_rmsd", "ss_fraction"}}
+#: Recorded from the `Dispatcher` before it was deleted, three identical runs. **Never
+#: re-recorded**: it is the only remaining evidence about a component that no longer exists,
+#: and a golden file refreshed from the code it is meant to check is not a check.
 PARITY = Path(__file__).parent / "data" / "dispatcher_parity_campaign.json"
+#: The mock chain's DRAWS, which are a property of the seed rather than of either loop. Dated
+#: because it is re-recorded whenever the seed legitimately changes, with a before/after
+#: table - backlog 101 is the first such change (`_upstream` stopped hashing port names).
 
 
 @pytest.fixture(scope="module")
@@ -190,9 +196,26 @@ async def test_cancelling_a_stage_stops_queued_commands_and_accounts_for_every_n
 # Parity with the loop this replaced.
 # ---------------------------------------------------------------------------
 
+DRAWS = Path(__file__).parent / "data" / "mock_draws_2026-11-29.json"
+
+
 async def test_a_campaign_matches_the_dispatcher_it_replaced(reg, tmp_path):
     """Recorded from the `Dispatcher` before it was deleted (three identical runs), and replayed
-    here: the same stop reason, the same runs, and every node's verdict and metrics."""
+    here: the same stop reason, the same runs, and every node's verdict and metric NAMES.
+
+    **Split in two, deliberately** (backlog 101). The parity claim is about the loop: how many
+    cycles it ran, why it stopped, how many nodes it made, at which cycle, with which verdict,
+    carrying which measurements. None of that is a property of the mock's random seed. The
+    VALUES are, and when `_upstream` stopped hashing port names every one of them moved while
+    the skeleton above did not - cycles 2, stop reason, front 1, four nodes, same cycles, same
+    verdicts, same metric names, all identical.
+
+    So the dispatcher's own file stays byte-identical and keeps answering the question it was
+    recorded for, and the draws move to a dated file of their own. Refreshing the golden file
+    instead would have been the easy fix and would have quietly deleted the only evidence left
+    about a deleted component - and it would have hidden the fact that nothing structural moved
+    at all, which is the finding.
+    """
     s = CampaignSpec(
         campaign_id="t-loop-parity", goal="stabilize", objectives=OBJS,
         budget={"gpu_hours": 2.0, "cpu_hours": 12.0}, max_cycles=3,
@@ -204,4 +227,16 @@ async def test_a_campaign_matches_the_dispatcher_it_replaced(reg, tmp_path):
            "nodes": [[n.cycle, n.qc.verdict.value,
                       sorted([k, p.value] for k, p in n.properties.items())]
                      for n in res.tree.nodes.values()]}
-    assert got == json.loads(PARITY.read_text())
+    want = json.loads(PARITY.read_text())
+
+    def skeleton(d):
+        return {"cycles": d["cycles"], "stop_reason": d["stop_reason"], "front": d["front"],
+                "nodes": [[n[0], n[1], [m[0] for m in n[2]]] for n in d["nodes"]]}
+
+    assert skeleton(got) == skeleton(want), (
+        "the loop itself diverged from the dispatcher it replaced - cycles, stop reason, "
+        "front size, or a node's cycle, verdict or measurements")
+    assert got == json.loads(DRAWS.read_text()), (
+        "the mock chain's draws moved. That is legitimate only when the seed legitimately "
+        "changed; re-record this file with a before/after table saying what moved and why, "
+        "and never by running the code and pasting the answer")

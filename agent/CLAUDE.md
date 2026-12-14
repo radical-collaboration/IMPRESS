@@ -28,6 +28,18 @@ by nothing.
   `agent/` and they go silently untracked.
 - **The two pytest configurations stay separate.** `toolkits/*/tools/*/tests/` holds gate fixtures
   rather than collectible tests, so a merged `testpaths` would start trying to collect them.
+- **A laptop cannot price anything, and Delta's configuration is the reference.** Taken by the
+  user 2026-11-30 (`asteer` `plans/2026-11-30-hpc-only-determination.md`). Delta's configuration
+  — **its `OMP`/`MKL`/`OPENBLAS_NUM_THREADS=1` exports included** — is representative of the
+  eventual HPC execution and is to be treated that way, not edited around. A development laptop
+  has **no useful compute parity** with Delta's CPU cores, so a figure measured on one is not weak
+  evidence about Delta; it is evidence about a different machine. **This repo holds the
+  declarations that rule is about**: every `cost_model` and `resources` block under `toolkits/`,
+  and the `budget`/`spending_limit` of every spec under `campaigns/`. Before changing one, check
+  the tracker: eleven rows are marked `HPC ONLY`
+  (`asteer` `plans/BACKLOG.md#hpc-only`), scoped to the part of each that cannot be *decided*
+  here. Writing a refusal, a validator or a test against such a figure is still laptop work —
+  choosing the figure is not.
 
 **Read `README.md` first** for what IMPRESS-A is and how it fits together. This file covers what you need
 to *work on* it: commands, invariants that must not be broken, and behaviours that are easy to get wrong.
@@ -37,13 +49,23 @@ to *work on* it: commands, invariants that must not be broken, and behaviours th
 ```bash
 ./scripts/dev_setup.sh           # once: creates .venv and installs BOTH projects editable
 source .venv/bin/activate        # do NOT use system Python - see "Environment" below
+# ...BUT this .venv is Python 3.10 and `impress_a.core.artifacts` imports `datetime.UTC`, so the
+# suite fails AT COLLECTION under it. Use the sibling `asteer` project's 3.13 venv. What the
+# suite COSTS and what it leaves FAILING are properties of the shell you run it in, not of the
+# suite: read "Three suite floors" below before trusting any single number. The figure this file
+# used to carry here -- "927 collected, exit 0, ~13 min", 2026-11-24 -- is stale in both halves.
 
 ruff check src tests                                 # reports; never rewrites. Ceiling: ZERO
 
 # From the REPOSITORY ROOT, shared with IMPRESS (see "What is shared" above):
 #   tox -e lint     ruff over BOTH packages, each under its own table; must leave the tree clean
 #   tox -e docs     build the site and fail on a broken link or a missing nav target
-pytest tests -q                                      # the whole local tier, no allocation (~19s local, ~2min on a login node)
+pytest tests -q                                      # the whole local tier, no allocation
+pytest tests -q -m "not slow"                        # ...without group K's five real-MD tests
+pytest tests -q -m slow                              # ...ONLY those five. 10 m 38 s on a laptop
+#   with AmberTools; skipped for free without $AMBERHOME. They are deliberately NOT deselected
+#   by default (backlog 107): they are the only end-to-end check of the MD pipeline, and they
+#   are 10 of the suite's 73 minutes, so the mark is not what makes it slow.
 pytest tests/test_validation.py -q                   # one file
 pytest tests -q -k interlock                         # by name
 pytest tests/test_campaign.py::test_lying_tool_is_caught_by_qc -q
@@ -61,6 +83,18 @@ impress-a validate-tasks campaigns/<spec>.yaml       # run each Task once and ch
 #   hardware. Exits non-zero if any Task fails an INTEGRITY row; an acceptance row that falls
 #   short does not fail it (a weak design is not a broken Task). This is what justifies
 #   `impress-a trust --assert`, whose --reason cites the job id.
+impress-a trust --assert campaigns/<spec>.yaml --replicas 1 --replicas 4 --reason "..."
+#   Grants trust before a run, so no allocation is spent re-earning it on a proven Toolkit.
+#   Asserts EVERY shape the Planner can compose, not just the declared chain: a Planner may
+#   be handed a subset for one call, and that is a different graph with a different
+#   signature. The 2026-11-28 smoke found one - arms B and C dropped `rfd3_design` for a
+#   cycle and ran `11724f84f2ae9ad3` untrusted, with 6% of margin under the scrutiny cap
+#   (backlog 95). A sub-chain's recorded reason says so: `validate-tasks` runs the whole
+#   chain, not its subsets.
+impress-a compare <run-dir>...                       # the four-arm comparison, scored
+#   Takes either the job directory or the campaign directory inside it, because
+#   `delta_gpu_run.sh` splits a run across the two - manifest and sacct above, provenance
+#   below (backlog 99). Exits non-zero when the comparison must not be published.
 #   On Delta: sbatch --partition=gpuA40x4-interactive --time=00:40:00 \
 #                    scripts/delta_validate_tasks.sh campaigns/<spec>.yaml
 impress-a mock-lab                                   # the mock chain across a knob grid, with
@@ -76,6 +110,72 @@ impress-a run campaigns/mock-stabilize.yaml --model D
 ```
 
 Without the editable install, prefix with `PYTHONPATH=src` and use `python -m impress_a`.
+
+### Three suite floors, and the shell is what selects between them
+
+**A count with no shell beside it is not a floor.** Group K is gated on `$AMBERHOME/bin/tleap`,
+and `AMBERHOME` is set by `delta_env_setup.sh` on Delta **and by the developer's own profile on a
+laptop** — so there are three conditions, not the two the Delta note used to imply, and the
+laptop is *not* the no-AmberTools one. Every figure below is measured, with the commit and the
+date:
+
+| shell | AmberTools | result | when |
+|---|---|---|---|
+| laptop, `asteer`'s `.venv` (3.13.9) | **22.0** (`$AMBERHOME` from the user's profile) | `-m "not slow"`: ~~3 failed, 981 passed, 13 skipped, 2 m 24 s~~ → **3 failed, 1005 passed, 13 skipped**, **2 m 43 s** · plain `pytest tests -q`: **3 failed, 986 passed**, 12 m 54 s · `-m slow`: **5 passed**, 10 m 38 s | 981 at `a1f3659`, 2026-12-01 (backlog 113); **1005 at `c38ef3b`, 2026-12-02** — backlog 123 added 24 tests and 981 + 24 = 1005 · **was 9 failed and 1 h 02 m 21 s until one `await`**: six failures and **3597.34 s** of that hour were a submission crashing before the engine existed, and the hour itself was one campaign's 3600 s `Idle` sleep waited out in full |
+| Delta login node | none; group K **skips** | **955 passed, 5 failed, 16 skipped**, ~2 m 35 s | 2026-11-29, `86c7301` |
+| Delta compute node, `delta_env_setup.sh` **sourced** | **26** | ~~955 passed, 11 failed, 10 skipped, 10 m 48 s~~ → `-m "not slow"`: **4 failed, 1024 passed, 10 skipped, 5 deselected**, **127.87 s** · `-m slow`: **1 failed, 4 passed**, 11 m 53 s | ~~job `24782240`~~ → **job `24988747`, 2026-12-04, at `45dc92c` — the commit this checkout is on**. The same four names and 1022 passed in jobs `24876750` (1 m 57 s) and `24878260` (2 m 03 s), both 2026-12-02 at `c38ef3b`; the 1024 is those plus two tests added since |
+
+**Run it on a compute node, not a login node.** At load 47–62 the same suite reached 46% in over
+40 minutes. `sbatch -A <project>-delta-gpu --partition=gpuA40x4-interactive --time=01:00:00`, and
+put `--output` on `/work/nvme`: a job's `/tmp` is node-local and its log dies with the allocation.
+
+**Treat the failing NAMES as the floor, never the totals** — the names differ by shell, which is
+the whole point of the table. **On a sourced compute node the list is exactly four**, read off `24988747`'s own summary
+(`asd-runs/e6_run_24988747.log:364-367`) and unchanged across the three jobs above:
+`test_full_chain` and `test_three_campaigns` assert no-GPU-no-Dragon and a `dragon` module is
+resident from an earlier test in the same session;
+`test_real_toolkits::test_every_real_adapter_recovers_its_inputs_by_port`; and
+`test_tier1_loop::test_the_real_agent_renders_before_it_refuses_so_the_message_is_useful`.
+
+**That fourth one is attributed, by running it both ways rather than by reasoning about it**
+(2026-12-05, `dt-login01`, this HEAD): with `FOUNDRY_SIF_PATH` set it **fails in 2.42 s**, with
+`env -u FOUNDRY_SIF_PATH` it **passes in 0.84 s**. The agent still raises `SteeringRefused` — what
+moves is *which* refusal, and the Tier-1-unimplemented message it gives when the SIF is present
+does not contain the string the test asserts. **The variable comes from the account's `~/.bashrc`,
+not from `delta_env_setup.sh`, which never mentions it** — so this is `asteer` backlog 153's class, an inherited
+profile value deciding a result, and it fails for the shell rather than for the code.
+
+Only with the Delta environment sourced: five read the ambient
+`OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS` that `delta_env_setup.sh:170-172` pins
+to 1 — **non-hermetic, not regressions**, and the suite therefore failed for following this file's
+own first instruction. **`tests/conftest.py` clears those keys** (backlog 105), so the
+**four in `test_placement`** are fixed: that file is **15 passed from a clean shell and 15 with
+the three exported**, the same 15. The fifth, in `test_remote_session`, **is not attributable on a
+laptop**, where that file fails the same 3 tests either way (backlog 113) — so ~~a sourced Delta
+run should now read **7 failed, not 11**, or 6 if the fifth was a cap. That is the prediction which
+confirms it.~~ **THE PREDICTION RAN 2026-12-02 AND IT READS 4** (job `24876750`, repeated in
+`24878260` and `24988747`), which is better than the 7 it predicted, and
+`test_remote_session`'s fifth cap-suspect **does not fail at all** — so it was **not** a thread
+cap, and that half of backlog 105 is answered. And
+`test_md_params::test_parameterising_alr_reproduces_the_committed_artifact`, which is a real
+AmberTools-26 difference (backlog 106) and **passes under AT22 on the laptop**, which is how that
+was established.
+
+**The laptop had six failures of its own and they are gone, from one `await`** (backlog
+113). `test_http_adapter` ×2, `test_remote_session` ×3 and
+`test_campaign::test_control_plane_drives_runs_by_id` all came from `CampaignExecutor.submit` not
+awaiting `_started` — the readiness event backlog **89** added for exactly this and wired into
+`submit_stage` alone, so an `ExperimentIntent` over the control plane still met
+`dispatcher is None`. **89's note that the concurrent backend starts too fast to reach that
+window is false on a loaded machine**: these three hit it every run at `workers: 3`.
+
+**What is still open on the laptop** is the stall:
+`test_campaign.py::test_a_truncated_chain_does_not_count_toward_stagnation` once sat 51 minutes on
+50 s of CPU in `ep_poll` with 16 of 18 threads in `futex_do_wait`, while passing in another run of
+the same commit. It has **not** recurred in the four runs since the fix, and four clean runs do
+not retire a non-deterministic symptom. **The process catches `SIGTERM` and ignores it**, so
+`timeout` reports 124 while the run carries on: use `timeout -s KILL`, and read the dot count
+rather than the exit code.
 
 ### Environment
 
@@ -256,8 +356,14 @@ with GPUs 2-3 idle, one telemetry block span per Stage, Dragon up in 4.5 s and d
 lineages produced different metrics, so the independence invariant has now been exercised — at 2,
 not at the declared width of 4. Both nodes failed acceptance gates only, so the front was empty.
 
-Still untested: width 4; a cancel reaching a command already running under Dragon; Dragon's own
-task timeout; a locally hosted reasoner (the `local-dragon` profile names no model yet). And no
+**Width 4 has since run, on four arms at once.** Job array `24732075` (2026-11-28) put four
+lineages on four distinct devices, evenly, in every cycle of every arm - the independence
+invariant at the declared width, which is what backlog A10 was short of. Both backends were
+checked: Dragon is handed `Policy(gpu_affinity=[0..3])` with no `CUDA_VISIBLE_DEVICES` in the
+template env, and the concurrent backend is handed the variable.
+
+Still untested: a cancel reaching a command already running under Dragon; Dragon's own task
+timeout; a locally hosted reasoner (the `local-dragon` profile names no model yet). And no
 measurement has ever superseded a prediction, so the calibration machinery is untested against
 reality.
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -42,9 +43,9 @@ from ..core.decision import (
     RequestHuman,
     ValidationFailure,
 )
-from ..core.pareto import Objective, pareto_front
+from ..core.pareto import Objective, feasible, pareto_front
 from ..core.provenance import ProvenanceLog
-from ..core.qc import QCVerdict
+from ..core.qc import GateOutcome, GateResult, QCVerdict
 from ..core.results import RunOutcome, RunState, RunStatus
 from ..core.session import CampaignStopped, SubmissionRejected
 from ..core.spec import (
@@ -59,12 +60,101 @@ from ..core.spec import (
 from ..core.tree import CampaignTree, DesignNode, NodeStatus
 from ..exec.dispatch import ExecutionResults
 from ..exec.ledger import JobLedger
-from ..exec.resources import thread_share
+from ..exec.resources import thread_share, warn_if_the_environment_displaced_the_share
 from ..exec.stage import StageExecutor, command_slots
 from ..exec.task_ledger import TaskLedger
+from ..tools.gates import acceptance_bars_not_run
 from ..tools.registry import Registry
 from ..tools.view import view_of
 from .reviewer import StageReviewer
+
+#: Failures that are CONSEQUENCES of another task's failure rather than causes of their own.
+#: asyncflow fails a dependent task with one of these as soon as its upstream raises, so a
+#: four-stage graph whose second stage raises reports two failures and only one of them says
+#: anything. Named rather than inferred, because "the first entry in `failures`" is the right
+#: answer only while the dict happens to be in topological order.
+CONSEQUENTIAL_FAILURES = ("DependencyFailureError",)
+
+
+def one_line(text: Any, limit: int = 400) -> str:
+    """A failure message as one bounded line, for a record rather than a log.
+
+    Module scope since 2026-12-07 (backlog 163) because `_absorb` needs the same treatment
+    for the same reason `why_run_failed` does, and a second copy of a truncation rule is a
+    second place for the bound to drift. A raised task's message can carry a whole traceback;
+    `provenance/results.jsonl` is a record of what happened, and one row per design node is
+    what every analysis of this project reads.
+    """
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
+
+
+def why_run_failed(graph: Any, results: ExecutionResults) -> str:
+    """One line naming the task, the tool and the reason a run counted as failed.
+
+    **Written because the abort message named none of them.** `CampaignAborted: 3 consecutive
+    all-failed runs` was the whole diagnosis a campaign offered, and a downstream report ran it
+    through a regex and printed it verbatim. The information was never missing — `_record_evidence`
+    has `results` in hand and `results.failures` already carries `"{type}: {message}"` per task —
+    it simply was not carried the last four lines to where anyone reads it.
+
+    Three things this says that the old message did not:
+
+    * **Which task and which tool.** `failures` is keyed by node id; the node knows its tool.
+    * **The cause rather than its consequences.** A dependent task is failed by asyncflow the
+      moment its upstream raises, so the first failing task is the one worth naming and the
+      `DependencyFailureError` entries beside it are noise.
+    * **The integrity-gate case, which has no exception at all.** A run counts as failed when any
+      task raised *or* any integrity gate failed (`_record_evidence`), and in the second case
+      `failures` is empty — so a campaign aborting on `has_secondary_structure` used to report a
+      count and nothing else. That is the shape of this project's own `hopeless` lab arm.
+
+    "all-failed" also had to go: the measured case that prompted this had **2 of 4 tasks succeed**
+    in every one of its runs. The rule is "any failure", not "every task", and a message that
+    overstates what failed sends a reader looking at the wrong stage.
+
+    The reason is collapsed to one line and truncated: a task's own message may be multi-line, and
+    `analysis/mock_lab.py`'s `ABORT_RE` matches per line, so a newline here would silently throw
+    away everything after it in the one report that reads this string.
+    """
+    def _tool(tid: str) -> str:
+        return getattr(getattr(graph, "nodes", {}).get(tid, None), "tool", "?")
+
+    causes = {tid: msg for tid, msg in results.failures.items()
+              if not str(msg).startswith(CONSEQUENTIAL_FAILURES)}
+    chosen = causes or results.failures
+    if chosen:
+        tid, msg = next(iter(chosen.items()))
+        tail = ("" if causes else " (every failure was a dependency failure, so the cause is "
+                                 "upstream of this run)")
+        return f"first failing task {tid} ({_tool(tid)}): {one_line(msg)}{tail}"
+
+    for tid, res in results.per_task.items():
+        failed = [g for g in res.qc.failed() if g.get("role") == "integrity"]
+        if failed:
+            g = failed[0]
+            return (f"no task raised; integrity gate failed on {tid} ({_tool(tid)}): "
+                    f"{g.get('gate')} observed={g.get('observed')!r} "
+                    f"threshold={g.get('threshold')!r} {one_line(g.get('detail') or '')}")
+
+    return ("no task failure and no failed integrity gate were recorded, which should be "
+            "unreachable: _record_evidence counts a run as failed on one or the other")
+
+
+class ToolVocabularyRefused(RuntimeError):
+    """The campaign cannot reach its goal with the tools it can see, so it never starts.
+
+    **Both shapes of this were measured, and both reported success.** With
+    `Registry.search_paths()` returning `[]`, the downstream ASD prototype ran to
+    `exit=goals_satisfied`, published a model and promoted it on a corpus of `score: 0.0,
+    best: {}` rows; the only signal anywhere was `planned nothing at cycle 0` at INFO, and
+    every workflow still exited `rc=0`. A campaign naming a stage no toolkit provides fared no
+    better: three cycles, then `CampaignAborted`, naming neither the stage nor the tool.
+
+    Raised from `start()` **before the engine is constructed**, which is the whole point.
+    Discovering this at cycle 0 costs a Dragon runtime and a worker pool; discovering it at
+    cycle 3 costs an allocation. Nothing is published, because nothing ran.
+    """
 
 
 class CampaignAborted(RuntimeError):
@@ -90,6 +180,25 @@ class CampaignSpec:
     # `objectives`, because `Objective` declares a metric target and says nothing about how
     # many designs satisfying it are wanted; the count is a property of the Goal.
     target_front: int = 0
+    # Whether reaching `target_front` ENDS the campaign. True is the historical behaviour and
+    # the right one for a campaign whose question is "can this be done at all".
+    #
+    # **False is what a RATE measurement needs** (backlog 94). The four-arm endpoint is
+    # distinct T2 designs per billed node-hour over a common window, and the arms spec states
+    # the requirement in its own comment: "What must end an arm is the ALLOCATION, because an
+    # arm that stops early has had a different draw budget from one that did not." In the
+    # 2026-11-28 smoke it did not hold - arm A stopped at 3 cycles and arm D at 5, both on
+    # "every spec objective satisfied", both far inside a one-hour wall, and 32% of the
+    # authorised GPU-h went unspent. The denominator of a rate then varies by an amount that
+    # is itself an arm effect.
+    #
+    # This is NOT `stagnation_limit > max_cycles` widening a bar, which backlog G1 forbids.
+    # Satisfaction is still COMPUTED every cycle and still recorded: `RolesDriver._respecify`
+    # writes a `spec_satisfied` transition the first time each objective's rule holds. What
+    # changes is that the finding stops being a stop - the cycle at which an arm first
+    # believed itself done becomes a DEPENDENT VARIABLE, which is the treatment `_stagnant`
+    # already gets in the same spec file.
+    stop_on_satisfaction: bool = True
     # `real` | `mock` | `any`. Gate 6 (backlog E1): refuses a graph whose tools come from the
     # wrong side. `sites/*.yaml` has carried this switch, read by no code, since before the
     # mock-chain-on-a-GPU run it would have prevented; it lives here because `cli.load_spec`
@@ -170,6 +279,16 @@ class CampaignSpec:
     # the SCIENTIFIC QUESTION rather than the search strategy. Merged beneath whatever
     # a policy asks for, so a policy never has to know a tool's parameter names.
     params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Ordering-only dependencies: tool id -> the tool ids it must run after, with no typed
+    # port between them. A campaign-level declaration because it is a fact about THIS
+    # chain -- which stages exist and what they measure -- rather than about the tool, and a
+    # tool spec naming other toolkits' tool ids would couple them.
+    #
+    # Model C's client is what it exists for: `affdelta_score` featurises on ten metrics
+    # produced by six different stages, and a `TaskRequest` reaches only the tasks wired
+    # directly to it. Without this it saw one stage's metrics and refused the other nine
+    # columns by name.
+    after: dict[str, list[str]] = field(default_factory=dict)
     replicas: int = 0         # cap on lineages per experiment; 0 = policy decides
 
 
@@ -223,10 +342,27 @@ class RunRecord:
 log = logging.getLogger(__name__)
 
 
+async def engine_routes(spec: CampaignSpec) -> list[Any]:
+    """The backends this campaign's engine is built over, for a caller that owns the engine.
+
+    `[compute, local]`, plus `ai` when the reasoner is a locally hosted model - the same
+    routes, built the same bounded way, as `CampaignExecutor.start` uses for its own engine.
+    """
+    from ..exec.backend import make_ai_backend, make_routes_bounded
+    ai = await make_ai_backend(spec.inference) if spec.inference else None
+    return await make_routes_bounded(spec.backend, spec.backend_config,
+                                     spec.backend_startup_timeout_s,
+                                     spec.backend_startup_heartbeat_s, ai=ai)
+
+
 class CampaignExecutor:
     def __init__(self, spec: CampaignSpec, policy: Any = None,
-                 registry: Registry | None = None):
+                 registry: Registry | None = None, flow: Any = None):
         self.spec, self.policy = spec, policy
+        #: An engine somebody else built and owns - AuCaM's, when this campaign runs as one of
+        #: its workflows (CON-1). `start()` then uses it instead of building one, and neither
+        #: starts its telemetry nor shuts it down: those are the owner's.
+        self._injected_flow = flow
         self.reg = registry or Registry().load()
         self.tree = CampaignTree()
         self.budget = BudgetLedger(limits=dict(spec.budget))
@@ -300,6 +436,15 @@ class CampaignExecutor:
         self.cpu_share: int | None = None
         #: The execution loop: each admitted graph runs as one block on `flow`.
         self.dispatcher: StageExecutor | None = None
+        #: Set once `start` has built the dispatcher, so work arriving over the control
+        #: plane waits for an engine instead of meeting `dispatcher is None`.
+        #:
+        #: `serve` publishes `control_plane.url` BEFORE `mgr.run()`, and that file is the
+        #: sidecar's go signal -- so a submission can arrive while the engine is still
+        #: coming up. Under the concurrent backend that window is too small to hit, which
+        #: is why thirteen passing tests never saw it; under Dragon it is seconds, and job
+        #: 24728691 landed in it 3 s before `campaign_started`.
+        self._started: asyncio.Event = asyncio.Event()
         self.last_rejection: ValidationFailure | None = None
         self._runs: dict[str, RunRecord] = {}
         self._inflight: dict[str, RunRecord] = {}
@@ -544,6 +689,11 @@ class CampaignExecutor:
         gets parity of evidence with the policy without disturbing its cursor."""
         self.touch()
         live = self.tree.live()
+        # `front` is the non-dominated subset of `viable`, so this is the step `pareto_front`
+        # takes internally, hoisted out and reported. The campaign's notion of GOOD ENOUGH,
+        # separated from its notion of BEST - which satisfaction needs and the front cannot
+        # give it, because front membership moves when a better design arrives.
+        viable = feasible(live, self.spec.objectives)
         front = pareto_front(live, self.spec.objectives)
         allnodes = list(self.tree)
         stats = PopulationStats(
@@ -558,7 +708,8 @@ class CampaignExecutor:
         cursor = self._cursor if since is None else max(0, min(since, len(self._absorbed)))
         return CampaignObservation(
             campaign_id=self.spec.campaign_id, cycle=self.cycle, goal=self.spec.goal,
-            objectives=self.spec.objectives, pareto_front=front, population=stats,
+            objectives=self.spec.objectives, pareto_front=front, feasible=viable,
+            population=stats,
             recent=[self.tree.get(nid) for nid in self._absorbed[cursor:]],
             seq=len(self._absorbed),
             # The NARROWED ids, not the registry's. These go straight into model B's prompt
@@ -569,6 +720,7 @@ class CampaignExecutor:
             budget=self.budget,
             toolkit=self._toolkit, stages=list(self.spec.stages), spec=self.spec_state,
             target_front=self.spec.target_front,
+            stop_on_satisfaction=self.spec.stop_on_satisfaction,
             max_cycles=self.spec.max_cycles, max_attempts=self.spec.max_attempts,
             replicas=self.spec.replicas,
             orphan_tasks=self._orphan_tasks(),
@@ -590,6 +742,26 @@ class CampaignExecutor:
             qc = results.qc_for(task_ids)
             if scrutiny.mark_suspect and qc.verdict is not QCVerdict.FAIL:
                 qc.mark_suspect("provisional composition pattern - not yet trusted")
+            # A gate whose metric was never produced does not FAIL - it does not exist, so
+            # a lineage that skipped stages scored `pass` on bars nothing had judged
+            # (backlog 108). Recorded as `NOT_RUN`, which `add` carries without touching the
+            # verdict or `integrity_ok`, so the trust ledger counts exactly what it did
+            # before; the verdict moves through `mark_suspect`, which is rankable and
+            # flagged. `analysis.tiers` already scores this lineage tier 0 - this is the
+            # half of the system that disagreed with it.
+            metrics = results.metrics_for(task_ids)
+            unjudged = self._acceptance_bars_not_run(
+                {graph.nodes[t].tool for t in task_ids}, metrics)
+            for tool, bars in sorted(unjudged.items()):
+                for m in bars:
+                    qc.add(GateResult(gate=f"metric_in_range[{m}]",
+                                      outcome=GateOutcome.NOT_RUN, role="acceptance",
+                                      observed=None, detail=f"{tool} not in this lineage"))
+            if unjudged:
+                qc.mark_suspect(
+                    "declared stages not in this lineage: "
+                    + ", ".join(f"{t} ({', '.join(bars)} never judged)"
+                                for t, bars in sorted(unjudged.items())))
             node.qc = qc
             # `DesignNode.artifacts` has existed since the first prototype and was
             # never populated, so there was no way to get from a node on the Pareto
@@ -602,13 +774,22 @@ class CampaignExecutor:
             # where it came from: `outranks` compares authority, so a later assay can
             # supersede an ML prediction only if the prediction says it is one.
             reporters = results.reporters_for(task_ids)
-            for k, v in results.metrics_for(task_ids).items():
+            for k, v in metrics.items():
                 tool = reporters.get(k, "")
                 node.properties[k] = Property(
                     name=k, value=v,
                     source=PropertySource(name=tool or "unknown",
                                           authority=self._authority_of(tool)))
-            if any(t in results.failures for t in task_ids):
+            # Named rather than tested inline, because the row below has to report the same
+            # set. The verdict `qc_for` stamped for these is FAIL with NO gate behind it, and
+            # under the 2026-12-07 decision (backlog 163) that is CORRECT and stays: the
+            # verdict is a claim about the RECORD - this lineage is incomplete and unrankable -
+            # and `status` is what gates it out of `tree.live()`. What was wrong is that the
+            # row said neither, so a lineage whose task RAISED was indistinguishable here from
+            # one judged and rejected by nothing. It cost two allocations to read.
+            failed_tasks = {t: one_line(results.failures[t])
+                            for t in task_ids if t in results.failures}
+            if failed_tasks:
                 node.status = NodeStatus.FAILED
             self.tree.add(node)
             self._absorbed.append(node.id)
@@ -616,7 +797,18 @@ class CampaignExecutor:
             self._log("results", {"node": node.id, "cycle": turn,
                                   "run": decision_id, "lineage": lineage,
                                   "qc": qc.verdict.value, "failed_gates": qc.failed(),
-                                  "metrics": results.metrics_for(task_ids)})
+                                  # The two fields that say "did the run complete", beside the
+                                  # one that says "was it judged". `status` unconditionally, so
+                                  # `live` and `failed` are both readable without inferring
+                                  # either from the absence of the other.
+                                  "status": node.status.value,
+                                  **({"failed_tasks": failed_tasks} if failed_tasks else {}),
+                                  # `failed()` reports FAIL rows only, and a bar that never
+                                  # ran is not one. Written here because this file is the
+                                  # evidence channel for how often the declared chain and
+                                  # the composed one disagree, which is 114's measurement.
+                                  **({"not_run": unjudged} if unjudged else {}),
+                                  "metrics": metrics})
         return made
 
     def _note_progress(self, rec: RunRecord) -> bool:
@@ -825,6 +1017,28 @@ class CampaignExecutor:
             return []
         return sorted(wanted - self._producible_metrics(graph))
 
+    def _acceptance_bars_not_run(self, ran: set[str],
+                                 measured: dict[str, float]) -> dict[str, list[str]]:
+        """Bars the DECLARED chain carries that this lineage never faced. Backlog 108.
+
+        The third question in this group, and the one nothing asked: `_could_reach_the_front`
+        and `_objectives_without_a_producer` both read objectives, which prune and rank. An
+        acceptance GATE is neither - it is a bar a tool holds its own output to, declared in
+        that tool's spec and evaluated only by that tool's agent. A stage that never ran
+        therefore judges nothing, and its bars are not failed but absent.
+
+        The baseline is `self.spec.stages`, the campaign's declared chain, which is the same
+        baseline `_declared_stages_not_planned` compares a Stage against. No declared chain,
+        no claim: a campaign that declared none asked for no particular sequence, and
+        inferring one from whatever ran is how a diagnostic starts inventing its own
+        evidence. That the declared chain is the only baseline either check has, while three
+        objects carry a chain and the one a Specifier revises carries none, is backlog 114 -
+        deferred, and this method is its evidence rather than its answer.
+        """
+        if not (absent := [t for t in self.spec.stages if t not in ran]):
+            return {}
+        return acceptance_bars_not_run([self.reg.get(t) for t in absent], measured)
+
     def _apply_campaign_defaults(self, intent: ExperimentIntent) -> ExperimentIntent:
         """Fill in what the campaign declares and the policy did not ask about.
 
@@ -903,6 +1117,11 @@ class CampaignExecutor:
         self.touch()
         if self._halt.is_set():
             raise CampaignStopped(self._stop_reason or "campaign has ended")
+        # Before `_await_resume`, because an engine that does not exist yet is a different
+        # thing from one that is paused, and the caller should wait for it rather than be
+        # refused. `start` runs concurrently on this loop and sets the event, so this is a
+        # handoff and not a deadlock.
+        await self._started.wait()
         await self._await_resume()
         self._apply_cancels(stage)
         self._apply_campaign_params(stage)
@@ -970,6 +1189,25 @@ class CampaignExecutor:
                                  "attempt": stage.attempt, "graph": graph.id,
                                  "rejected": failure.model_dump()})
             return None, failure
+        # ITEM 42. Recorded and said out loud, NOT refused -- and the refusal was written
+        # first, then measured, then withdrawn. See `_declared_stages_not_planned`.
+        if dropped := self._declared_stages_not_planned(stage):
+            # DISTINCT tools, which is not what the first version counted: `stage.tools` has
+            # one entry per TASK, so two lineages over three tools reported "plans 6 of the 4
+            # stages" -- a message that reads as a different defect than the one it describes.
+            planned = sorted(set(stage.tools))
+            self._log("stages", {
+                "event": "stages_not_planned", "stage": stage.id, "attempt": stage.attempt,
+                "graph": graph.id,
+                "detail": {"declared": list(self.spec.stages), "planned": planned,
+                           "not_planned": dropped}})
+            log.warning(
+                "stage %s plans %d of the %d stages campaign %s declares; NOT PLANNED: %s. "
+                "A planner selecting by output type is expected to choose a sub-chain -- but "
+                "a mistyped stage id looks identical, so check that every one of these "
+                "produces no metric any objective names",
+                stage.id, len(planned), len(self.spec.stages), self.spec.campaign_id,
+                dropped)
         # Coverage is checked against the APPLIED Spec, never the Stage's claim about what is
         # open: not trusting that claim is the Reviewer's purpose.
         failure = await self.reviewer.review(stage, graph, self.spec_state)
@@ -979,6 +1217,39 @@ class CampaignExecutor:
                                  "rejected": failure.model_dump()})
             return None, failure
         return await self._admit_graph(graph, run_label, stage=stage, reviewed=True)
+
+    def _declared_stages_not_planned(self, stage: Stage) -> list[str]:
+        """Stages this campaign declared that this Stage does not plan. Item 42.
+
+        **Measured where it happens, because the first guess was wrong.** With two objectives
+        removed from a nine-stage campaign, the PLANNER emitted a Stage naming 2 of the 9
+        declared tools and the composer built exactly those 2 -- so the composer is faithful,
+        and `spec.stages` is the only surviving record of what the campaign asked for. Hence
+        the comparison is against the Stage's own tool list.
+
+        **This warns and records; it does not refuse, and the refusal was written first.**
+        Under the explicit policy it looked safe: `ThresholdPlanner` prunes strictly by which
+        objectives are open, so a declared stage no objective reaches reads like a campaign
+        file contradicting itself. Running the suite with that refusal in place broke five
+        tests in `tests/test_planner.py`, and one of them is named
+        `test_the_chain_is_the_subset_the_objectives_need` -- *"Selection by output type, not
+        by position in a declared list. `mock_score` is the only producer of `ddg`/
+        `clashscore`; with neither declared, nothing in the chain needs it and planning it
+        would be work nobody asked for."* The stage list is a **vocabulary**, not a manifest,
+        and that was decided here before this check existed. A refusal would have been this
+        package changing its own documented behaviour to fix a diagnostic gap.
+
+        So what is wrong is only the silence, which is what item 42 said: *"An objective-driven
+        planner choosing a sub-chain is correct behaviour. Being unable to tell that from a
+        typo in `stages:` is not."* A nine-stage campaign could submit two tasks, report
+        `2/2 tasks ok`, `qc=pass` and `every spec objective satisfied`, and mention the other
+        seven nowhere. Now it says so, and `stages.jsonl` carries it -- which a log line
+        during an allocation does not.
+        """
+        if not self.spec.stages:
+            return []
+        planned = set(stage.tools)
+        return [s for s in self.spec.stages if s not in planned]
 
     def _apply_cancels(self, stage: Stage) -> None:
         """Cancel the pending tasks this Stage names, and record what could not be reclaimed.
@@ -1045,7 +1316,23 @@ class CampaignExecutor:
         self.jobs.record(job_id=run_label, status="submitted", graph=rec.graph.id,
                          signature=rec.signature, cycle=self.cycle,
                          estimate=self.validator.estimate(rec.graph))
-        rec.handle = self.dispatcher.submit(rec.graph, run_id=run_label)
+        # ATOMIC with the bookkeeping above. `handle` defaults to None and `pump` builds
+        # its wait set as `rec.handle.gather` over every record in `_inflight`, so a record
+        # booked here and never given a handle is a latent crash in the pump - which is
+        # exactly what job 24728691 hit. Rolled back rather than guarded at the pump,
+        # because a pump that skipped handle-less records would wait forever on work that
+        # was never submitted: a silent hang in place of a loud failure.
+        try:
+            rec.handle = self.dispatcher.submit(rec.graph, run_id=run_label)
+        except BaseException:
+            self._inflight.pop(run_label, None)
+            self._runs.pop(run_label, None)
+            waiter = self._waiters.pop(run_label, None)
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+            self.jobs.record(job_id=run_label, status="failed",
+                             error="submission to the execution backend failed")
+            raise
         log.info("submitted %s: %s (trusted=%s, estimate=%s)", run_label,
                  {tid: n.tool for tid, n in rec.graph.nodes.items()},
                  rec.scrutiny.trusted, self.validator.estimate(rec.graph))
@@ -1056,6 +1343,13 @@ class CampaignExecutor:
         self.touch()
         if self._halt.is_set():
             raise CampaignStopped(self._stop_reason or "campaign has ended")
+        # For the reason `submit_stage` gives, and backlog 89 found on hardware: an engine
+        # that does not exist yet is a different thing from one that is paused. 89 added
+        # `_started` for exactly this and wired it into the Stage path only, so the intent
+        # path kept meeting `dispatcher is None` at `_dispatch` - which is three of the nine
+        # laptop failures on backlog 113, and 89's reading that the concurrent backend starts
+        # too fast to reach the window is simply not true on a loaded machine.
+        await self._started.wait()
         await self._await_resume()
         if self.spec.max_runs and self.run_seq >= self.spec.max_runs:
             self.request_stop(f"max_runs={self.spec.max_runs} reached")
@@ -1293,13 +1587,27 @@ class CampaignExecutor:
             if self._failed_runs >= self.spec.max_failed_cycles:
                 self._resolve(run_id, outcome)
                 raise CampaignAborted(
-                    f"{self._failed_runs} consecutive all-failed runs")
+                    f"{self._failed_runs} consecutive failed runs "
+                    f"(max_failed_cycles={self.spec.max_failed_cycles}); "
+                    f"{why_run_failed(rec.graph, results)}")
         else:
             self._failed_runs = 0
 
         self._resolve(run_id, outcome)
 
-        if self._note_progress(rec):
+        stalled = self._note_progress(rec)
+        # The dependent variable, written where it is computed. `analysis/compare_arms` has
+        # read `stagnation_trace` off `transitions` rows carrying an int `stagnant` since it
+        # was written, and nothing ever wrote one - so the trace was empty in all four arms of
+        # the 2026-11-28 smoke, in a spec whose own comment says `_stagnant` is "recorded per
+        # cycle as a DEPENDENT VARIABLE". A reader exists; this is its writer. One row per
+        # reaped run, after the counters have been updated by this run rather than before.
+        self._log("transitions", {
+            "event": "progress", "cycle": rec.turn, "run": run_id,
+            "stagnant": self._stagnant, "unproductive": self._unproductive,
+            "front": len(self._last_front_ids),
+            "could_reach_the_front": rec.could_reach_the_front})
+        if stalled:
             self.request_stop(
                 f"stagnation: front unchanged over {self._stagnant} informed attempts")
         elif (self.spec.max_unproductive_runs
@@ -1326,9 +1634,22 @@ class CampaignExecutor:
         Both cost figures are written. The ratio is what closes backlog G8, and above 1.0 it
         says a declared figure has fallen below measurement - at which point gate 5 starts
         refusing work that would in fact fit.
+
+        `metric_units` travels WITH the values, every line, rather than being looked up in the
+        toolkit afterwards. A corpus outlives the checkout that produced it, and a reader who
+        has to go and find the spec to learn that `affinity_pred_value` is `log10(IC50/1uM)`
+        and not a kcal/mol dG is a reader who will guess. Only the units for metrics this task
+        actually reported, so the line says what it holds rather than what the tool could hold.
         """
         for task in outcome.tasks:
             usage = task.usage or {}
+            try:
+                declared_units = self.reg.get(task.tool).metric_units
+            except KeyError:
+                # A tool that has since left the registry. The measurement is still the record;
+                # only its gloss is missing.
+                declared_units = {}
+            units = {m: declared_units[m] for m in task.metrics if m in declared_units}
             self._log("tasks", {
                 "run": outcome.run_id, "graph": rec.graph.id, "cycle": rec.turn,
                 "stage": getattr(rec.stage, "id", ""), "task": task.task_id,
@@ -1337,6 +1658,9 @@ class CampaignExecutor:
                 "seed": rec.graph.nodes[task.task_id].seed
                 if task.task_id in rec.graph.nodes else None,
                 "metrics": task.metrics,
+                # What those numbers mean, in the spec's own words. Absent keys are metrics
+                # whose unit nobody has declared - which is a gap, not a dimensionless value.
+                "metric_units": units,
                 "qc": task.qc.verdict.value,
                 # `QCReport.failed()` returns provenance-shaped DICTS, not gate objects - its
                 # docstring says so, and the other caller (line ~506) records them whole. This
@@ -1363,7 +1687,8 @@ class CampaignExecutor:
             })
         for tid, err in outcome.failures.items():
             self._log("tasks", {"run": outcome.run_id, "task": tid, "failed": err,
-                                "cycle": rec.turn})
+                                "cycle": rec.turn,
+                                "commands": getattr(err, "command_records", [])})
 
     def _settle_stage_tasks(self, rec: RunRecord, outcome: RunOutcome) -> None:
         """Move this run's TaskRecords out of DEPLOYED.
@@ -1429,7 +1754,108 @@ class CampaignExecutor:
                                   "reason": self.stop_reason})
 
     # -- lifecycle -----------------------------------------------------------
+    def _refuse_a_vocabulary_that_cannot_reach_the_goal(self) -> None:
+        """Items 30 and 42's first half: a tool vocabulary that cannot serve this campaign.
+
+        Two conditions, one rule. **No tools at all** is unplannable forever, and the useful
+        diagnosis is where the loader looked -- a root that does not exist and a root that
+        exists and held nothing are different mistakes, and the default root is relative to
+        `tools/registry.py`, so it is present in a source checkout and absent from a wheel.
+        **A declared stage no spec provides** is the same condition narrowed to one name,
+        which is how a mistyped stage id spends three cycles before `CampaignAborted`.
+
+        `reg.errors` is included because a toolkit is disabled all-or-nothing: one duplicate
+        id, or one gate this package does not ship, and every tool in that directory is
+        missing with a single line in `errors` and no refusal. An empty registry whose
+        `errors` are empty and one whose `errors` explain themselves are not the same
+        problem, and the message should not make a reader guess which they have.
+        """
+        def _where() -> str:
+            searched = {str(p) for p in self.reg.searched}
+            roots = ", ".join(
+                f"{p}{'' if str(p) in searched else ' (does not exist)'}"
+                for p in self.reg.attempted) or "nowhere: no root was resolved at all"
+            env = os.environ.get("IMPRESS_A_TOOLKITS")
+            parts = [f"looked in: {roots}",
+                     f"$IMPRESS_A_TOOLKITS={env!r}" if env else
+                     "$IMPRESS_A_TOOLKITS is unset"]
+            # A root listed twice is its own diagnosis, and a confusing one unless it is
+            # named: the second pass over it raises `duplicate tool id` for every spec, which
+            # disables that toolkit all-or-nothing. It happens when an explicit root is also
+            # in `$IMPRESS_A_TOOLKITS`, which is easy to do and leaves no other trace.
+            seen = [str(p) for p in self.reg.attempted]
+            if repeats := sorted({r for r in seen if seen.count(r) > 1}):
+                parts.append(f"searched more than once, which disables the toolkits in it "
+                             f"with `duplicate tool id`: {repeats}")
+            if self.reg.errors:
+                parts.append("toolkits disabled by a load error (all-or-nothing, so every "
+                             f"tool in each is missing): {self.reg.errors}")
+            return "; ".join(parts)
+
+        if not self.reg.specs:
+            raise ToolVocabularyRefused(
+                f"campaign {self.spec.campaign_id!r} has no tools: the registry resolved none, "
+                "so nothing can ever be planned and every cycle would report success having "
+                f"done nothing. {_where()}")
+        if missing := [s for s in self.spec.stages if s not in self.reg.specs]:
+            raise ToolVocabularyRefused(
+                f"campaign {self.spec.campaign_id!r} names {len(missing)} stage(s) no toolkit "
+                f"provides: {missing}. Refused here rather than after three cycles of "
+                f"all-failed runs, which is what this used to cost. {_where()}")
+
     async def start(self) -> None:
+        # FIRST, and before any engine exists. See `ToolVocabularyRefused`.
+        self._refuse_a_vocabulary_that_cannot_reach_the_goal()
+        if self._injected_flow is not None:
+            await self._start_on_injected_engine()
+        else:
+            await self._start_own_engine()
+        threads = thread_share(self.cpu_share, self.spec.concurrency, self.spec.replicas)
+        log.info("placement: %d thread(s) per CPU-bound command (%s)", threads,
+                 f"{self.cpu_share} cores granted" if self.cpu_share else "from the cgroup")
+        # ...and say so when that share is not what the children will actually get. Once per
+        # campaign, here, because this is the one place that knows the computed number (105).
+        warn_if_the_environment_displaced_the_share(threads)
+        hosts = tuple(str(n["id"]) for n in self.topology if n.get("id"))
+        # A TASK'S WORKING DIRECTORY BELONGS TO THE CAMPAIGN, NOT TO WHATEVER DIRECTORY THE
+        # PROCESS HAPPENS TO BE IN (J4, asteer item 151). `workdir_for` falls back to
+        # `Path.cwd()` when this is None (`tools/_subprocess.py:175`), and it was None at every
+        # caller: the parameter has been plumbed from here to `TaskRequest.workdir` all along
+        # and was simply never passed. It stayed invisible because `scripts/delta_gpu_run.sh`
+        # `cd`s into a job-scoped directory first -- a launcher that does not, such as AuCaM's
+        # `delta_sbatch.sh`, put every job's tasks in the SAME directories.
+        #
+        # Measured rather than theorised: of the 37 task directories under AuCaM's campaign
+        # directory after job 24981542, 37 predated that job and 0 were created by it, with the
+        # previous job's `backbone_0.pdb` sitting beside this one's `.cif.gz`. That is worse
+        # than untidy, because adapters harvest their results by GLOBBING THIS DIRECTORY after
+        # the run (`rfd3_agents.py:362`, `boltz_agents.py:285`, `ligandmpnn_agents.py:222`): a
+        # second job can adopt the first's files as its own outputs, and
+        # `asteer_design_agents.py:1243` raises `NoCandidateModels` on stray leftovers.
+        #
+        # `self.root` is `spec.root / campaign_id`, already given to `make_engine`,
+        # `ProvenanceLog`, `JobLedger` and `TaskLedger`. This was the one consumer left out,
+        # which is why a run root held `jobs/` and `provenance/` and no `work/` at all.
+        self.dispatcher = StageExecutor(self.flow, self.reg, self.spec.backend,
+                                        workdir=str(self.root),
+                                        gpus_per_node=self.spec.site.gpus_per_node,
+                                        threads=threads, hosts=hosts,
+                                        command_slots=command_slots(self.spec.backend,
+                                                                    self.spec.backend_config),
+                                        gpu_offset=self._model_gpus(),
+                                        gpu_base=getattr(self.spec.site, 'gpu_base', 0))
+        self._started.set()
+        self.jobs.record(event="campaign_started",
+                         campaign=self.spec.campaign_id,
+                         policy=getattr(self.policy, "name", "?"))
+        self._log("campaign", {"spec": self.spec.campaign_id, "goal": self.spec.goal,
+                               "seed_salt": self.spec.seed_salt,
+                               "policy": getattr(self.policy, "name", "?"),
+                               "objectives": [o.model_dump()
+                                              for o in self.spec.objectives],
+                               "budget": self.spec.budget})
+
+    async def _start_own_engine(self) -> None:
         from ..exec.backend import make_engine_bounded, probe_topology
         # Logged either side because this call is the only stretch of a campaign that
         # precedes its own provenance: rhapsody's Dragon backend builds `Batch()` - the
@@ -1452,26 +1878,20 @@ class CampaignExecutor:
         self.topology = await probe_topology(self._backend)
         self._check_site_against_topology()
         await self._start_telemetry()
-        threads = thread_share(self.cpu_share, self.spec.concurrency, self.spec.replicas)
-        log.info("placement: %d thread(s) per CPU-bound command (%s)", threads,
-                 f"{self.cpu_share} cores granted" if self.cpu_share else "from the cgroup")
-        hosts = tuple(str(n["id"]) for n in self.topology if n.get("id"))
-        self.dispatcher = StageExecutor(self.flow, self.reg, self.spec.backend,
-                                        gpus_per_node=self.spec.site.gpus_per_node,
-                                        threads=threads, hosts=hosts,
-                                        command_slots=command_slots(self.spec.backend,
-                                                                    self.spec.backend_config),
-                                        gpu_offset=self._model_gpus())
-        self.jobs.record(event="campaign_started",
-                         campaign=self.spec.campaign_id,
-                         policy=getattr(self.policy, "name", "?"))
-        self._log("campaign", {"spec": self.spec.campaign_id, "goal": self.spec.goal,
-                               "seed_salt": self.spec.seed_salt,
-                               "policy": getattr(self.policy, "name", "?"),
-                               "objectives": [o.model_dump()
-                                              for o in self.spec.objectives],
-                               "budget": self.spec.budget})
 
+    async def _start_on_injected_engine(self) -> None:
+        """Run on the caller's engine: check it has our routes, and probe its compute one."""
+        from ..exec.backend import AI, COMPUTE, LOCAL, probe_topology, routes_of
+        need = (COMPUTE, LOCAL) + ((AI,) if self.spec.inference else ())
+        self.flow = self._injected_flow
+        self._backend = routes_of(self.flow, *need)[COMPUTE]
+        log.info("engine: running on the caller's engine (routes %s)", ", ".join(need))
+        self.topology = await probe_topology(self._backend)
+        self._check_site_against_topology()
+        if self.spec.telemetry_checkpoint_s > 0:
+            log.warning("engine: telemetry_checkpoint_s=%s is ignored - the engine belongs to "
+                        "the caller, which starts and stops its telemetry",
+                        self.spec.telemetry_checkpoint_s)
     async def pump(self) -> None:
         """Reap runs as they finish, for as long as the campaign runs.
 
@@ -1559,7 +1979,7 @@ class CampaignExecutor:
             await self.drain()
         finally:
             self._fail_waiters(err or CampaignStopped(self.stop_reason))
-            if self.flow is not None:
+            if self.flow is not None and self._injected_flow is None:
                 await self._shutdown_engine()
 
     async def _start_telemetry(self) -> None:

@@ -302,7 +302,29 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
                           ("boltz_predict", "ligand_iptm"),
                           # Backlog G4: upstream's own calibrated PROD values, verified
                           # against `run_small_molecule_binding.py`'s PROD instance -
-                          # fa_rep 100.0, score -250.0, interact -8.0, ss_fraction 0.5.
+                          # score -250.0, interact -8.0, ss_fraction 0.5. `fa_rep` was one of
+                          # them and is now this project's own at 168.0 (backlog 160,
+                          # 2026-12-06); this set asserts WHICH gates exist, so the number
+                          # lives in `test_real_toolkits.py` and only the sentence moves here.
+                          # The ASD design chain, which arrived in this checkout on 2026-11-21.
+                          # `n_engaged_atoms` is Model A's anchor set being too small to steer
+                          # with; `ss_fraction` is `rfd3_design`'s own floor at its own number,
+                          # because M2 reads steered against unsteered and two arms with
+                          # different acceptance bars are two populations; `n_resamples` is the
+                          # INERTNESS check - every parent surviving once at every resampling
+                          # event is a pass where steering did nothing, which is a result about
+                          # the configuration rather than a broken tool (decision 0013).
+                          ("liganchor_propose", "n_engaged_atoms"),
+                          ("rfd3_steered_design", "ss_fraction"),
+                          ("rfd3_steered_design", "n_resamples"),
+                          # E3's single-pass generator, at `rfd3_design`'s OWN number and for
+                          # the reason just given about two arms: `asd-smb-delta.yaml` and
+                          # `delta-small-molecule.yaml` are meant to be read against each
+                          # other, and an arm with a different acceptance bar is a different
+                          # population (EI.31). Its `conditioning_applied` gate is deliberately
+                          # NOT here: a lost instruction is a broken wiring, so it is integrity
+                          # and the pattern's trust takes the hit (decision 0013).
+                          ("rfd3_anchored_design", "ss_fraction"),
                           ("fastrelax", "total_score"),
                           ("fastrelax", "fa_rep"),
                           ("fastrelax", "interaction_energy"),
@@ -544,6 +566,57 @@ def test_shipped_campaigns_carry_no_absolute_checkout_paths():
     for f in pathlib.Path("campaigns").glob("*.yaml"):
         assert "/work/" not in f.read_text(), f
     assert "/work/" not in pathlib.Path("campaigns/data/alr/ALR_binder_design.json").read_text()
+
+
+def test_a_relative_dir_param_resolves_the_same_way_a_path_one_does(tmp_path, monkeypatch):
+    """Backlog 165: `md_params_dir` was exempt from the rule above by its SUFFIX alone.
+
+    A directory is a path. The one-hour shakedown `25061224` spent 0.4571 GPU-h reaching the
+    label half and lost all three `md_label` tasks in 7 ms to `md_params_dir
+    campaigns/data/alr/md is not a directory`, because the value was resolved against the
+    campaign process's CWD -- AuCaM's own directory (`delta_sbatch.sh:284`).
+
+    The empty case is asserted too, and is not an oversight: `design_dir: ""` is the per-launch
+    placeholder the dispatcher overwrites AFTER `load_spec`, and resolving it would turn a
+    value the tool refuses by name into a real directory.
+    """
+    from impress_a.cli import load_spec
+
+    src = pathlib.Path("campaigns/mock-stabilize.yaml").read_text()
+    spec_file = tmp_path / "c.yaml"
+    spec_file.write_text(src + "\nparams:\n"
+                         "  md_label: {md_params_dir: data/alr/md, design_dir: '', n: 3}\n"
+                         "  other: {out_dir: /abs/out}\n")
+    monkeypatch.chdir("/")
+    params = load_spec(spec_file).params
+    assert params["md_label"]["md_params_dir"] == str(tmp_path / "data/alr/md")
+    assert params["md_label"]["design_dir"] == "", "the per-launch placeholder is left alone"
+    assert params["md_label"]["n"] == 3
+    assert params["other"]["out_dir"] == "/abs/out", "an absolute dir is left alone"
+
+
+#: The four campaigns the Delta launchers name -- `delta_sbatch.sh:8`-`:9` and
+#: `probes/e6_shakedown.sh:84`-`:85` in the `asteer` checkout. The mock twins are excluded on
+#: purpose: their `_asd/runs/example-design` is created BY a run, so its absence says nothing.
+_LAUNCHED_CAMPAIGNS = ("asd-smb-delta.yaml", "asd-smb-delta-shakedown.yaml",
+                       "asd-labels-md.yaml", "asd-labels-md-shakedown.yaml")
+
+
+@pytest.mark.parametrize("name", _LAUNCHED_CAMPAIGNS)
+def test_every_declared_artifact_of_a_launched_campaign_exists(name, monkeypatch):
+    """The other half of 165, and the half no unit test had: a spec that LOADS can still
+    name an artifact that is not there. Run from `/`, because the campaign's CWD is not this
+    checkout and a test run from the checkout root would pass on the broken string."""
+    from impress_a.cli import load_spec
+
+    spec_file = pathlib.Path("campaigns", name).resolve()
+    monkeypatch.chdir("/")
+    for tool, p in (load_spec(spec_file).params or {}).items():
+        if not isinstance(p, dict):
+            continue
+        for k, v in p.items():
+            if isinstance(v, str) and v and k.endswith(("_path", "_dir")):
+                assert pathlib.Path(v).exists(), f"{name}: {tool}.{k} -> {v}"
 
 
 # ---------------------------------------------------------------------------

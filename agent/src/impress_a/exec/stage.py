@@ -75,7 +75,8 @@ class StageExecutor:
     def __init__(self, flow: Any, reg: Registry, backend_kind: str = "concurrent",
                  workdir: str | None = None, gpus_per_node: int = 1, *,
                  threads: int = 1, hosts: tuple[str, ...] = (),
-                 command_slots: int | None = None, gpu_offset: int = 0) -> None:
+                 command_slots: int | None = None, gpu_offset: int = 0,
+                 gpu_base: int = 0) -> None:
         self.flow, self.reg, self.backend_kind = flow, reg, backend_kind
         #: How many commands may run at once on a backend that does not bound them itself -
         #: see `Launcher.slots`. Shared by every Stage on this engine.
@@ -92,6 +93,10 @@ class StageExecutor:
         #: GPUs at the start of each node that tools must not be given, because the campaign's
         #: own model holds them (`CampaignSpec.inference`). See `_gpu_for`.
         self.gpu_offset = gpu_offset
+        #: Which device this campaign's lineage 0 starts on, from the CALLER's grant
+        #: (`SiteCaps.gpu_base`, asteer row 192 shape A). It ROTATES the round-robin and does
+        #: not narrow it, which is what distinguishes it from `gpu_offset` above.
+        self.gpu_base = gpu_base
 
     def _gpu_for(self, lineage: int) -> int | None:
         """Round-robin over the devices tools may use.
@@ -101,13 +106,20 @@ class StageExecutor:
         tool land on the model's GPU. ASSUMES Dragon Inference takes the first devices of its
         node: its `HardwareConfig` names a count, not ids. Unverified on hardware (backlog I4).
         """
+        # `gpu_base` ROTATES the round-robin; it does not shrink it (asteer 192 shape A).
+        # That is the difference from `gpu_offset`, which reserves the first devices for a
+        # local model and so takes them out of the pool. A caller that was granted one GPU and
+        # told which passes base=k and still has the whole node's width available to its own
+        # lineages -- which matters because an `md_label` campaign has exactly ONE lineage, so
+        # without the base every one of them computed device 0.
+        base = int(getattr(self, "gpu_base", 0) or 0)
         if not self.gpu_offset:
-            return gpu_for(lineage, self.gpus_per_node)
+            return gpu_for(lineage + base, self.gpus_per_node)
         usable = self.gpus_per_node - self.gpu_offset
         if usable < 1:
             raise ValueError(f"the local model holds {self.gpu_offset} of "
                              f"{self.gpus_per_node} GPUs per node; no GPU is left for tools")
-        return self.gpu_offset + lineage % usable
+        return self.gpu_offset + (lineage + base) % usable
 
     def placement(self, tool_id: str, lineage: int) -> Placement:
         """Where one lineage's node of `tool_id` runs: its share of threads and - for a tool

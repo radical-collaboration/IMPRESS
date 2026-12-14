@@ -246,9 +246,24 @@ class LigandMPNNDesignAgent(TaskAgent):
                 structure, paired = packed[idx], True
         metrics["ensemble_paired"] = 1.0 if paired or len(packed) == 1 else 0.0
 
+        # The FASTA travels as an output, beside the structure chosen from it. Nothing in the
+        # design chain consumes a ProteinSequence, so this adds no edge and does not move the
+        # graph's `pattern_signature` - it exists so the file reaches the JOB LEDGER, which is
+        # the only place `analysis/compare_arms._sequence_and_structure` is allowed to look.
+        #
+        # Until this port existed, the ledger carried `.pdb` and nothing else, so every
+        # design's sequence read as "" and `identity("", "")` is 0.0: the distinctness
+        # clustering of the pre-registration's section 4 silently merged nothing and `distinct`
+        # was the exact count, at any `theta`. Verified on the four-arm smoke (job array
+        # 24732075) at `--theta 0.05`, which would collapse every design into one cluster and
+        # changed no arm's count. See asteer backlog row 100.
+        #
+        # `fastas[0]` is the whole file, every candidate, not the chosen record: the selection
+        # above is this adapter's, and a reader that wants to check it needs what it chose
+        # from. `_best_fasta_record` re-derives the same choice by `overall_confidence`.
         return {
             "result": "structure",
             "count": len(packed),
-            "outputs": {"structure": structure},
+            "outputs": {"structure": structure, "sequences": fastas[0]},
             "metrics": metrics,
         }

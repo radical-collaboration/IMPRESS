@@ -119,6 +119,30 @@ class CampaignSession(Protocol):
         """
         ...
 
+    async def record_reasoning(self, kind: str, record: dict[str, Any]) -> None:
+        """Append one record this reasoner authored, to the campaign's own provenance.
+
+        The reasoner AUTHORS and the executor WRITES - the same split as `publish_spec`, and
+        for the same reason: one writer per file under `provenance/`. `kind` is `decisions`
+        or `transitions` and nothing else; the executor refuses anything that would let a
+        reasoner write the campaign's findings, which is exactly what `analysis/compare_arms`
+        scores from.
+
+        **Declared here, in the core protocol, because a reasoner that cannot say what it did
+        is not auditable** (backlog H8). `ReasonerOptions.sink` had writers throughout
+        `policy/` and reached disk only when the reasoner shared a process with the executor.
+        A campaign driven through `impress-a control` left its transcript, its timing and its
+        degraded turns on disk NOWHERE - and that is precisely the arm whose claim is that a
+        third party steered it. ADR 0007 forbids an adapter carrying an operation the core
+        lacks, so the operation is declared here first and every adapter renders it, exactly
+        as `infer` and `submit_stage` are.
+
+        Advisory to the campaign's progress: losing a transcript row is a bad day, and taking
+        a campaign down over bookkeeping is a worse one. An implementation reports failure to
+        its caller rather than raising into the reasoning loop.
+        """
+        ...
+
     async def stop(self, reason: str) -> None:
         """Ask the campaign to end. The executor decides when it actually has."""
         ...

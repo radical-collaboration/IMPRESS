@@ -1,22 +1,24 @@
 """One IMPRESS-A campaign as one AuCaM workflow.
 
 AuCaM (`radical-project/campaign_manager`) is the canonical superstrate: it launches a
-workflow as an `async def` taking a reporter, sizes it from a declared cost, bounds its
-spending, may pause or cancel it, and reads its progress back through `reporter.emit()`.
+workflow as an `async def` taking a reporter, gives it a spending limit and resources, bounds
+its spending, may pause or cancel it, and reads its progress back through `reporter.emit()`.
 Decision 0014 says what that makes it - a caller, and specifically NOT control model C, which
 is a reasoner over `CampaignSession` that publishes Specs and submits Stages. AuCaM steers no
-Spec and plans no Stage. It owns the process; IMPRESS-A keeps the engine, the outer loop and
-the decision to stop.
+Spec and plans no Stage. It owns the process and the engine (CON-1): the caller builds its
+`CampaignManager` over `impress_backends()`, so AuCaM's one engine has our `compute` and
+`local` routes, and our tasks run - and are cancelled - inside AuCaM's block for this
+workflow. IMPRESS-A keeps the outer loop and the decision to stop.
 
 **The only module in this package that imports AuCaM**, which `tests/test_layering.py`
 asserts, so the dependency stays optional and one file wide.
 
 Two things the caller must do with what it gets back, and neither is this module's to do:
 
-* `workflow_config()` fills `declared_spending`, `spending_limit` and `resources`, because
-  those are `WorkflowConfig` fields. A cost RANGE is not: `bounds` lives on `LaunchRequest`,
-  so `launch_bounds()` hands it over separately for the caller's own controller to attach,
-  where `SchedulingPolicy.size()` resolves it against learned costs this side never sees.
+* `workflow_config()` fills `spending_limit` (the offer's ceiling per billed dimension),
+  `budget_floor`, `resources` and `max_wall_time_s`. AuCaM starts from that limit and, once
+  it has learned the type's cost, sizes later launches itself (learned cost + margin); a
+  caller that wants a different amount for one launch sets `LaunchRequest.spending_limit`.
 * `reward_fn()` exists because AuCaM's default bandit reward is `1.0 if returncode == 0 else
   0.0` - throughput, and its own comment says science scores belong to the controller. No
   shipped AuCaM policy can rank a dict, so the digest's scalar progress is what we report and
@@ -26,37 +28,42 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..core.decision import CampaignDigest
-from .reporting import PAUSE, RESUME, Bridge, run_with_sink
+from .reporting import PAUSE, RESUME, Bridge, deliver, run_with_sink
 
 log = logging.getLogger("impress_a.aucam")
 
-#: Dimensions AuCaM charges against a spending limit. `wall_hours` is excluded on purpose: it
-#: is an input to AuCaM's proration, not a thing it bills, and offering it as a limit would
-#: cancel a campaign for taking the time it declared it would take.
+#: Dimensions AuCaM charges against a spending limit. `wall_hours` is not one: AuCaM refuses
+#: it in `spending_limit`, and run time is bounded by `max_wall_time_s` instead.
 _BILLED = ("gpu_hours", "cpu_hours")
 
 
 def _aucam() -> Any:
     """Import AuCaM, under whichever name this install exposes it.
 
-    Its distribution is named `aucam`, but upstream's
-    `[tool.setuptools.packages.find]` declares `include = ["src*"]`, so the importable
-    package is the generic name `src` - which setuptools itself warns about at install time.
-    This repository has `src/` at its root and `agent/src/` under it, neither a package, so a
-    same-named namespace portion sits ahead of AuCaM's on the path whenever the working
-    directory is either one. It resolves because a regular package beats a namespace portion,
-    but when it does not, the error must say so rather than blame this adapter.
+    `aucam` is tried FIRST since 2026-12-09, when the fork merged upstream `devel`: upstream
+    moved to a true src layout (`package-dir = {"" = "src"}`), so the importable package is
+    `aucam` and the old hazard below is GONE.
+
+    It is worth saying what that hazard was, because the fallback arm still exists for a
+    checkout from before the merge. Until then AuCaM's
+    `[tool.setuptools.packages.find]` declared `include = ["src*"]`, so the importable
+    package was the generic name `src` - which setuptools itself warns about at install
+    time. This repository has `src/` at its root and `agent/src/` under it, neither a
+    package, so a same-named namespace portion sat ahead of AuCaM's on the path whenever the
+    working directory was either one. It resolved because a regular package beats a namespace
+    portion, but when it did not, the error had to say so rather than blame this adapter.
     """
     try:
-        import src.aucam as mod  # noqa: PLC0415 - optional dependency
+        import aucam as mod  # noqa: PLC0415 - optional dependency, post-merge name
         return mod
     except ImportError as first:
         try:
-            import aucam as mod  # noqa: PLC0415 - if upstream ever renames
+            import src.aucam as mod  # noqa: PLC0415 - a checkout from before the merge
             return mod
         except ImportError:
             try:
@@ -65,12 +72,12 @@ def _aucam() -> Any:
             except ImportError:
                 where = []
             raise ImportError(
-                f"AuCaM is not importable as `src.aucam` or `aucam` ({first}). Install the "
-                f"extra: `pip install -e '.[aucam]'`. Note its import path is `src.aucam`, "
-                f"not `aucam` - the distribution is named `aucam` but it ships a top-level "
-                f"package called `src`. Resolved `src.__path__` = {where or '<not found>'}; "
+                f"AuCaM is not importable as `aucam` or `src.aucam` ({first}). Install the "
+                f"extra: `pip install -e '.[aucam]'`. Since 2026-12-09 its import path is "
+                f"`aucam`; a checkout from before that merge ships a top-level package "
+                f"called `src` instead. Resolved `src.__path__` = {where or '<not found>'}; "
                 f"if that names a directory in THIS repository, a same-named namespace "
-                f"package has shadowed it."
+                f"package has shadowed the old name."
             ) from first
 
 
@@ -79,15 +86,23 @@ def _aucam() -> Any:
 # ---------------------------------------------------------------------------
 
 
-def launch_bounds(offer: Any) -> dict[str, tuple[float, float]]:
-    """`{dimension: (floor, ceiling)}`, for the caller's own `LaunchRequest.bounds`.
+async def impress_backends(spec_path: str | Path) -> list[Any]:
+    """The backends to build AuCaM's engine over: `CampaignManager(backend=await
+    impress_backends(spec))`.
 
-    Separate from `workflow_config` because `bounds` is a `LaunchRequest` field and not a
-    `WorkflowConfig` one - the controller attaches it per launch, and
-    `SchedulingPolicy.size()` then picks a point inside it using its own learned costs, which
-    after enough runs will be better than anything declared on this side.
+    `[compute, local]`, plus `ai` when the campaign's reasoner is a locally hosted model -
+    the routes our tasks are sent to by name, `compute` first so it is the engine's default.
+    Built from the spec's `backend` and `backend_config`, bounded by its
+    `backend_startup_timeout_s` exactly as a standalone campaign's own engine is. Await it on
+    the loop AuCaM will run on: a backend binds to the loop its async init runs on.
+
+    AuCaM does not shut down backends it was given, so the caller shuts them down when it is
+    done with the manager (`await b.shutdown()` for each).
     """
-    return {dim: rng for dim, rng in offer.bounds().items() if dim in _BILLED}
+    from ..cli import load_spec  # noqa: PLC0415 - see module docstring
+    from ..runtime.executor import engine_routes  # noqa: PLC0415
+
+    return await engine_routes(load_spec(str(spec_path)))
 
 
 def reward_fn(result: Any) -> float:
@@ -103,9 +118,20 @@ def reward_fn(result: Any) -> float:
     return float(score) if isinstance(score, (int, float)) else 0.0
 
 
+def _spending_limit(offer: Any) -> dict[str, float]:
+    """The offer's ceiling for each billed dimension it costs anything in."""
+    limit = {d: float(offer.cost[d].ceiling) for d in _BILLED
+             if d in offer.cost and offer.cost[d].ceiling > 0}
+    if not limit:
+        raise ValueError(
+            f"offer {offer.campaign_id!r} has no positive cost in {_BILLED}; AuCaM needs a "
+            f"spending_limit in at least one of them")
+    return limit
+
+
 def workflow_config(spec_path: str | Path, *, name: str | None = None, model: str = "D",
                     report_interval_s: float = 30.0, guard: bool = True,
-                    offer: Any = None, **overrides: Any) -> Any:
+                    offer: Any = None, on_message: Any = None, **overrides: Any) -> Any:
     """An AuCaM `WorkflowConfig` for one whole IMPRESS-A campaign.
 
     Built from the same `impress-a offer` a caller could read for itself, so the numbers
@@ -122,23 +148,23 @@ def workflow_config(spec_path: str | Path, *, name: str | None = None, model: st
     for warning in offer.warnings:
         log.warning("offer: %s", warning)
 
-    declared = {d: offer.cost[d].expected for d in _BILLED if d in offer.cost}
-    if "wall_hours" in offer.cost:
-        # AuCaM prorates an unreported spend against this, so too SMALL a figure makes the
-        # proration exceed 100% and cancel a campaign that is behaving normally. The offer
-        # reports the ceiling for exactly this reason.
-        declared["wall_hours"] = offer.cost["wall_hours"].expected
-
     config = {
         "name": name or offer.campaign_id,
         "block": make_impress_worker(spec_path, model=model, guard=guard,
-                                     report_interval_s=report_interval_s),
-        "declared_spending": declared,
+                                     report_interval_s=report_interval_s,
+                                     on_message=on_message),
         # Our own budget, which the campaign already enforces from the inside: gate 5 and the
         # interlock refuse an unaffordable graph BEFORE a task runs. AuCaM's cancel is a
         # backstop, not the mechanism.
-        "spending_limit": {d: offer.cost[d].ceiling for d in _BILLED
-                           if d in offer.cost and offer.cost[d].bounded_by_budget},
+        # AuCaM requires a spending limit for every workflow type: it is both the starting
+        # limit per launch and what it holds against the campaign while we run. The ceiling
+        # is our own budget where the spec sets one, else expected cost x max cycles.
+        "spending_limit": _spending_limit(offer),
+        # Minimum viable budget: the cost of one minimal cycle.  When AuCaM would pass a
+        # spending_limit below this, the launch is pointless — gate 5 would reject it
+        # immediately.  AuCaM drops it at the scheduler level (unfit_dropped++) instead.
+        "budget_floor": {d: offer.cost[d].floor for d in _BILLED
+                         if d in offer.cost and offer.cost[d].floor > 0},
         "resources": {"cpus": offer.resources.cores, "gpus": offer.resources.gpus},
         "supports_pause": True,
         # The offer declares the report interval so a caller's staleness bound can be a
@@ -163,22 +189,41 @@ class _ReporterSink:
     `score` is a float, not a dict: AuCaM's default bandit reward is throughput, and no
     shipped policy of theirs can rank a dict. The rich payload travels in `metrics`, where
     `cpu_hours`/`gpu_hours` are the keys AuCaM's own `_spent_so_far` reads - without them it
-    falls back to prorating our declared cost by elapsed time, which is the least accurate of
-    its three charging methods. Those keys carry the MEASURED figures, because the declared
-    ones sit multiples above measurement on purpose and would hand the caller our headroom as
-    if it were consumption (backlog G20).
+    falls back to charging the resources we were given x elapsed time, which is the least
+    accurate of its three charging methods. Those keys carry the MEASURED figures, because the
+    declared ones sit multiples above measurement on purpose and would hand the caller our
+    headroom as if it were consumption (backlog G20).
     """
 
-    def __init__(self, reporter: Any) -> None:
+    def __init__(self, reporter: Any, extras: Sequence[Mapping[str, Any]] = ()) -> None:
         self.reporter = reporter
         self.emitted = 0
+        #: Caller fields, merged into EVERY report, in order, after the billed keys. Read at
+        #: report time rather than copied here, so a caller that keeps the mapping can change
+        #: a value mid-campaign and the next report carries it.
+        self.extras = tuple(extras)
+        self._warned_clash = False
 
     async def report(self, digest: CampaignDigest) -> None:
         metrics = digest.model_dump(mode="json")
-        metrics.update(self._billed(digest))
+        for extra in self.extras:
+            metrics.update(extra)
+        # Billed LAST, so a caller's field can neither drop nor overwrite what AuCaM charges
+        # from. A collision is the caller's bug and silence would make it an accounting hole,
+        # so it is logged - once, because this runs every report.
+        billed = self._billed(digest)
+        if not self._warned_clash and (clash := set(billed) & self._extra_keys):
+            log.warning("ignoring caller metric(s) %s: these are the keys AuCaM charges from",
+                        sorted(clash))
+            self._warned_clash = True
+        metrics.update(billed)
         await self.reporter.emit(score=digest.progress, metrics=metrics,
                                  iteration=digest.cycle)
         self.emitted += 1
+
+    @property
+    def _extra_keys(self) -> set[str]:
+        return {key for extra in self.extras for key in extra}
 
     @staticmethod
     def _billed(digest: CampaignDigest) -> dict[str, float]:
@@ -205,6 +250,13 @@ class _ReporterSink:
             return RESUME
         log.info("ignoring an AuCaM signal this adapter does not act on: %r", decision)
         return None
+
+    async def messages(self) -> list[tuple[str, Any]]:
+        """AuCaM's `PolicyResult.messages` to this workflow, as `(name, payload)`."""
+        take = getattr(self.reporter, "messages", None)
+        if take is None:
+            return []
+        return [(m.name, m.payload) for m in await take()]
 
 
 def _narrow_budget(spec: Any, limit: dict[str, float] | None) -> list[str]:
@@ -245,8 +297,41 @@ def _fit_resources(spec: Any, resources: dict[str, float] | None) -> None:
              dict(resources), spec.concurrency, spec.replicas)
 
 
+def _fit_device(spec: Any, gpu_index: Any) -> None:
+    """Start this campaign's device round-robin where the caller said to.
+
+    **A count is not an identity, and that cost two allocations** (asteer row 192 shape A).
+    AuCaM grants `gpus: 1` and `StageExecutor._gpu_for` picks `lineage % gpus_per_node` out of
+    THIS campaign's lineage numbering -- and every inner campaign numbers its lineages from 0,
+    so concurrent `md_label` campaigns all pinned device 0 while the rest of the node idled.
+    All seven label records across three jobs and three nodes read `cuda_visible_devices: "0"`;
+    two of them time-sharing one A100 measured **2.13x** slower than running them serially.
+
+    The caller passes it in the CONTEXT rather than in `resources`, because `resources` is
+    validated against AuCaM's `RESOURCE_KEYS` and is what the campaign is charged for, and a
+    device identity is neither a quantity nor a cost.
+
+    **Absent or unreadable means 0**, which is exactly today's behaviour -- a standalone
+    campaign, a mock chain and an older AuCaM all keep working unchanged.
+    """
+    if gpu_index is None:
+        return
+    try:
+        base = int(gpu_index)
+    except (TypeError, ValueError):
+        log.warning("the caller's gpu_index %r is not an integer; starting at device 0",
+                    gpu_index)
+        return
+    if base < 0:
+        log.warning("the caller's gpu_index %d is negative; starting at device 0", base)
+        return
+    spec.site.gpu_base = base
+    log.info("the caller granted device %d; this campaign's tools start there", base)
+
+
 def make_impress_worker(spec_path: str | Path, *, model: str = "D", guard: bool = True,
-                        report_interval_s: float = 30.0) -> Any:
+                        report_interval_s: float = 30.0, on_message: Any = None,
+                        spec_patch: Any = None, extra_metrics: Any = None) -> Any:
     """An AuCaM block function running one whole IMPRESS-A campaign.
 
     The config is captured in this closure and the campaign is built inside the coroutine,
@@ -255,26 +340,75 @@ def make_impress_worker(spec_path: str | Path, *, model: str = "D", guard: bool 
     `get_running_loop().create_future()` when it dispatches, so a manager built in the closure
     would bind to whatever loop imported this module.
 
-    **It does not declare `flow`.** AuCaM passes its shared engine to a block that asks for
-    one, and taking it would be wrong twice over: `WorkflowEngine.__init__` captures the loop
-    it is built on, and the executor builds its own through the only sanctioned constructor,
-    `exec.backend.make_engine_bounded`, which also bounds Dragon's synchronous startup. There
-    is no "use this engine instead" seam, and inventing one here is how jobs 22328172 and
-    22328262 spent their full allocations on an engine that dispatched nothing. The cost of
-    not taking it is that our tasks are invisible to AuCaM's per-task telemetry, so its
-    task-level charging never applies - which is why spending travels in our own reports.
+    **It declares `flow`** (CON-1), so AuCaM passes its one engine and the campaign runs on
+    it: its tasks are inside AuCaM's block for this workflow, so cancelling the workflow
+    cancels them, and AuCaM sees them in its own telemetry and load. The engine must carry
+    our routes - build AuCaM's manager over `impress_backends()` - and the executor checks
+    that at start rather than at the first task. It was built on AuCaM's running loop, which
+    is the loop this coroutine runs on, so the loop hazard that jobs 22328172 and 22328262
+    hit (an engine built on a throwaway loop) does not arise. Called with no `flow`, the
+    campaign builds its own engine as it does standalone.
+
+    Spending still travels in our own reports: AuCaM charges per task only once AsyncFlow
+    puts a task's requested resources on its events (X1), and the measured figures are the
+    better ones meanwhile.
+
+    **Messages from AuCaM's controller** (`PolicyResult.messages`) go to
+    `on_message(manager, name, payload)` - e.g. `("model", {...})` when a fine-tuned model is
+    promoted. The type's sticky values arrive in `context["messages"]` and are applied before
+    the campaign starts; later ones while it runs, through the bridge (`Bridge`). What a
+    message means to the campaign - which model a role uses, say - is the handler's to decide.
+
+    **Two seams for a caller running several campaigns from one spec file**, both optional and
+    both inert when unset. They exist because AuCaM's ASD prototype campaign rebuilt this
+    worker body by hand to get them, importing three private names from this module
+    (`campaigns/asd_campaign/README.md`, its gap 5).
+
+    * `spec_patch(spec, context)` runs after `load_spec` and **before** the budget and
+      resource fitting, which is where a per-launch identity goes: `spec.campaign_id` and
+      `spec.root`, because two launches from one YAML otherwise write into the same run
+      directory and the second clobbers the first. It may return a mapping, which is then
+      merged into every report of **that launch** - the way a caller gets a value it computed
+      while patching, such as the directory the run will write to, back out through telemetry.
+    * `extra_metrics` is a mapping, or a callable taking the context and returning one,
+      merged into every report. A callable is called once per launch, so use it for anything
+      per-launch; a bare mapping is shared by every launch of this worker, which is right for
+      a constant tag and wrong for anything else.
+
+    Both are merged **after** the billed keys and read at report time, not copied. Two
+    consequences worth stating, because each is a silent failure otherwise:
+
+    * **A caller's fields cannot touch AuCaM's accounting.** `cpu_hours`, `gpu_hours` and
+      `*_in_use` are written last, every report, so a caller can neither drop them by emitting
+      a report of its own instead nor overwrite them by naming one; a collision is logged
+      once and ignored. Merging here is what makes that impossible rather than discouraged.
+    * **A field changed mid-campaign is picked up.** The mapping is read at each report, so a
+      caller whose `on_message` handler records a newly promoted model version sees it on the
+      next report rather than at the next launch. A caller that wants a value frozen at launch
+      should pass a copy.
     """
     from ..cli import build_roles, load_spec  # noqa: PLC0415
     from ..manager import CampaignManager  # noqa: PLC0415
     from ..tools.registry import Registry  # noqa: PLC0415
 
-    async def impress_a_campaign(reporter: Any, context: dict | None = None) -> None:
+    async def impress_a_campaign(reporter: Any, context: dict | None = None,
+                                 flow: Any = None) -> None:
         ctx = context or {}
         spec = load_spec(str(spec_path))
+
+        # Before the budget and the resources, so a patch that changes the campaign's
+        # identity cannot be undone by them, and a patch can read what they will act on.
+        extras: list[Mapping[str, Any]] = []
+        if extra_metrics is not None:
+            extras.append(extra_metrics(ctx) if callable(extra_metrics) else extra_metrics)
+        if spec_patch is not None and (patched := spec_patch(spec, ctx)) is not None:
+            extras.append(patched)
+
         if narrowed := _narrow_budget(spec, ctx.get("spending_limit")):
             log.info("the caller's spending limit is now this campaign's budget: %s",
                      "; ".join(narrowed))
         _fit_resources(spec, ctx.get("resources"))
+        _fit_device(spec, ctx.get("gpu_index"))
 
         # The cgroup is shared with every sibling workflow under an enclosing manager, so
         # `sched_getaffinity` describes the allocation rather than our share of it: the
@@ -282,10 +416,14 @@ def make_impress_worker(spec_path: str | Path, *, model: str = "D", guard: bool 
         # this process's environment, which every sibling workflow would also inherit.
         cpus = int((ctx.get("resources") or {}).get("cpus", 0) or 0)
 
-        mgr = CampaignManager(spec, build_roles(model, spec, guard), Registry().load())
+        mgr = CampaignManager(spec, build_roles(model, spec, guard), Registry().load(),
+                              flow=flow)
         mgr.executor.cpu_share = cpus or None
-        sink = _ReporterSink(reporter)
-        result = await run_with_sink(mgr, sink, period_s=report_interval_s)
+        for msg_name, payload in (ctx.get("messages") or {}).items():
+            deliver(mgr, on_message, msg_name, payload)
+        sink = _ReporterSink(reporter, extras)
+        result = await run_with_sink(mgr, sink, period_s=report_interval_s,
+                                     on_message=on_message)
         log.info("campaign %s ended: %s (%d report(s) emitted)",
                  result.campaign_id, result.stop_reason, sink.emitted)
 
