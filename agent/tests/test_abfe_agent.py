@@ -45,10 +45,34 @@ def _agent():
 
 def test_it_still_refuses_and_names_what_is_actually_left(tmp_path):
     """Sampling and the estimator -- not "an engine", which this episode measured as present."""
-    with pytest.raises((LabelAdapterNotImplemented, MissingRootInput)) as caught:
+    with pytest.raises(LabelAdapterNotImplemented) as caught:
         _run(_agent(), _Req(), {"structure_path": str(tmp_path)})
     message = str(caught.value).lower()
-    assert "sampl" in message or "structure" in message or "holo" in message, message
+    assert "sampl" in message, message
+    assert "estimator" in message, message
+    # The old reason must be gone: the engine is here, and saying otherwise sends the next
+    # reader looking for something to install.
+    assert "atm/alchemical engine" not in message, message
+
+
+def test_the_refusal_type_does_not_depend_on_the_caller_s_files(tmp_path):
+    """**A contract, asserted by `test_labels_toolkit` too.** What is reported is the state of
+    the TOOL, not of the caller's inputs, so a bad path and a good one refuse the same way -- a
+    tool that cannot run in either case must not fail in two different classes."""
+    for params in ({"structure_path": str(tmp_path)},
+                   {"structure_path": "/nonexistent/holo.cif"},
+                   {"structure_path": str(tmp_path), "md_params_dir": "/nonexistent"}):
+        with pytest.raises(LabelAdapterNotImplemented):
+            _run(_agent(), _Req(), params)
+
+
+def test_an_unusable_input_is_still_named_in_the_message(tmp_path):
+    """Swallowing the type must not swallow the diagnosis."""
+    with pytest.raises(LabelAdapterNotImplemented) as caught:
+        _run(_agent(), _Req(), {"structure_path": str(tmp_path)})
+    message = str(caught.value)
+    assert "not usable here" in message
+    assert "AbfeInputsMissing" in message or "prmtop" in message
 
 
 def test_the_root_input_check_still_comes_first():
@@ -70,7 +94,7 @@ def test_nothing_it_can_return_carries_a_metric(tmp_path):
     """**The supersession guard.** The one failure mode that is worse than refusing."""
     try:
         result = _run(_agent(), _Req(), {"structure_path": str(tmp_path)})
-    except (LabelAdapterNotImplemented, MissingRootInput):
+    except (LabelAdapterNotImplemented, MissingRootInput):  # the only ways it may say no
         return  # refusing is the expected path, and it reports nothing by construction
     blob = repr(result)
     for metric in ("dg_abfe", "dg_sem", "n_lambda", "min_window_overlap", "cycle_closure_kcal"):

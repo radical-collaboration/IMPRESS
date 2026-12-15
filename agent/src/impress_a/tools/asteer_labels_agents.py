@@ -356,28 +356,44 @@ class ABFELabelAgent(TaskAgent):
         # the body now does the work it can actually do -- resolve the leg, size a box ATM can
         # use, build the system -- and refuses AFTER it, for the reason that is true.
         #
-        # Doing it in this order is not ceremony. It means the refusal has PROVED its inputs
-        # are usable, so the next episode starts from a known-good system instead of from a
-        # claim; and the failures a caller can fix (a missing leg, a box that cannot host the
-        # displacement) are named before the one they cannot.
-        from ..abfe import atm as _atm  # noqa: PLC0415
-        from ..abfe import inputs as _inputs  # noqa: PLC0415
+        # **The refusal is still `LabelAdapterNotImplemented`, unconditionally, and that is a
+        # contract rather than a detail.** `test_labels_toolkit` asserts this tool refuses with
+        # that type for EITHER route to the structure, including a path that does not exist --
+        # because what is being reported is the state of the tool, not the state of the
+        # caller's files. So the diagnostic below cannot change which exception comes out; it
+        # can only add what it learned to the message. Letting an input error escape instead
+        # would mean a campaign that passes a bad path gets a different failure class from one
+        # that passes a good one, for a tool that cannot run in either case.
+        detail = ""
+        try:
+            from ..abfe import atm as _atm  # noqa: PLC0415
+            from ..abfe import inputs as _inputs  # noqa: PLC0415
 
-        resolved = _inputs.resolve(
-            structure,
-            md_params_dir=str(params.get("md_params_dir") or ""),
-            ligand_params_path=str(params.get("ligand_params_path") or ""),
-        )
-        _atm.build(
-            resolved,
-            n_lambda_windows=int(params.get("n_lambda_windows", 22)),
-        )
+            resolved = _inputs.resolve(
+                structure,
+                md_params_dir=str(params.get("md_params_dir") or ""),
+                ligand_params_path=str(params.get("ligand_params_path") or ""),
+            )
+            _atm.build(resolved, n_lambda_windows=int(params.get("n_lambda_windows", 22)))
+        except Exception as exc:  # noqa: BLE001 -- see the contract note above
+            # Broad on purpose: ANY failure here is still a tool that is not implemented, and
+            # the type name travels in the message so nothing is hidden by the catch.
+            detail = (
+                f" (the inputs were not usable here, so the build was not reached: "
+                f"{type(exc).__name__}: {exc})"
+            )
+        else:
+            detail = (
+                " The inputs for this request resolve and the ATM system BUILDS -- box sized, "
+                "ligand located, ATMForce assembled -- so what is missing is only the sampling."
+            )
+
         raise _refuse(
             self.spec.id,
             "sampling across its lambda windows and a free-energy estimator over them. The "
-            "ATM engine is present (OpenMM ATMForce), the equilibrated holo frame is present, "
-            "and the system builds -- what does not exist yet is the sampling that would "
-            "produce dg_abfe and the UWHAM/MBAR estimate over the windows",
+            "ATM engine is present (OpenMM ATMForce) and the equilibrated holo frame is "
+            "present; what does not exist yet is the sampling that would produce dg_abfe and "
+            "the UWHAM/MBAR estimate over the windows." + detail,
             "the sampling episode, which also takes the estimator decision (pymbar in the "
             "pinned VE, or UWHAM in-repo) and must run the windows through run_cmd as an "
             "executable task, never in-process on an adapter thread (asteer rows 199, 200)",

@@ -48,7 +48,7 @@ ALLOWED = {
     # with the binary replaced by a module: the adapter owns the parameters, the refusals and
     # the result shape, and `md` owns the physics. The import is function-local, so importing
     # the adapter still pulls in no OpenMM -- asserted by `test_md_label_agent`.
-    "tools": frozenset({"exec", "core", "md"}),
+    "tools": frozenset({"exec", "core", "md", "abfe"}),
     "exec": frozenset({"compose", "tools", "core"}),
     "policy": frozenset({"core"}),
     "runtime": frozenset({"policy", "compose", "exec", "tools", "core"}),
@@ -103,6 +103,19 @@ ALLOWED = {
     # B's own rule -- if the two were different residue sets the label and the prediction
     # would be about different things.
     "md": frozenset(),
+    # `abfe` is `abfe_label`'s protocol: resolve an md_label holo leg, decide whether its box
+    # can host an ATM displacement, re-solvate when it cannot, and build the OpenMM system with
+    # its `ATMForce`. It arrived 2026-12-14 (asteer rows 132, 205), and it is placed here in the
+    # same commit for the reason the `md` row above records at length -- a new package under
+    # `impress_a/` is silently unchecked until it appears in this table.
+    #
+    # **It imports `md` and nothing else**, and the row is that narrow on purpose. The ligand's
+    # resname comes from `md.params`/`md.transcode` (the alias registry, so ABFE and the MD
+    # label mean the same residue by the same rule), and the ATM-sized box is rebuilt by
+    # `md.system.build_leg`, which already solvates at a padding it takes as an argument. A
+    # second solvation path here would be a second answer to a question `md` has already
+    # settled.
+    "abfe": frozenset({"md"}),
     "__main__": frozenset({"cli"}),
 }
 

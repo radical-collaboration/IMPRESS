@@ -8,6 +8,14 @@ What is cheap to get wrong here and expensive to find at 18 GPU-h a ligand: part
 of System order, a displacement applied to the wrong residue, and forces copied beside the
 originals instead of moved into the `ATMForce` -- which would double every interaction in the
 system and still run.
+
+**A real `md_label` leg cannot be used to exercise the build, and that is the episode's finding
+rather than a gap in the tests.** Measured on job `25288131`'s leg: box 6.17 x 5.86 x 6.04 nm,
+solute extent 4.05 nm, so the rule in `abfe.box` affords **0.000 nm** of displacement -- not a
+short box, a box with no room at all. The build is therefore exercised against the same prmtop
+and the same positions with an **enlarged box**, which is what `abfe.solvate` would produce.
+That fixture tests **construction, not physics**: it says the `ATMForce` is assembled correctly,
+and says nothing about whether a real re-solvated system samples well.
 """
 from __future__ import annotations
 
@@ -55,37 +63,73 @@ def test_the_softplus_parameters_are_named_constants_rather_than_inlined_numbers
 class _Inputs:
     """A resolved leg, without needing `inputs.resolve` to have run."""
 
-    def __init__(self, leg, resname, nonbonded=None):
+    def __init__(self, leg, resname, nonbonded=None, state_xml=None):
         self.source_leg = leg
         self.prmtop = os.path.join(leg, "system.prmtop")
         self.inpcrd = os.path.join(leg, "system.inpcrd")
         self.equilibrated_pdb = os.path.join(leg, "equilibrated.pdb")
-        self.equilibrated_xml = os.path.join(leg, "equilibrated.xml")
+        self.equilibrated_xml = state_xml or os.path.join(leg, "equilibrated.xml")
         self.ligand_resname = resname
         self.params_dir = ""
         self.ligand_mol2 = ""
         self.nonbonded = nonbonded or {}
 
 
-@_needs_leg
-def test_a_real_md_label_leg_is_refused_before_any_system_is_built():
-    """**The finding, reaching the caller.** The box check comes first, so the refusal is the
-    cheap one rather than the one 18 GPU-h later."""
-    with pytest.raises(box.AbfeBoxTooSmall):
-        atm.build(_Inputs(_REAL_LEG, _RESNAME), n_lambda_windows=22)
+def _enlarged_state(leg: str, tmp_path, edge_nm: float) -> str:
+    """The same equilibrated state with a bigger periodic box, as `solvate` would produce.
+
+    **This is a construction fixture and not a physical system**: the positions are unchanged,
+    so the solute does not actually sit in the extra solvent. It exists because every real
+    `md_label` box affords zero displacement, which is the finding -- so the only way to reach
+    the build path at all is with a box that the rule accepts.
+    """
+    import re
+
+    source = os.path.join(leg, "equilibrated.xml")
+    text = open(source).read()
+    start = text.find("<PeriodicBoxVectors>")
+    end = text.find("</PeriodicBoxVectors>") + len("</PeriodicBoxVectors>")
+    block = text[start:end]
+    for axis, letter in (("x", "A"), ("y", "B"), ("z", "C")):
+        block = re.sub(
+            rf'(<{letter} [^>]*{axis}=")[0-9.eE+-]+(")',
+            rf'\g<1>{edge_nm}\g<2>', block)
+    out = os.path.join(str(tmp_path), "enlarged.xml")
+    with open(out, "w") as handle:
+        handle.write(text[:start] + block + text[end:])
+    return out
 
 
 @_needs_leg
-def test_the_system_builds_once_the_box_can_host_the_displacement():
-    """The same leg, with a displacement its real box CAN host, so the build itself is read."""
+def test_a_real_md_label_leg_affords_no_displacement_at_all():
+    """**The finding, at its strongest.** Not a short box -- a box with no room whatever.
+
+    This is why `abfe.solvate` exists and why an ABFE leg cannot inherit `md_label`'s box.
+    """
     inputs = _Inputs(_REAL_LEG, _RESNAME)
     report = box.measure_box(inputs.prmtop, inputs.equilibrated_xml, ligand_resname=_RESNAME)
     affordable = box.displacement_for_nm(
         report.min_box_nm, report.max_solute_extent_nm, box.cutoff_from(None))
-    if affordable <= 0.05:
-        pytest.skip(f"this leg has no room at all ({affordable:.2f} nm); nothing to build")
+    assert affordable == 0.0, (
+        f"this leg affords {affordable:.3f} nm; the episode recorded 0.000 for md_label's "
+        "boxes, and a leg that affords room would change what solvate.py is for")
 
-    built = atm.build(inputs, n_lambda_windows=22, displacement_nm=affordable * 0.9)
+
+@_needs_leg
+def test_a_real_md_label_leg_is_refused_before_any_system_is_built():
+    """The box check comes first, so the refusal is the cheap one rather than 18 GPU-h later."""
+    with pytest.raises(box.AbfeBoxTooSmall) as caught:
+        atm.build(_Inputs(_REAL_LEG, _RESNAME), n_lambda_windows=22)
+    assert "periodic image" in str(caught.value)
+
+
+@_needs_leg
+@pytest.mark.parametrize("windows", [8, 22, 64])
+def test_the_system_builds_in_a_box_that_can_host_the_displacement(tmp_path, windows):
+    """**Criterion C4.** Construction, against an enlarged box; see `_enlarged_state`."""
+    state = _enlarged_state(_REAL_LEG, tmp_path, 12.0)
+    inputs = _Inputs(_REAL_LEG, _RESNAME, state_xml=state)
+    built = atm.build(inputs, n_lambda_windows=windows, displacement_nm=2.2)
 
     forces = [built.system.getForce(i) for i in range(built.system.getNumForces())]
     atm_forces = [f for f in forces if isinstance(f, openmm.ATMForce)]
@@ -100,23 +144,30 @@ def test_the_system_builds_once_the_box_can_host_the_displacement():
     # Every particle, in System order -- OpenMM requires it and a short list mis-maps silently.
     assert atm_forces[0].getNumParticles() == built.system.getNumParticles()
 
-    assert len(built.ligand_indices) == report.n_ligand_atoms
-    assert built.n_windows == 22
+    assert built.n_windows == windows
+    assert len(built.ligand_indices) > 0
     assert any(abs(v) > 0 for v in built.displacement_nm)
 
 
 @_needs_leg
-def test_the_built_system_reports_no_measurement_at_all():
+def test_the_ligand_indices_are_the_ligand_and_not_the_whole_system(tmp_path):
+    state = _enlarged_state(_REAL_LEG, tmp_path, 12.0)
+    inputs = _Inputs(_REAL_LEG, _RESNAME, state_xml=state)
+    built = atm.build(inputs, n_lambda_windows=8, displacement_nm=2.2)
+    report = built.box_report
+    assert len(built.ligand_indices) == report.n_ligand_atoms
+    assert len(built.ligand_indices) < built.system.getNumParticles()
+    # The displacement belongs to the ligand alone: every other particle moves by nothing.
+    assert built.ligand_indices == sorted(built.ligand_indices)
+
+
+@_needs_leg
+def test_the_built_system_reports_no_measurement_at_all(tmp_path):
     """**The supersession guard.** A label's output is never recomputed, so a plausible number
     here would write itself into the design tree as measured truth."""
-    inputs = _Inputs(_REAL_LEG, _RESNAME)
-    report = box.measure_box(inputs.prmtop, inputs.equilibrated_xml, ligand_resname=_RESNAME)
-    affordable = box.displacement_for_nm(
-        report.min_box_nm, report.max_solute_extent_nm, box.cutoff_from(None))
-    if affordable <= 0.05:
-        pytest.skip("no room to build")
-    built = atm.build(inputs, n_lambda_windows=8, displacement_nm=affordable * 0.9)
-
+    state = _enlarged_state(_REAL_LEG, tmp_path, 12.0)
+    built = atm.build(_Inputs(_REAL_LEG, _RESNAME, state_xml=state),
+                      n_lambda_windows=8, displacement_nm=2.2)
     blob = repr(built.provenance)
     for metric in ("dg_abfe", "dg_sem", "min_window_overlap", "cycle_closure_kcal"):
         assert metric not in blob, f"{metric} must not be reported before anything is sampled"
@@ -125,16 +176,13 @@ def test_the_built_system_reports_no_measurement_at_all():
 
 
 @_needs_leg
-def test_the_provenance_says_what_was_built_without_rebuilding_it():
-    inputs = _Inputs(_REAL_LEG, _RESNAME)
-    report = box.measure_box(inputs.prmtop, inputs.equilibrated_xml, ligand_resname=_RESNAME)
-    affordable = box.displacement_for_nm(
-        report.min_box_nm, report.max_solute_extent_nm, box.cutoff_from(None))
-    if affordable <= 0.05:
-        pytest.skip("no room to build")
-    built = atm.build(inputs, n_lambda_windows=12, displacement_nm=affordable * 0.9)
+def test_the_provenance_says_what_was_built_without_rebuilding_it(tmp_path):
+    state = _enlarged_state(_REAL_LEG, tmp_path, 12.0)
+    built = atm.build(_Inputs(_REAL_LEG, _RESNAME, state_xml=state),
+                      n_lambda_windows=12, displacement_nm=2.2)
     prov = built.provenance
     assert prov["method"].startswith("ATM")
     assert prov["ligand_resname"] == _RESNAME
     assert prov["n_lambda_windows"] == 12
     assert prov["openmm"]
+    assert prov["displacement_nm"] != [0.0, 0.0, 0.0]
