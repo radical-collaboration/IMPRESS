@@ -168,9 +168,25 @@ def test_the_built_system_reports_no_measurement_at_all(tmp_path):
     state = _enlarged_state(_REAL_LEG, tmp_path, 12.0)
     built = atm.build(_Inputs(_REAL_LEG, _RESNAME, state_xml=state),
                       n_lambda_windows=8, displacement_nm=2.2)
-    blob = repr(built.provenance)
-    for metric in ("dg_abfe", "dg_sem", "min_window_overlap", "cycle_closure_kcal"):
-        assert metric not in blob, f"{metric} must not be reported before anything is sampled"
+
+    # **Keys, not a substring of the whole blob.** The first version of this test searched
+    # `repr(provenance)` and failed on the note that says "...and therefore no dg_abfe" -- prose
+    # explaining the absence, which is the opposite of the thing being guarded against. What
+    # must not exist is a metric carrying a VALUE.
+    def _keys(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                yield key
+                yield from _keys(value)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                yield from _keys(item)
+
+    reported = set(_keys(built.provenance))
+    for metric in ("dg_abfe", "dg_sem", "n_lambda", "min_window_overlap", "cycle_closure_kcal"):
+        assert metric not in reported, (
+            f"{metric} must not be reported before anything is sampled: a label supersedes a "
+            "prediction and is never recomputed")
     assert built.provenance["sampled"] is False
     assert "no Context" in built.provenance["notes"]
 
