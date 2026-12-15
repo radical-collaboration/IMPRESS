@@ -348,11 +348,17 @@ class MockPreorgScoreAgent(_MockScoreAgent):
         return (
             {
                 "preorg_rmsd": rmsd,
-                "rotamer_entropy": round(2.5 - 0.9 * strain + r.uniform(-0.1, 0.1), 3),
+                # **`rotamer_entropy` left this twin on 2026-12-15** (R2), because the real
+                # tool stopped predicting it. `mock_md_label` above still emits it, and that
+                # asymmetry is the decision: the quantity is still MEASURED, Model B just no
+                # longer has an opinion about it.
                 "ligand_rmsf": round(0.5 + 1.2 * strain + r.uniform(-0.04, 0.04), 3),
                 # Derived, never measured -- decision L2. B reports the judgement; md_label
-                # measures the three quantities above and supersedes those.
+                # measures the raw quantities above and supersedes those.
                 "induced_fit_risk": round(min(1.0, 0.15 + 0.8 * strain), 3),
+                # What that judgement was computed over. Two since R2; three before it, and
+                # the twin carries the number for the same reason the real tool does.
+                "induced_fit_risk_n": 2.0,
             },
             {"preorg_rmsd": round(0.18 + 0.25 * strain, 3)},
         )

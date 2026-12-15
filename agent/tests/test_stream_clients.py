@@ -42,8 +42,12 @@ REPO = Path(__file__).resolve().parents[1]
 DESIGN = REPO / "toolkits" / "asteer_design"
 MOCK = REPO / "toolkits" / "mock"
 
-B_VALUES = {"preorg_rmsd": 1.21, "rotamer_entropy": 2.33,
-            "ligand_rmsf": 0.84, "induced_fit_risk": 0.37}
+# What Model B's stream returns. **`rotamer_entropy` left on 2026-12-15** (asteer R2): the
+# property is still MEASURED by `md_label`, but B no longer predicts it, so it is no longer in
+# a score response. `induced_fit_risk_n` is the basis the risk was computed over, served
+# because the risk changed meaning when that basis went from three properties to two.
+B_VALUES = {"preorg_rmsd": 1.21, "ligand_rmsf": 0.84,
+            "induced_fit_risk": 0.37, "induced_fit_risk_n": 2.0}
 C_VALUES = {"dg_corrected": -9.4}
 
 STRUCTURE = "/designs/n0041/complex.cif"
@@ -516,7 +520,7 @@ def test_the_wired_chain_fills_every_column_model_c_names():
     features = _features_of(_affdelta(), {
         # The typed edge: `affdelta_score` consumes preorg_score's `structure`.
         "structure": _upstream("mock_preorg_score",
-                               {"preorg_rmsd": 1.21, "rotamer_entropy": 2.33}),
+                               {"preorg_rmsd": 1.21, "ligand_rmsf": 0.84}),
         # The six ordering-only edges `asd-smb-mock.yaml` declares.
         "dep0": _upstream("mock_rfd3_steered_design", {"ss_fraction": 0.63, "num_models": 1.0}),
         "dep1": _upstream("mock_mpnn_design",
