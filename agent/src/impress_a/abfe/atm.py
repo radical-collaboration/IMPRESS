@@ -33,6 +33,7 @@ deferred, and is why this module reports no metric at all.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Sequence
 
@@ -197,16 +198,29 @@ def build(
     for index in range(system.getNumParticles()):
         atm.addParticle(moved if index in ligand else zero, zero)
 
-    # MOVE the forces in, rather than copying them beside the originals: ATMForce evaluates the
-    # forces it owns, so leaving them in the System too would double every interaction. The
-    # barostat is the exception -- it is not a potential and ATMForce must not own it -- and
-    # there is none here anyway, because nothing is being integrated.
-    for index in reversed(range(system.getNumForces())):
+    # Move the forces into the ATMForce: it evaluates the forces it owns, so leaving them in
+    # the System as well would double every interaction -- and the System would still run,
+    # which is the kind of defect that is only ever found in the numbers.
+    #
+    # **COPY FIRST, THEN REMOVE, AND THE ORDER IS NOT STYLE** (measured, job 25290622). OpenMM's
+    # ownership model is the reason: adding a Force to a System transfers ownership, so the
+    # wrapper's ``thisown`` becomes False -- verified directly -- and `ATMForce.addForce`
+    # refuses such an object with *"the ATMForce object does not own its corresponding OpenMM
+    # object"*. Worse, ``System.removeForce`` DELETES the underlying C++ force, so taking it
+    # out first to hand it over leaves a dangling wrapper. ``copy.deepcopy`` returns a
+    # Python-owned force (``thisown`` True) that the ATMForce can take, which is why the
+    # originals are copied in and then dropped.
+    #
+    # The barostat and the centre-of-mass remover are left in the System deliberately: neither
+    # is part of the alchemical potential, so neither belongs to the ATMForce.
+    _KEEP = (openmm.MonteCarloBarostat, openmm.CMMotionRemover)
+    for index in range(system.getNumForces()):
         force = system.getForce(index)
-        if isinstance(force, (openmm.MonteCarloBarostat, openmm.CMMotionRemover)):
-            continue
-        system.removeForce(index)
-        atm.addForce(force)
+        if not isinstance(force, _KEEP):
+            atm.addForce(copy.deepcopy(force))
+    for index in reversed(range(system.getNumForces())):
+        if not isinstance(system.getForce(index), _KEEP):
+            system.removeForce(index)
     system.addForce(atm)
 
     schedule = lambda_schedule(n_lambda_windows)
