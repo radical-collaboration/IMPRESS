@@ -127,7 +127,8 @@ class ExecutionResults:
             artifacts=self.merged_artifacts(),
             tasks=[TaskOutcome(task_id=tid, tool=r.tool, metrics=r.metrics, qc=r.qc,
                                cost=r.cost, cost_measured=r.cost_measured,
-                               usage=asdict(r.usage), outputs=dict(r.outputs))
+                               usage=asdict(r.usage), outputs=dict(r.outputs),
+                               provenance=dict(r.provenance))
                    for tid, r in self.per_task.items()])
 
     def reporters_for(self, task_ids: list[str]) -> dict[str, str]:
@@ -242,6 +243,10 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
                                       else str(placement.gpu_index))
         return {"tool": res.tool, "outputs": res.outputs, "metrics": res.metrics,
                 "qc": res.qc.model_dump(), "cost": res.cost,
+                # WHICH WEIGHTS produced the metrics. This dict crosses the backend boundary
+                # as plain strings beside the numbers it attributes; dropping it here is where
+                # `preorg_score`'s attribution used to end (backlog 211).
+                "provenance": res.provenance,
                 # Measured, beside declared.
                 "usage": asdict(res.usage), "cost_measured": res.cost_measured}
 
@@ -266,7 +271,12 @@ def results_from(graph_id: str, payloads: dict[str, Any]) -> ExecutionResults:
             tool=r["tool"], outputs=r["outputs"], metrics=r["metrics"],
             qc=QCReport(**r["qc"]), cost=r["cost"],
             usage=TaskUsage(**r.get("usage", {})),
-            cost_measured=r.get("cost_measured", {}))
+            cost_measured=r.get("cost_measured", {}),
+            # `.get` with a default, not `r["provenance"]`: a payload pickled by an older
+            # worker, or replayed from a ledger written before this field existed, must still
+            # assemble. An absent key means "nothing was attributed", which is the same thing
+            # an empty dict means and is what every tool but the two scorers reports.
+            provenance=r.get("provenance", {}))
         # `out.cost` aggregates the DECLARED figure, deliberately unchanged: it is what the
         # budget settles on, and redefining it here would change what admission refuses for
         # every campaign at once (backlog A11).

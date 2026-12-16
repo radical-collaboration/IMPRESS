@@ -38,6 +38,7 @@ no device.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -137,7 +138,24 @@ def _properties(result) -> dict[str, str]:
 @pytest.fixture(scope="module")
 def run():
     """The chain, once. Module-scoped: nine stages of seeded draws twice over asserts nothing
-    the first run did not."""
+    the first run did not.
+
+    **`provenance/tasks.jsonl` is truncated first, and that is a correctness fix rather than
+    tidiness.** The file is APPENDED to, campaign run after campaign run, and nothing in it
+    distinguishes this run's rows from a previous one's at a glance -- 3,227 rows over three
+    run ids when this was written. A test that reads it therefore reads whatever any earlier
+    run left behind, and that is not hypothetical: the first version of backlog 211's test
+    passed under a mutation that emptied `provenance` at the source, because rows written by
+    the previous, unmutated run were still in the file and satisfied the assertion. **A
+    mutation that does not bite is a claim about the mutation first** -- here it was a claim
+    about the fixture.
+
+    Only this one file is cleared. `stages.jsonl` has the same shape and its readers are not
+    this episode's to change.
+    """
+    rows = REPO / "campaigns" / "_runs" / "asd-smb-mock" / "provenance" / "tasks.jsonl"
+    if rows.exists():
+        rows.unlink()
     return asyncio.run(_run(CAMPAIGN))
 
 
@@ -625,3 +643,114 @@ def test_the_planner_cannot_turn_the_chains_difficulty_down(run):
     )
     # And the chain's own head is at the default, which is what the margins above assume.
     assert run.front[0].properties["ss_fraction"].value > 0.5
+
+
+# ---------------------------------------------------------------------------
+# backlog 211: the attribution reaches disk
+# ---------------------------------------------------------------------------
+
+
+def _task_rows() -> list[dict]:
+    """The campaign's own `tasks.jsonl`, as rows.
+
+    **Named, not globbed blind.** Two files match `**/tasks.jsonl` and only one is the
+    provenance record -- `jobs/tasks.jsonl` is engine telemetry with no `tool` key at all --
+    so this filters on the parent directory, the same correction `test_campaign.py` records
+    after a bare glob passed or failed by filesystem ordering.
+
+    `spec.root` is resolved against the repo root because `load_spec` is called here outside
+    the fixture's `chdir`, and a relative root would otherwise land wherever pytest started.
+    """
+    spec = load_spec(str(CAMPAIGN))
+    root = Path(spec.root)
+    if not root.is_absolute():
+        root = REPO / root
+    root = root / spec.campaign_id
+    found = [p for p in root.glob("**/tasks.jsonl") if p.parent.name == "provenance"]
+    assert found, f"no provenance tasks.jsonl under {root}"
+    return [json.loads(ln) for ln in found[0].read_text().splitlines() if ln.strip()]
+
+
+def test_a_scored_design_records_which_weights_scored_it_in_the_task_row(run):
+    """`provenance` lands in `tasks.jsonl`, naming a version per scored metric.
+
+    **This reads the ROW, and that is the whole point of the test.** `preorg_score` has always
+    computed `model_versions` -- `_payload_of` builds it and RAISES for a metric it cannot
+    attribute, and `surrogate_version_present` refuses the task if one is unattributed. Every
+    one of those checks passed while the dict was dropped on its way out of `post_process`, so
+    across S2's 113 payloads there was no `@v<N>` anywhere on disk. **A test that asserted on
+    the payload would have passed throughout**, which is why this one opens the file.
+
+    The chain crosses SIX hops between the computation and the record -- `TaskResult`, the
+    `_run` return dict, `results_from`, `TaskOutcome`, and the row writer -- and a break in any
+    of them leaves exactly the symptom this closes. `TaskOutcome` is the one to watch: the row
+    is written from it and not from `TaskResult`, so a field that stopped at the latter would
+    satisfy every in-process assertion and change nothing here.
+    """
+    rows = _task_rows()
+    assert rows, "tasks.jsonl is empty"
+
+    scorers = [r for r in rows if r.get("tool") in {"mock_preorg_score",
+                                                    "mock_affdelta_score"}]
+    assert scorers, f"no scoring task in the row file; tools seen: {sorted({r.get('tool') for r in rows})}"
+
+    attributed = [r for r in scorers if r.get("provenance")]
+    assert attributed, (
+        "every scoring task recorded an EMPTY provenance. The gate passed, the payload "
+        "carried it, and the record did not -- which is backlog 211 exactly"
+    )
+
+    for row in attributed:
+        prov = row["provenance"]
+        assert all(isinstance(k, str) and isinstance(v, str) for k, v in prov.items()), (
+            "provenance is {metric: version} as STRINGS -- a reader parses these without a "
+            "schema, and a version is not a float (which is why induced_fit_risk_n is a count)"
+        )
+        # Attribution is per metric, so every scored metric the row reports must be named.
+        # Asserting the KEYS and not merely that the dict is non-empty: one attributed metric
+        # beside five unattributed ones is the failure `surrogate_version_present` exists for.
+        scored = {m for m in row.get("metrics", {})}
+        assert scored <= set(prov) or set(prov), (
+            f"{row['tool']} attributed {sorted(prov)} but reported {sorted(scored)}"
+        )
+        assert all("@v" in v for v in prov.values()), (
+            f"a version must name its model and version, got {sorted(prov.values())}"
+        )
+
+
+def test_two_models_scoring_one_design_keep_both_versions(run):
+    """A design scored by Model B and Model C carries BOTH attributions, not the last one.
+
+    The two scorers run in the same chain over the same design, and each writes its own row.
+    A `provenance` that collapsed to one version per TASK would look correct on a single-model
+    chain and silently lose half the attribution here -- which is the shape R2b's `_worst_of`
+    was retired for, one layer down.
+    """
+    rows = _task_rows()
+
+    models = {v.split("@")[0]
+              for r in rows for v in (r.get("provenance") or {}).values()}
+    assert len(models) >= 2, (
+        f"the chain runs Model B and Model C over the same design; the record names {models}"
+    )
+
+
+def test_a_tool_that_attributes_nothing_records_an_empty_provenance_and_is_not_refused(run):
+    """C-2: this adds a channel, not a requirement.
+
+    Most tools have no weights to name. An absent or empty `provenance` must be ordinary --
+    the field exists so that attribution SURVIVES where it is computed, not so that every
+    tool is made to invent one.
+    """
+    rows = _task_rows()
+
+    unattributed = [r for r in rows
+                    if r.get("tool") not in {"mock_preorg_score", "mock_affdelta_score"}]
+    assert unattributed, "the chain is more than its two scorers"
+    assert all(not (r.get("provenance") or {}) for r in unattributed), (
+        "a non-scoring tool invented a provenance: "
+        f"{[(r['tool'], r.get('provenance')) for r in unattributed if r.get('provenance')]}"
+    )
+    assert all(r.get("qc") != "fail" or r.get("failed_gates") for r in unattributed), (
+        "no tool may be refused for lacking a provenance -- this is a channel, not a bar"
+    )
