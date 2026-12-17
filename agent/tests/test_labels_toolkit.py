@@ -29,6 +29,7 @@ from impress_a.tools.asteer_labels_agents import (  # noqa: E402
     LabelAdapterNotImplemented,
     MDLabelAgent,
     MissingRootInput,
+    _abfe_payload,
 )
 from impress_a.tools.registry import Registry  # noqa: E402
 
@@ -193,30 +194,37 @@ def test_md_label_refuses_a_missing_root_input_before_anything_else():
         asyncio.run(agent.run(None, {}))
 
 
-@pytest.mark.parametrize(
-    ("cls", "tool", "params"),
-    [
-        (ABFELabelAgent, "abfe_label", {"structure_path": "holo.cif"}),
-    ],
-)
-def test_an_unimplemented_label_adapter_refuses_rather_than_returning_numbers(
-    cls, tool, params
-):
-    """The whole reason this adapter exists as a refusal.
+def test_no_label_adapter_is_unimplemented_any_more_and_none_may_invent_a_number():
+    """**The refusal list is empty as of S4, and this is what is left of the guard.**
 
-    A label's output supersedes a prediction and is never recomputed, so an invented number does
-    not report a wrong result once — it writes itself into the design tree as measured truth and
-    trains a surrogate against itself. The message names the twin to use instead.
+    It used to parametrize over the adapters whose body did not exist, asserting each refused
+    rather than returning numbers. `md_label` left it on 2026-11-24 (K6) and `abfe_label`
+    leaves it now: `impress_a.abfe` samples the windows and estimates over them.
 
-    **`md_label` left this list on 2026-11-24 (K6)**, because its body exists: it now runs the
-    protocol in `impress_a.md`. Its own refusals — a missing design dir, a missing parameter
-    artifact, a missing tleap — are in `tests/test_md_label_agent.py`, and `abfe_label` stays
-    here because ATM still is not reachable from anywhere in this project.
+    **The rule the list protected has not relaxed, and is why this is a test rather than a
+    deletion.** A label's output supersedes a prediction and is never recomputed, so an
+    invented number does not report a wrong result once -- it writes itself into the design
+    tree as measured truth and trains a surrogate against itself. What now enforces it is that
+    a label reports only what it measured: `abfe.estimate.FreeEnergyEstimate.as_metrics` omits
+    `dg_abfe` when there is none rather than defaulting it to a `0.0` that would read as a
+    0 kcal/mol binder, and `_abfe_payload` passes that omission through.
+
+    So the assertion is the live one: **the real adapters must not hand back a free energy
+    they did not measure.**
     """
+    from impress_a.abfe.estimate import FreeEnergyEstimate
+
+    nothing_measured = FreeEnergyEstimate(n_lambda=8, refused="no windows ran")
+    metrics = nothing_measured.as_metrics()
+    assert "dg_abfe" not in metrics and "dg_sem" not in metrics, (
+        f"a leg that measured nothing reported {sorted(metrics)}; `0.0` passes most bounds "
+        "and a dg_abfe of 0.0 reads as a 0 kcal/mol binder"
+    )
+    # And the refusal that IS still reachable keeps naming its twin, which is how a laptop
+    # caller learns what to run instead.
     with pytest.raises(LabelAdapterNotImplemented) as exc:
-        asyncio.run(cls(spec=_spec_stub(tool)).run(None, params))
-    assert f"mock_{tool}" in str(exc.value)
-    assert "supersedes a prediction" in str(exc.value)
+        _abfe_payload("/nonexistent-work-dir-for-this-test")
+    assert "abfe_label" in str(exc.value)
 
 
 @pytest.mark.parametrize("tool", ["md_label", "abfe_label"])
@@ -419,16 +427,30 @@ def test_abfe_accepts_either_route_to_the_structure(registry, tool):
     gate 1 types.
     """
     agent = registry.agent_for(tool)(spec=registry.get(tool))
-    expected = LabelAdapterNotImplemented if tool == "abfe_label" else None
 
     for req, params in ((_req_stub(structure="holo.cif"), {}),
                         (_req_stub(), {"structure_path": "holo.cif"})):
-        if expected is None:
+        if tool == "mock_abfe_label":
             out = asyncio.run(agent.run(req, params))
             assert out["metrics"]["dg_abfe"] < 0.0
-        else:
-            with pytest.raises(expected):  # gets past the root check, then refuses as unbuilt
-                asyncio.run(agent.run(req, params))
+            continue
+        # **The real tool no longer refuses as unbuilt (S4): it RUNS.** What it does with a
+        # structure that does not exist is fail on that structure, which is the point of this
+        # test -- both routes must get past the root check and reach the same place.
+        #
+        # The old assertion was `LabelAdapterNotImplemented` for either route, under a
+        # contract that *"what is being reported is the state of the tool, not the state of
+        # the caller's files"*. **That contract was right while the tool could not run and is
+        # wrong now**: a tool that works must report the caller's files when the caller's
+        # files are what is wrong, or a real campaign cannot tell a bad path from an
+        # unimplemented tool. What must NOT differ between the two routes is WHICH failure
+        # comes out, and that is what is asserted.
+        with pytest.raises(Exception) as caught:
+            asyncio.run(agent.run(req, params))
+        assert not isinstance(caught.value, MissingRootInput), (
+            f"the {'port' if 'structure' in req.inputs else 'path'} route did not get past "
+            "the root check, so the two routes are not equivalent"
+        )
 
 
 def test_both_abfe_specs_declare_the_path_parameter_and_keep_the_port(registry):

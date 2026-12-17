@@ -37,9 +37,34 @@ class AbfeSolvateFailed(RuntimeError):
     """The ATM-sized leg could not be rebuilt, named rather than generic."""
 
 
+#: Extra padding beyond the exact rule, in nm, so a rebuilt leg survives its own equilibration.
+#:
+#: **`box.padding_for_nm` is the EQUALITY case and has no margin, which is correct arithmetic
+#: and an unusable build instruction.** `build_leg` pads around the solute, giving an edge of
+#: `extent + 2 x padding`, while `check_box` demands `extent + displacement + 2 x cutoff`; the
+#: two are equal exactly when `padding = displacement/2 + cutoff`, which is what that function
+#: returns. So a rebuild lands precisely ON the bar with nothing to spare, and then NPT
+#: equilibration -- which this path runs, because a freshly solvated box has no equilibrated
+#: state -- compresses the water and takes it under.
+#:
+#: **Measured, job `25411945`**: a leg rebuilt at the exact 2.10 nm padding came back with a
+#: shortest edge of **9.97 nm against a required 10.40**, short by 0.43 nm, having also grown
+#: its measured solute extent from 4.10 to 6.20 nm over the equilibration. 1.0 nm is set above
+#: that observed shortfall rather than at it.
+#:
+#: **It is NOT folded into `box.padding_for_nm`**, deliberately: that function states the rule
+#: and is quoted in the refusal message, and a margin baked into it would make the stated rule
+#: and the arithmetic disagree. This is a build-time allowance, so it lives with the build.
+ATM_PADDING_MARGIN_NM = 1.0
+
+
 def atm_padding_nm(displacement_nm: float, cutoff_nm: float) -> float:
-    """The padding to hand `build_leg`. One call, so the rule lives only in `abfe.box`."""
-    return _box.padding_for_nm(displacement_nm, cutoff_nm)
+    """The padding to hand `build_leg`: the rule from `abfe.box`, plus a margin to survive NPT.
+
+    The rule itself lives only in `abfe.box`; see `ATM_PADDING_MARGIN_NM` for why the exact
+    value cannot be used as a build instruction.
+    """
+    return _box.padding_for_nm(displacement_nm, cutoff_nm) + ATM_PADDING_MARGIN_NM
 
 
 def rebuild_for_atm(

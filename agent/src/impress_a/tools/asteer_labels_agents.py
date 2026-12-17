@@ -1,4 +1,4 @@
-"""The two physics-label adapters. **`md_label` now runs; `abfe_label` still refuses.**
+"""The two physics-label adapters. **Both now run** -- `md_label` since K6, `abfe_label` since S4.
 
 `toolkits/asteer_labels/` declares both tools completely — ports, parameters, metrics, QC gates,
 cost models — and `ToolSpec.entry` points here.
@@ -11,11 +11,12 @@ through `impress_a.md.protocol.measure` and reports what it measured. **It needs
 is not pip-installable — `delta_env_setup.sh` reports where it resolved from, and the agent
 refuses by name when it is absent rather than part-way through a build.
 
-**`abfe_label` still refuses, and the refusal is still the deliverable -- but WHAT it needs was
-restated on 2026-12-14, because two thirds of the old answer had stopped being true** (asteer
-rows 132, 205; episode `2026-12-14-abfe-first-leg`). It used to say it needed *"an ATM/alchemical
-engine, a GPU, and an equilibrated holo frame from `md_label`"*. Measured against the live VE and
-the runs on disk:
+**`abfe_label` RUNS as of S4, and the history of its refusal is worth keeping because each step
+of it was measured.** It used to say it needed *"an ATM/alchemical engine, a GPU, and an
+equilibrated holo frame from `md_label`"*; that was restated on 2026-12-14 when two thirds of it
+had stopped being true (asteer rows 132, 205; episode `2026-12-14-abfe-first-leg`), leaving only
+the sampling and the estimator -- which is what S4 built. Measured against the live VE and the
+runs on disk:
 
 * **the engine is here** -- OpenMM **8.6.1**, whose `ATMForce` is native (since 8.1), so nothing
   had to be installed and nothing external is wrapped;
@@ -26,9 +27,10 @@ the runs on disk:
   periodic box wants 6.5-8.5 nm. So the frame is **necessary and not sufficient**, and
   `impress_a.abfe` re-solvates rather than inherits.
 
-So `ABFELabelAgent.run` now resolves its inputs, sizes the box and **builds the ATM system**, and
-refuses after that, naming what is genuinely absent: **sampling across the lambda windows and a
-free-energy estimator over them**. The alternative shapes are still both worse:
+So `ABFELabelAgent.run` resolves its inputs, sizes the box, builds the ATM system, **samples
+every lambda window as an executable task and estimates over them with MBAR** -- the two things
+the 2026-12-14 refusal named. The shapes it was never allowed to take are still both worse, and
+the second is now enforced by code rather than by a refusal:
 
 * **Not declaring the tool until the body exists** would leave the chain's types, metric names
   and gates unsettled through three more episodes — the thing EI.21 was written to stop. A
@@ -40,6 +42,9 @@ free-energy estimator over them**. The alternative shapes are still both worse:
   truth, trains Model C against itself, and leaves no `__superseded` trail saying where the real
   measurement should have been. `toolkits/mock/` is where a stand-in belongs, under
   `toolkit: mock`, where gate 6 refuses it from a campaign declaring `tool_delivery: real`.
+  **What enforces this now the tool runs**: `abfe.estimate` OMITS `dg_abfe` when there is none
+  rather than defaulting it, and `_abfe_payload` passes the omission through, so a leg that
+  measured nothing fails `metrics_reported` instead of reporting a 0 kcal/mol binder.
 
 **The refusal happens at parameterize time, which is the only layer that can catch the root
 input.** `md_label` is a root — the complex arrives as the `design_dir` *parameter* — and nothing
@@ -337,6 +342,71 @@ class MDLabelAgent(TaskAgent):
         return protocol.as_task_result(protocol.Measured.load(str(work)))
 
 
+#: Fixed allowance for everything in an ATM leg that is not window sampling: resolving the
+#: inputs, measuring and checking the box, building the system, and the MBAR solve at the end.
+#:
+#: **Sized from the ABFE first leg** (job `25290622`), where the build -- box measurement,
+#: ligand location, ATMForce assembly -- was the whole run and completed inside a minute. 600 s
+#: is a wide margin on that, and the estimator is seconds on a few thousand samples.
+ABFE_SETUP_ALLOWANCE_S = 600.0
+
+#: Seconds of bound per nanosecond of TOTAL sampling, across every window.
+#:
+#: **The same 300 s/ns `md_label` uses, and for the same measured reason**: 126 s/ns on an A100
+#: at the 4 fs HMR timestep (job `25179321`), with the margin covering two jobs sharing a card
+#: (~1.2x, row 192). ATM is a larger system than the apo leg and cross-evaluates every sample
+#: at every window, so this is if anything tight rather than generous -- which is the direction
+#: a bound should err when the alternative is a leg killed mid-estimate.
+ABFE_SECONDS_PER_NS = 300.0
+
+
+def _abfe_timeout_s(params: dict[str, Any]) -> float:
+    """The wall bound, DERIVED from what was asked for rather than a constant.
+
+    A fixed timeout is the thing that makes a 64-window production leg look like a hang; the
+    point of rows 199/200 is that the bound and the work are the same decision.
+    """
+    windows = int(params.get("n_lambda_windows") or 22)
+    ns_each = float(params.get("ns_per_window") or 2.0)
+    return ABFE_SETUP_ALLOWANCE_S + ABFE_SECONDS_PER_NS * max(0.0, windows * ns_each)
+
+
+def _abfe_payload(work: str) -> dict[str, Any]:
+    """Read the child's `abfe_label.json` back, refusing an absent or skewed one by name.
+
+    The artifact IS the return channel -- the same contract `Measured.load` carries for
+    `md_label` -- so there is no second serialisation format to keep in step with this one.
+    """
+    import json  # noqa: PLC0415
+
+    from ..abfe.__main__ import LABEL_FILENAME  # noqa: PLC0415
+
+    path = os.path.join(work, LABEL_FILENAME)
+    if not os.path.exists(path):
+        raise LabelAdapterNotImplemented(
+            f"abfe_label: the child exited without writing {LABEL_FILENAME} at {path}. Its "
+            "stderr is the thing to read and `run_cmd` keeps it; a leg that refused names "
+            "what it refused on"
+        )
+    with open(path) as fh:
+        payload = json.load(fh)
+    metrics = dict(payload.get("metrics") or {})
+    return {
+        "result": "abfe_label",
+        "count": 1,
+        "outputs": {},
+        "metrics": metrics,
+        # What produced them -- the window count, the device, the platform, the pymbar
+        # version -- for the same reason `md_label` records its device and sampling: a corpus
+        # outlives the checkout that produced it.
+        #
+        # No `model_versions`: that key is the SURROGATE attribution backlog 211 carries, and
+        # a label supersedes a prediction rather than making one. An empty dict here would
+        # claim this tool asked a model and got nothing.
+        "provenance": payload.get("provenance") or {},
+    }
+
+
 class ABFELabelAgent(TaskAgent):
     """ATM alchemical transfer → the measured ΔG that supersedes Model C's prediction.
 
@@ -346,55 +416,48 @@ class ABFELabelAgent(TaskAgent):
     """
 
     async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
+        """Sample the windows as an executable task, then estimate over them.
+
+        **THE REFUSAL IS GONE BECAUSE THE THING IT NAMED EXISTS** (S4). It said this tool
+        needed *"sampling across its lambda windows and a free-energy estimator over them"*;
+        `impress_a.abfe.sample` and `impress_a.abfe.estimate` are those two things, and the
+        CLI that runs them is `python -m impress_a.abfe`.
+        """
         # A root under L1, whatever the port says. See `_require_structure`.
         structure = _require_structure(self.spec.id, req, params)
 
-        # **The refusal moved rather than went** (asteer rows 132, 205; episode
-        # 2026-12-14-abfe-first-leg). It used to fire here, naming an engine this project did
-        # not have. Measured 2026-12-14: the VE holds OpenMM 8.6.1 and `openmm.ATMForce` is
-        # native to it, and every md_label holo leg on disk carries the equilibrated frame. So
-        # the body now does the work it can actually do -- resolve the leg, size a box ATM can
-        # use, build the system -- and refuses AFTER it, for the reason that is true.
-        #
-        # **The refusal is still `LabelAdapterNotImplemented`, unconditionally, and that is a
-        # contract rather than a detail.** `test_labels_toolkit` asserts this tool refuses with
-        # that type for EITHER route to the structure, including a path that does not exist --
-        # because what is being reported is the state of the tool, not the state of the
-        # caller's files. So the diagnostic below cannot change which exception comes out; it
-        # can only add what it learned to the message. Letting an input error escape instead
-        # would mean a campaign that passes a bad path gets a different failure class from one
-        # that passes a good one, for a tool that cannot run in either case.
-        detail = ""
-        try:
-            from ..abfe import atm as _atm  # noqa: PLC0415
-            from ..abfe import inputs as _inputs  # noqa: PLC0415
+        import sys  # noqa: PLC0415
 
-            resolved = _inputs.resolve(
-                structure,
-                md_params_dir=str(params.get("md_params_dir") or ""),
-                ligand_params_path=str(params.get("ligand_params_path") or ""),
-            )
-            _atm.build(resolved, n_lambda_windows=int(params.get("n_lambda_windows", 22)))
-        except Exception as exc:  # noqa: BLE001 -- see the contract note above
-            # Broad on purpose: ANY failure here is still a tool that is not implemented, and
-            # the type name travels in the message so nothing is hidden by the catch.
-            detail = (
-                f" (the inputs were not usable here, so the build was not reached: "
-                f"{type(exc).__name__}: {exc})"
-            )
-        else:
-            detail = (
-                " The inputs for this request resolve and the ATM system BUILDS -- box sized, "
-                "ligand located, ATMForce assembled -- so what is missing is only the sampling."
-            )
+        from ._subprocess import run_cmd, workdir_for  # noqa: PLC0415
 
-        raise _refuse(
-            self.spec.id,
-            "sampling across its lambda windows and a free-energy estimator over them. The "
-            "ATM engine is present (OpenMM ATMForce) and the equilibrated holo frame is "
-            "present; what does not exist yet is the sampling that would produce dg_abfe and "
-            "the UWHAM/MBAR estimate over the windows." + detail,
-            "the sampling episode, which also takes the estimator decision (pymbar in the "
-            "pinned VE, or UWHAM in-repo) and must run the windows through run_cmd as an "
-            "executable task, never in-process on an adapter thread (asteer rows 199, 200)",
-        )
+        # **THE WINDOWS GO OUT AS AN EXECUTABLE TASK, NEVER IN PROCESS** (asteer rows 199,
+        # 200). `make_node` places every `run_cmd` command on the `compute` route with its GPU
+        # and thread share, while a function task owns a `local` pool thread for its whole
+        # lifetime -- and that pool is four threads for the entire campaign (row 198). An ATM
+        # leg is the most expensive thing this project runs, and starting it the way
+        # `md_label` started is the one mistake already paid for in full: no device, no wall
+        # bound, `launcher.records` empty on all 78 labels on disk, and no crash isolation.
+        work = workdir_for(req, self.spec.id)
+        n_windows = int(params.get("n_lambda_windows") or 0)
+        ns_per_window = float(params.get("ns_per_window") or 0.0)
+        cmd = [
+            sys.executable, "-m", "impress_a.abfe",
+            "--structure", str(structure),
+            "--out-dir", str(work),
+            "--md-params-dir", str(params.get("md_params_dir") or ""),
+            "--ligand-params-path", str(params.get("ligand_params_path") or ""),
+            "--seed", str(int(params.get("seed") or getattr(req, "seed", None) or 0)),
+        ]
+        # **Passed only when the caller set one.** The spec carries the defaults (22 windows,
+        # 2.0 ns) and so does the CLI; writing either here a third time is the second-default
+        # mistake `md_replicates` already carries a note about.
+        if n_windows:
+            cmd += ["--n-lambda-windows", str(n_windows)]
+        if ns_per_window:
+            cmd += ["--ns-per-window", repr(ns_per_window)]
+
+        await run_cmd(cmd, cwd=str(work),
+                      timeout_s=_abfe_timeout_s(params))
+        # The child already wrote the artifact; this refuses an absent or skewed one BY NAME
+        # rather than letting a `KeyError` surface three frames away.
+        return _abfe_payload(str(work))

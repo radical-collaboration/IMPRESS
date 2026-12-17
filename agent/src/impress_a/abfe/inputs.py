@@ -289,3 +289,30 @@ def _leg_nonbonded(leg: str) -> Dict[str, Any]:
             elif isinstance(node, list):
                 stack.extend(node)
     return {}
+
+
+def rebind(inputs: AbfeInputs, leg: Any) -> AbfeInputs:
+    """The same leg, pointed at an ATM-sized rebuild of it.
+
+    **Everything that came from K1 is carried unchanged** -- the ligand resname, the parameter
+    directory, the mol2 -- because re-solvating changes the water around the complex and
+    nothing about the ligand. Only the files move, and `nonbonded` moves with them: it is a
+    property of the parameters in THIS prmtop, and re-deriving it from module constants is how
+    a system would quietly acquire the wrong cutoffs (`md.system.equilibrate` carries the same
+    note).
+
+    `source_leg` keeps naming the ORIGINAL leg, because that is the measurement this label is
+    about; the rebuild is an implementation detail of hosting the displacement, and
+    `LegPaths.notes` already records the padding it was rebuilt at.
+    """
+    return AbfeInputs(
+        source_leg=inputs.source_leg,
+        prmtop=str(getattr(leg, "prmtop", "") or inputs.prmtop),
+        inpcrd=str(getattr(leg, "inpcrd", "") or inputs.inpcrd),
+        equilibrated_pdb=str(getattr(leg, "equilibrated_pdb", "") or inputs.equilibrated_pdb),
+        equilibrated_xml=str(getattr(leg, "state_xml", "") or inputs.equilibrated_xml),
+        ligand_resname=inputs.ligand_resname,
+        params_dir=inputs.params_dir,
+        ligand_mol2=inputs.ligand_mol2,
+        nonbonded=dict(getattr(leg, "nonbonded", None) or inputs.nonbonded),
+    )

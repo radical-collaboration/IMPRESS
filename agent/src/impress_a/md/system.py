@@ -325,6 +325,20 @@ def _split_complex(complex_pdb: str, out_dir: str, resname: str, leg: str) -> tu
                 continue
             if _is_protein_hydrogen(line):
                 continue
+            if line[12:16].strip() == "OXT":
+                # **Dropped for exactly the reason the hydrogens are**: tleap builds the
+                # C-terminal oxygen itself, from the `CGLU`-style variant template, and a
+                # PDB that already carries one makes it load the plain template instead --
+                # which then has no type for the atom it was handed. Measured on job
+                # `25411873`: *"FATAL: Atom .R<GLU 97>.A<OXT 16> does not have a type"*.
+                #
+                # **It had never been hit because of what feeds this.** `md_label` splits a
+                # BOLTZ complex, which carries no OXT -- the holo leg on disk that tleap
+                # accepted has zero, and tleap added it. ABFE's re-solvation is the first
+                # caller to pass an EQUILIBRATED pdb back in, and OpenMM writes the system it
+                # built, terminal oxygen included. So this is a round-trip that could not
+                # happen until something re-read what the protocol had written.
+                continue
             protein.append(line)
     protein_path = os.path.join(out_dir, "protein.pdb")
     with open(protein_path, "w") as handle:
