@@ -16,7 +16,9 @@ for the four measured consequences `md_label` paid for before rows 199/200 moved
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -27,6 +29,10 @@ from typing import Any, Dict, List
 #: wrote, so there is no second serialisation format to keep in step.
 SAMPLES_FILENAME = "abfe_samples.json"
 
+#: Boltzmann's constant, kJ/mol/K -- the same value `estimate.py` carries, repeated rather
+#: than imported so the sampler does not depend on the estimator.
+_KB_KJ_PER_MOL_K = 0.00831446261815324
+
 #: Steps between saved frames. 1000 at a 2 fs timestep is 2 ps, matching the frame spacing
 #: `md_label` settled on in the sampling-provenance episode -- so the two labels' frames are
 #: comparable rather than accidentally different.
@@ -35,6 +41,104 @@ STEPS_PER_SAMPLE = 1000
 #: Equilibration steps at each window before any sample is kept, so a window is not measured
 #: while it is still relaxing from the previous lambda.
 EQUILIBRATION_STEPS = 500
+
+#: Annealing from the bound end to the alchemical intermediate, picoseconds. **ATM's own
+#: value**, and the only number in the shortened protocol that is NOT shortened: it is cheap
+#: against a multi-ns leg and it is what makes the rest possible.
+#:
+#: **WHY ANY OF THIS EXISTS (row 219 (d)).** Episodes E2-E4 each made the leg more correct and
+#: none made it runnable: the terminal window went 311.93 kT, then exactly `u1` at 1.75e10
+#: kJ/mol, then 1.5e11 kJ/mol on a corrected box. All three are one physical fact -- **the
+#: displaced ligand overlaps water, 0.0364 nm from its nearest neighbour** -- and no schedule,
+#: unit or restraint moves a water molecule. Only sampling does, and the sampler had no way to
+#: reach those configurations: it started every leg from the BOUND frame and gave each window
+#: 1 ps to relax. Annealing to `Lambda1 = Lambda2 = 1/2` is what evacuates the displaced site,
+#: because at the intermediate the system must accommodate `u0` and `u1` at once.
+ANNEAL_PS = 250.0
+
+#: Simulation time between exchange attempts, picoseconds. ATM's own value, unchanged.
+EXCHANGE_PS = 5.0
+
+#: The leading fraction of each replica's trajectory discarded before anything is estimated.
+#:
+#: **A baseline, shortened with the legs.** ATM discards the first 5 ns of 10 -- half -- but
+#: its legs are five times ours, and the annealing above does part of the same job. What would
+#: move this is `min_window_overlap` or `cycle_closure_kcal` from a real leg, which is why
+#: neither is tuned here.
+EQUILIBRATION_FRACTION = 0.2
+
+
+def exchange_pairs(cycle: int, n_states: int) -> List[tuple]:
+    """Neighbouring state pairs to try this cycle: even pairs, then odd, alternating.
+
+    Every pair must get a turn or part of the ladder is starved, and attempting ALL neighbours
+    at once is wrong rather than merely greedy -- a state cannot be swapped twice in one round,
+    so overlapping pairs would make the result depend on the order they were visited in.
+    Alternating the two disjoint sets is the standard fix and keeps each round independent.
+    """
+    start = cycle % 2
+    return [(i, i + 1) for i in range(start, n_states - 1, 2)]
+
+
+def swap_delta(row_a: Any, row_b: Any, state_a: int, state_b: int, kt_kj: float) -> float:
+    """The reduced-potential cost of swapping two replicas between their states.
+
+    `row_r[k]` is replica `r`'s current configuration evaluated at state `k`, kJ/mol -- which
+    is a row of the cross-evaluation `sample` already performs to fill `u_kn`. **So replica
+    exchange needs no second energy evaluation**, which is most of why it is a small change.
+
+        Delta = [u_i(x_b) + u_j(x_a)] - [u_i(x_a) + u_j(x_b)]
+
+    Negative means the swap is downhill and is always taken. **Symmetric in the two replicas
+    by construction**, and a test asserts it: an asymmetric acceptance would bias the ladder
+    in one direction and break detailed balance silently.
+    """
+    i, j = int(state_a), int(state_b)
+    return (float(row_b[i]) + float(row_a[j])
+            - float(row_a[i]) - float(row_b[j])) / float(kt_kj)
+
+
+def file_rows_by_state(rows_by_state: List[List[List[float]]], rows: List[List[float]],
+                       assignment: List[int]) -> None:
+    """File each replica's row under THE STATE IT WAS SAMPLED AT, not under the replica.
+
+    **The subtlest thing in replica exchange, and it fails silently.** `assignment[replica]` is
+    the state that replica occupied while it was stepped, so that is the column of `u_kn` its
+    row belongs to. Filing under the replica index instead would pool rows drawn from DIFFERENT
+    Hamiltonians into one column, and MBAR would not refuse -- it would return a confident,
+    wrong free energy.
+
+    **It is a function, and not three lines inline, because of row 220.** Inline, the two
+    indices are interchangeable without any test noticing: measured, swapping them left the
+    whole suite green. A seam is what makes the mutation bite.
+    """
+    for replica, state_index in enumerate(assignment):
+        rows_by_state[state_index].append(rows[replica])
+
+
+def attempt_exchanges(assignment: List[int], rows: List[List[float]], kt_kj: float,
+                      rng: Any, cycle: int) -> tuple:
+    """One round of neighbour swaps. Returns the new assignment and what was tried.
+
+    `assignment[r]` is the state replica `r` currently occupies. Returns
+    `(assignment, [(state_i, state_j, accepted), ...])`, so the caller can report acceptance
+    per pair -- **a ladder that never mixes is the failure mode of this whole method**, and it
+    has to be visible in the artifact rather than inferred from a bad free energy.
+    """
+    occupant = {state: replica for replica, state in enumerate(assignment)}
+    out = list(assignment)
+    tried = []
+    for state_i, state_j in exchange_pairs(cycle, len(assignment)):
+        a, b = occupant.get(state_i), occupant.get(state_j)
+        if a is None or b is None:
+            continue
+        delta = swap_delta(rows[a], rows[b], state_i, state_j, kt_kj)
+        accepted = delta <= 0.0 or rng.random() < math.exp(-delta)
+        if accepted:
+            out[a], out[b] = state_j, state_i
+            occupant[state_i], occupant[state_j] = b, a
+        tried.append((state_i, state_j, bool(accepted)))
+    return out, tried
 
 
 def _progress(message: str) -> None:
@@ -191,69 +295,142 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
         context.setState(openmm.XmlSerializer.deserialize(fh.read()))
     context.setVelocitiesToTemperature(temperature_k * unit.kelvin)
 
-    steps_total = max(1, int(round(ns_per_window * 1e6 / timestep_fs)))
-    n_samples = max(1, steps_total // STEPS_PER_SAMPLE)
+    kt_kj = _KB_KJ_PER_MOL_K * float(temperature_k)
+    n_states = len(schedule)
+    half = n_states // 2
+    exchange_steps = max(1, int(round(EXCHANGE_PS * 1000.0 / timestep_fs)))
+    total_steps = max(exchange_steps, int(round(ns_per_window * 1e6 / timestep_fs)))
+    n_cycles = max(1, total_steps // exchange_steps)
+    discard = int(n_cycles * EQUILIBRATION_FRACTION)
 
-    _progress(f"start: {len(schedule)} windows x {n_samples} samples x "
-              f"{STEPS_PER_SAMPLE} steps (+{EQUILIBRATION_STEPS} eq), "
-              f"{system.getNumParticles()} particles, "
-              f"platform {context.getPlatform().getName()}")
-    report_every = max(1, n_samples // 10)
-
-    out: List[WindowSamples] = []
-    for index, params in enumerate(schedule):
-        window_started = time.time()
+    def _set(params):
         for name, value in params.items():
             try:
                 context.setParameter(name, float(value))
             except Exception as exc:  # noqa: BLE001
                 raise SamplingFailed(
-                    f"window {index} could not set ATM parameter {name!r}: {exc}. The "
-                    "schedule and the force's own parameter names disagree, which would "
-                    "otherwise sample the SAME state n times and estimate zero"
+                    f"could not set ATM parameter {name!r}: {exc}. The schedule and the "
+                    "force's own parameter names disagree, which would otherwise sample the "
+                    "SAME state n times and estimate zero"
                 ) from exc
-        integrator.step(EQUILIBRATION_STEPS)
 
-        rows: List[List[float]] = []
-        for _ in range(n_samples):
-            integrator.step(STEPS_PER_SAMPLE)
-            # The cross-evaluation. Reading the energy at every lambda from ONE configuration
-            # is what fills a row of `u_kn`; without it there is only the diagonal and no
-            # estimator can run.
+    # ---- ANNEALING ----------------------------------------------------------------------
+    # Walk LEG 1's OWN STATES to the alchemical intermediate. This is not a second lambda path
+    # invented here: it is the first half of the ladder, run fast. At Lambda1 = Lambda2 = 1/2
+    # the system must accommodate u0 and u1 at once, which is what evacuates the water sitting
+    # where the displaced ligand has to go.
+    anneal_started = time.time()
+    anneal_steps = max(1, int(round(ANNEAL_PS * 1000.0 / timestep_fs)))
+    per_state = max(1, anneal_steps // max(1, half))
+    _progress(f"annealing: {ANNEAL_PS:.0f} ps over {half} states to the intermediate "
+              f"({per_state} steps each)")
+    for index in range(half):
+        _set(schedule[index])
+        integrator.step(per_state)
+    anneal_seconds = round(time.time() - anneal_started, 3)
+    _progress(f"annealed in {anneal_seconds:.1f} s; at Lambda1=Lambda2="
+              f"{schedule[half - 1].get('Lambda1', 0.0):.2f}")
+
+    # Every replica starts from the ANNEALED configuration, not from the bound frame. That is
+    # the point of annealing: the far windows are entered from a box that has already made
+    # room for the displaced ligand.
+    annealed = context.getState(getPositions=True, getVelocities=True)
+    states = [annealed] * n_states
+    assignment = list(range(n_states))          # assignment[replica] -> state
+
+    _progress(f"start: {n_states} replicas x {n_cycles} cycles x {exchange_steps} steps "
+              f"({EXCHANGE_PS:.0f} ps), discarding the first {discard}, "
+              f"{system.getNumParticles()} particles, "
+              f"platform {context.getPlatform().getName()}")
+
+    rows_by_state: List[List[List[float]]] = [[] for _ in range(n_states)]
+    seconds_by_state = [0.0] * n_states
+    attempts: Dict[str, List[int]] = {}
+    visited = [{i} for i in range(n_states)]
+    rng = random.Random(seed if seed is not None else 0)
+    report_every = max(1, n_cycles // 10)
+
+    for cycle in range(n_cycles):
+        rows: List[List[float]] = [[] for _ in range(n_states)]
+        for replica in range(n_states):
+            replica_started = time.time()
+            state_index = assignment[replica]
+            context.setState(states[replica])
+            _set(schedule[state_index])
+            integrator.step(exchange_steps)
+            # The cross-evaluation, which fills a row of u_kn AND is exactly the matrix the
+            # exchange test needs -- so replica exchange costs no second energy evaluation.
             row: List[float] = []
             for other in schedule:
-                for name, value in other.items():
-                    context.setParameter(name, float(value))
-                energy = context.getState(getEnergy=True).getPotentialEnergy()
-                row.append(energy.value_in_unit(unit.kilojoule_per_mole))
-            # Put the sampling state back before stepping on.
-            for name, value in params.items():
-                context.setParameter(name, float(value))
-            rows.append(row)
-            if len(rows) % report_every == 0 or len(rows) == n_samples:
-                elapsed = time.time() - window_started
-                simulated_ns = (EQUILIBRATION_STEPS + len(rows) * STEPS_PER_SAMPLE) \
-                    * timestep_fs * 1e-6
-                _progress(f"window {index}/{len(schedule)}: sample {len(rows)}/{n_samples}, "
-                          f"{elapsed:.1f} s, {simulated_ns / elapsed * 86400:.2f} ns/day effective (incl. cross-eval)")
+                _set(other)
+                row.append(context.getState(getEnergy=True).getPotentialEnergy()
+                           .value_in_unit(unit.kilojoule_per_mole))
+            rows[replica] = row
+            states[replica] = context.getState(getPositions=True, getVelocities=True)
+            seconds_by_state[state_index] += time.time() - replica_started
 
-        out.append(WindowSamples(window=index, lambda1=float(params.get("Lambda1", 0.0)),
-                                 energies_kj=rows,
-                                 seconds=round(time.time() - window_started, 3)))
+        # Filed BEFORE the exchange, under the assignment the stepping actually used.
+        if cycle >= discard:
+            file_rows_by_state(rows_by_state, rows, assignment)
 
-    _progress(f"done: {len(out)} windows in {time.time() - started:.1f} s")
+        assignment, tried = attempt_exchanges(assignment, rows, kt_kj, rng, cycle)
+        for state_i, state_j, accepted in tried:
+            key = f"{state_i}-{state_j}"
+            counts = attempts.setdefault(key, [0, 0])
+            counts[0] += 1
+            counts[1] += int(accepted)
+        for replica, state_index in enumerate(assignment):
+            visited[replica].add(state_index)
+
+        if (cycle + 1) % report_every == 0 or cycle + 1 == n_cycles:
+            elapsed = time.time() - started
+            done = (cycle + 1) * exchange_steps * n_states * timestep_fs * 1e-6
+            taken = sum(c[1] for c in attempts.values())
+            offered = sum(c[0] for c in attempts.values()) or 1
+            _progress(f"cycle {cycle + 1}/{n_cycles}: {elapsed:.1f} s, "
+                      f"{done / elapsed * 86400:.2f} ns/day aggregate (incl. cross-eval), "
+                      f"exchange acceptance {taken / offered:.2f}")
+
+    out = [WindowSamples(window=index,
+                         lambda1=float(schedule[index].get("Lambda1", 0.0)),
+                         energies_kj=rows_by_state[index],
+                         seconds=round(seconds_by_state[index], 3))
+           for index in range(n_states)]
+
+    # MIXING, REPORTED RATHER THAN INFERRED. A ladder that never exchanges is the failure mode
+    # of this whole method, and it looks exactly like a ladder that did -- same artifact, same
+    # window count, a free energy that is simply wrong. These are what distinguish them.
+    acceptance = {key: round(c[1] / c[0], 4) for key, c in sorted(attempts.items()) if c[0]}
+    traversed = sum(1 for seen in visited if len(seen) == n_states)
+    _progress(f"done: {n_cycles} cycles in {time.time() - started:.1f} s; "
+              f"{traversed}/{n_states} replicas visited every state")
+
     leg = SampledLeg(
         windows=out,
         temperature_k=float(temperature_k),
         ns_per_window=float(ns_per_window),
         timestep_fs=float(timestep_fs),
-        steps_per_sample=STEPS_PER_SAMPLE,
+        steps_per_sample=exchange_steps,
         device=_device_report(context),
         seconds=round(time.time() - started, 3),
         provenance={
-            "n_windows": len(schedule),
-            "samples_per_window": n_samples,
-            "equilibration_steps": EQUILIBRATION_STEPS,
+            "n_windows": n_states,
+            "sampling": "Hamiltonian replica exchange",
+            "n_cycles": n_cycles,
+            "exchange_ps": EXCHANGE_PS,
+            "exchange_steps": exchange_steps,
+            "cycles_discarded": discard,
+            "equilibration_fraction": EQUILIBRATION_FRACTION,
+            "anneal_ps": ANNEAL_PS,
+            "anneal_seconds": anneal_seconds,
+            # What the annealing DID, not only what it was asked for -- a provenance key that
+            # records the request alone cannot tell a run that annealed from one that skipped
+            # it, which is a mutation that measured no effect until these two were added.
+            "anneal_steps_per_state": per_state,
+            "anneal_states": half,
+            "exchange_acceptance": acceptance,
+            "replicas_visiting_every_state": traversed,
+            "samples_per_state": [len(r) for r in rows_by_state],
             "platform": context.getPlatform().getName(),
             "seed": seed,
         },

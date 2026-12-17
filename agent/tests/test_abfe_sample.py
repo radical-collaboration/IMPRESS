@@ -1,0 +1,280 @@
+"""Annealing and Hamiltonian replica exchange -- row 219 (d).
+
+**`sample.py` had no test file at all before this one.** That is the shape row 220 had just
+cost a GPU hour for: `rebuild_for_atm` was untested because it needed tleap, and two mutations
+against it left the whole suite green. The sampling loop needs a GPU and a solvated box for the
+same reason, so the parts that can be tested without one are separated out and tested here, and
+the loop itself is exercised end to end on a system small enough to run in a second.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+
+import pytest
+
+from impress_a.abfe import sample as smp
+
+openmm = pytest.importorskip("openmm", reason="the sampling loop needs OpenMM")
+unit = pytest.importorskip("openmm.unit", reason="the sampling loop needs OpenMM")
+
+
+class _Rng:
+    """A random source with a scripted sequence, so acceptance is checkable rather than likely."""
+
+    def __init__(self, values):
+        self._values = list(values)
+
+    def random(self):
+        return self._values.pop(0) if self._values else 1.0
+
+
+def test_exchange_attempts_alternate_even_and_odd_pairs():
+    """A-3: every neighbouring pair must get a turn, and no round may overlap itself.
+
+    Attempting ALL neighbours at once is wrong rather than merely greedy: a state cannot be
+    swapped twice in one round, so overlapping pairs would make the outcome depend on the order
+    they happened to be visited in. The two disjoint sets alternate instead.
+    """
+    assert smp.exchange_pairs(0, 6) == [(0, 1), (2, 3), (4, 5)]
+    assert smp.exchange_pairs(1, 6) == [(1, 2), (3, 4)]
+    assert smp.exchange_pairs(2, 6) == smp.exchange_pairs(0, 6)
+
+    # Disjoint within a round, and the union over two rounds is every neighbouring pair.
+    for n in (4, 8, 22):
+        for cycle in (0, 1):
+            flat = [s for pair in smp.exchange_pairs(cycle, n) for s in pair]
+            assert len(flat) == len(set(flat)), "a state was offered twice in one round"
+        both = set(smp.exchange_pairs(0, n)) | set(smp.exchange_pairs(1, n))
+        assert both == {(i, i + 1) for i in range(n - 1)}, "a pair is never tried"
+
+
+def test_the_swap_cost_is_symmetric_in_the_two_replicas():
+    """A-2: an asymmetric acceptance would bias the ladder and break detailed balance silently.
+
+    Delta is defined as the cost of the swap, so exchanging which replica is called which --
+    AND which state is called which, together -- must leave it unchanged.
+    """
+    row_a = [10.0, 12.0, 15.0, 19.0]
+    row_b = [11.0, 11.5, 14.0, 20.0]
+    kt = 2.5
+    forward = smp.swap_delta(row_a, row_b, 1, 2, kt)
+    mirrored = smp.swap_delta(row_b, row_a, 2, 1, kt)
+    assert forward == pytest.approx(mirrored)
+
+    # And it is what it says it is, computed by hand in reduced units.
+    assert forward == pytest.approx(((11.5 + 15.0) - (12.0 + 14.0)) / 2.5)
+
+    # Two replicas already in the same state cost nothing to "swap".
+    assert smp.swap_delta(row_a, row_b, 2, 2, kt) == pytest.approx(0.0)
+
+
+def test_a_downhill_swap_is_always_taken_and_an_uphill_one_is_taken_with_its_boltzmann_weight():
+    """A-2: the Metropolis rule itself, against a scripted random source."""
+    kt = 1.0
+    # Downhill: state 0 prefers b and state 1 prefers a, so the swap is favourable.
+    downhill_a = [5.0, 0.0]
+    downhill_b = [0.0, 5.0]
+    assert smp.swap_delta(downhill_a, downhill_b, 0, 1, kt) < 0
+    moved, tried = smp.attempt_exchanges([0, 1], [downhill_a, downhill_b], kt, _Rng([]), 0)
+    assert moved == [1, 0] and tried == [(0, 1, True)]
+
+    # Uphill by exactly 1 kT: taken when the draw is below e^-1, refused when above.
+    up_a = [0.0, 0.5]
+    up_b = [0.5, 0.0]
+    delta = smp.swap_delta(up_a, up_b, 0, 1, kt)
+    assert delta == pytest.approx(1.0)
+    taken, _ = smp.attempt_exchanges([0, 1], [up_a, up_b], kt, _Rng([math.exp(-1) - 1e-6]), 0)
+    refused, _ = smp.attempt_exchanges([0, 1], [up_a, up_b], kt, _Rng([math.exp(-1) + 1e-6]), 0)
+    assert taken == [1, 0]
+    assert refused == [0, 1], "an uphill swap above its Boltzmann weight must be refused"
+
+
+def test_the_assignment_stays_a_permutation_however_many_rounds_run():
+    """Two replicas in one state, or a state with none, would corrupt every column of u_kn."""
+    rng = random.Random(7)
+    n = 8
+    assignment = list(range(n))
+    for cycle in range(200):
+        rows = [[rng.gauss(0.0, 5.0) for _ in range(n)] for _ in range(n)]
+        assignment, _ = smp.attempt_exchanges(assignment, rows, 2.5, rng, cycle)
+        assert sorted(assignment) == list(range(n)), f"not a permutation after cycle {cycle}"
+
+
+def _tiny_leg(n_states=4):
+    """A two-particle ATM system and a schedule, small enough to step in a test."""
+    from impress_a.abfe import atm
+
+    system = openmm.System()
+    system.addParticle(1.0)
+    system.addParticle(1.0)
+    bond = openmm.CustomBondForce("50.0*r^2")
+    bond.addBond(0, 1, [])
+    system.addForce(bond)
+
+    force = openmm.ATMForce(
+        0.0, 0.0, atm.ALPHA_PER_KJ / unit.kilojoule_per_mole,
+        atm.UH_KJ * unit.kilojoule_per_mole, atm.W0_KJ * unit.kilojoule_per_mole,
+        atm.UMAX_KJ * unit.kilojoule_per_mole, atm.UBCORE_KJ * unit.kilojoule_per_mole,
+        atm.ACORE, 1.0)
+    zero = openmm.Vec3(0.0, 0.0, 0.0) * unit.nanometer
+    force.addParticle(zero, zero)
+    force.addParticle(openmm.Vec3(0.3, 0.0, 0.0) * unit.nanometer, zero)
+    import copy
+    force.addForce(copy.deepcopy(bond))
+    system.removeForce(0)
+    system.addForce(force)
+
+    class _Built:
+        pass
+
+    built = _Built()
+    built.system = system
+    built.schedule = atm.lambda_schedule(n_states)
+    built.ligand_indices = [1]
+    return built
+
+
+def _state_xml(tmp_path, built):
+    context = openmm.Context(built.system, openmm.VerletIntegrator(1.0 * unit.femtosecond),
+                             openmm.Platform.getPlatformByName("Reference"))
+    context.setPositions([openmm.Vec3(0, 0, 0), openmm.Vec3(0.2, 0, 0)] * unit.nanometer)
+    path = tmp_path / "equilibrated.xml"
+    path.write_text(openmm.XmlSerializer.serialize(
+        context.getState(getPositions=True, getVelocities=True)))
+
+    class _In:
+        equilibrated_xml = str(path)
+    return _In()
+
+
+def test_the_whole_loop_anneals_exchanges_and_can_be_estimated(tmp_path, monkeypatch):
+    """A-1, A-5, A-6: the first end-to-end test this module has had.
+
+    Shortened so it runs in a test rather than an hour -- the protocol constants are what is
+    being short-circuited, not the code path. Everything else is the shipped loop.
+    """
+    from impress_a.abfe import estimate as est
+
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    # Two particles do not need a GPU, and asking for one costs 55 s of kernel-launch latency
+    # per run of this test, measured. `sample` deliberately selects NO platform -- the device
+    # is Dragon's to place (asteer rows 199, 203) -- so this is set in the ENVIRONMENT, where
+    # OpenMM reads it, rather than by giving the shipped code a platform argument that would
+    # let someone pin a device in process.
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+    built = _tiny_leg(4)
+    leg = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                     temperature_k=300.0, timestep_fs=1.0, seed=5)
+
+    assert len(leg.windows) == 4
+    # A-1: annealing ran, over LEG 1's OWN STATES, and the steps it took are the steps the
+    # constant asks for -- not merely that the constant was copied into provenance. Setting
+    # `anneal_steps = 0` left this test green until the second assertion was added.
+    assert leg.provenance["anneal_ps"] == 0.2
+    assert leg.provenance["anneal_seconds"] >= 0.0
+    assert leg.provenance["anneal_states"] == 2, "leg 1 of a four-state ladder is two states"
+    assert leg.provenance["anneal_steps_per_state"] == int(0.2 * 1000.0 / 1.0) // 2
+    assert leg.provenance["sampling"] == "Hamiltonian replica exchange"
+    # Asserted so a silently-ignored env var shows up as a failure rather than as a
+    # test that merely got slow.
+    assert leg.provenance["platform"] == "Reference"
+
+    # A-5: mixing is REPORTED. A ladder that never exchanges looks exactly like one that did
+    # -- same artifact, same window count, a free energy that is simply wrong.
+    acceptance = leg.provenance["exchange_acceptance"]
+    # Non-empty, and every neighbouring pair of a four-state ladder is reported: an empty dict
+    # satisfied the subset and the all() vacuously, so both mutations below went unnoticed.
+    assert set(acceptance) == {"0-1", "1-2", "2-3"}, "a pair was never offered, or not reported"
+    assert all(0.0 <= v <= 1.0 for v in acceptance.values())
+    assert 0 <= leg.provenance["replicas_visiting_every_state"] <= 4
+    assert leg.provenance["cycles_discarded"] == int(
+        leg.provenance["n_cycles"] * smp.EQUILIBRATION_FRACTION)
+
+    # Every row is a full cross-evaluation, which is what makes this MBAR and not a diagonal.
+    rows = leg.energies()
+    assert sum(len(r) for r in rows) == sum(leg.provenance["samples_per_state"])
+    for per_state in rows:
+        for row in per_state:
+            assert len(row) == 4
+
+    # A-6: the artifact round-trips and the estimator reads it.
+    leg.save(str(tmp_path))
+    again = smp.SampledLeg.load(str(tmp_path))
+    assert again.provenance["n_cycles"] == leg.provenance["n_cycles"]
+    result = est.estimate(again.energies(), again.temperature_k)
+    assert result.n_lambda == 4
+
+
+def test_a_sample_is_filed_under_the_state_it_was_sampled_at_not_the_replica():
+    """A-4, and it is the subtlest thing in this episode.
+
+    Under exchange a replica changes state. Filing a row under the replica would pool rows
+    drawn from DIFFERENT Hamiltonians into one column of `u_kn`, and MBAR would not refuse --
+    it would return a confident, wrong number.
+
+    **This test exists in this shape because the first version of it did not bite.** It
+    re-implemented the filing instead of calling it, so transposing the two indices in the
+    shipped loop left the whole suite green -- measured, and the same shape row 220 had just
+    cost a GPU hour for. `file_rows_by_state` is a seam for exactly this.
+    """
+    # Replica 0 sits at state 2, replica 1 at state 0, replica 2 at state 1: every replica is
+    # somewhere other than its own index, so the identity mapping cannot pass by accident.
+    assignment = [2, 0, 1]
+    rows = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
+    by_state = [[] for _ in range(3)]
+    smp.file_rows_by_state(by_state, rows, assignment)
+
+    assert by_state[2] == [[0.0, 0.0, 0.0]], "replica 0 was at state 2, so its row belongs there"
+    assert by_state[0] == [[1.0, 1.0, 1.0]]
+    assert by_state[1] == [[2.0, 2.0, 2.0]]
+
+    # And it accumulates rather than replacing, since every cycle files one row per state.
+    smp.file_rows_by_state(by_state, rows, assignment)
+    assert [len(r) for r in by_state] == [2, 2, 2]
+
+
+def test_the_shipped_loop_files_through_that_seam(tmp_path, monkeypatch):
+    """A-4 again, against the real loop: the seam has to be the one the sampler uses.
+
+    A pure function nothing calls is the other half of the row 220 shape. This records every
+    call the loop makes and checks the assignment handed over is the one the stepping used.
+    """
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+    seen = []
+    real = smp.file_rows_by_state
+
+    def _spy(rows_by_state, rows, assignment):
+        seen.append(list(assignment))
+        return real(rows_by_state, rows, assignment)
+
+    monkeypatch.setattr(smp, "file_rows_by_state", _spy)
+    built = _tiny_leg(4)
+    leg = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                     temperature_k=300.0, timestep_fs=1.0, seed=5)
+
+    assert seen, "the loop never filed through the seam, so the seam proves nothing"
+    assert len(seen) == leg.provenance["n_cycles"] - leg.provenance["cycles_discarded"]
+    for assignment in seen:
+        assert sorted(assignment) == list(range(4)), "a filed assignment was not a permutation"
+
+
+def test_the_shortened_protocol_is_the_decision_that_was_taken():
+    """The user's decision of 2026-12-17, pinned so a later edit is a visible one.
+
+    ATM's own 10 ns a state would be 84.5 GPU-h at the measured 1,383 s/ns against a declared
+    18, so the protocol is shortened rather than the cost re-declared. What is NOT shortened is
+    the annealing and the exchange interval -- both are ATM's own values, because both are
+    cheap against a multi-ns leg.
+    """
+    assert smp.ANNEAL_PS == 250.0, "ATM's own annealing length"
+    assert smp.EXCHANGE_PS == 5.0, "ATM's own exchange interval"
+    # Shortened from ATM's 50 %, because the legs are five times shorter and the annealing
+    # does part of the same job.
+    assert 0.0 < smp.EQUILIBRATION_FRACTION < 0.5
