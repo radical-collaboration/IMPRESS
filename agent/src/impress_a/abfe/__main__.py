@@ -37,6 +37,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 from dataclasses import asdict
 
@@ -78,6 +79,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _stage(name: str, started: float) -> None:
+    """Mark a stage boundary on stderr, flushed, so a killed leg says which stage it died in.
+
+    Job `25412002` was killed by its timeout with a 0-byte log: the files on disk showed the
+    equilibration had finished, and nothing showed whether `atm.build` or the sampler held the
+    remaining ~43 minutes.
+    """
+    print(f"[abfe {time.strftime('%H:%M:%S')}] {name} (+{time.time() - started:.1f} s)",
+          file=sys.stderr, flush=True)
+
+
 def _needs_rebuild(resolved, args) -> bool:
     """Whether this leg's own box can host the displacement, asked BEFORE rebuilding.
 
@@ -107,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--out-dir is not usable: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    t0 = time.time()
     try:
         from ..md import system as _system
         from . import atm as _atm
@@ -138,7 +151,9 @@ def main(argv: list[str] | None = None) -> int:
         # **It costs about 2.5x the water**, which `solvate` reports rather than leaving to be
         # inferred from a leg that ran long, and it costs an equilibration: a freshly solvated
         # box has no equilibrated state, and sampling one would measure the relaxation.
+        _stage("resolved inputs", t0)
         if _needs_rebuild(resolved, args):
+            _stage("rebuilding at ATM padding", t0)
             rebuilt_dir = os.path.join(args.out_dir, "atm_box")
             leg = _solvate.rebuild_for_atm(
                 resolved, out_dir=rebuilt_dir, amberhome=args.amberhome)
@@ -146,8 +161,10 @@ def main(argv: list[str] | None = None) -> int:
                 leg, platform=args.platform or "CUDA",
                 npt_ps=args.equilibrate_ps, hmr=False, seed=args.seed or 0)
             resolved = _inputs.rebind(resolved, leg)
+            _stage("rebuilt and equilibrated", t0)
 
         built = _atm.build(resolved, n_lambda_windows=args.n_lambda_windows)
+        _stage("ATM system built", t0)
         leg = _sample.sample(
             built, resolved,
             ns_per_window=args.ns_per_window,
@@ -156,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
         )
         leg.save(args.out_dir)
+        _stage("sampled and saved", t0)
         result = _estimate.estimate(
             leg.energies(), leg.temperature_k,
             provenance={**(built.provenance or {}), **(leg.provenance or {}),

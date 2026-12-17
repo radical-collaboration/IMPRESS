@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List
@@ -34,6 +35,16 @@ STEPS_PER_SAMPLE = 1000
 #: Equilibration steps at each window before any sample is kept, so a window is not measured
 #: while it is still relaxing from the previous lambda.
 EQUILIBRATION_STEPS = 500
+
+
+def _progress(message: str) -> None:
+    """One line on stderr, flushed, so a killed leg still shows how far it got.
+
+    **Why this exists: job `25412002`.** Its CLI ran ~43 minutes past equilibration, was killed
+    by the script's own timeout, and left a 0-byte log -- so nothing could say whether it was
+    on window 0 or window 7. `run_cmd` keeps stderr, so these lines also reach the adapter.
+    """
+    print(f"[abfe.sample {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
 class SamplingFailed(RuntimeError):
@@ -183,6 +194,12 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     steps_total = max(1, int(round(ns_per_window * 1e6 / timestep_fs)))
     n_samples = max(1, steps_total // STEPS_PER_SAMPLE)
 
+    _progress(f"start: {len(schedule)} windows x {n_samples} samples x "
+              f"{STEPS_PER_SAMPLE} steps (+{EQUILIBRATION_STEPS} eq), "
+              f"{system.getNumParticles()} particles, "
+              f"platform {context.getPlatform().getName()}")
+    report_every = max(1, n_samples // 10)
+
     out: List[WindowSamples] = []
     for index, params in enumerate(schedule):
         window_started = time.time()
@@ -213,11 +230,18 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
             for name, value in params.items():
                 context.setParameter(name, float(value))
             rows.append(row)
+            if len(rows) % report_every == 0 or len(rows) == n_samples:
+                elapsed = time.time() - window_started
+                simulated_ns = (EQUILIBRATION_STEPS + len(rows) * STEPS_PER_SAMPLE) \
+                    * timestep_fs * 1e-6
+                _progress(f"window {index}/{len(schedule)}: sample {len(rows)}/{n_samples}, "
+                          f"{elapsed:.1f} s, {simulated_ns / elapsed * 86400:.2f} ns/day effective (incl. cross-eval)")
 
         out.append(WindowSamples(window=index, lambda1=float(params.get("Lambda1", 0.0)),
                                  energies_kj=rows,
                                  seconds=round(time.time() - window_started, 3)))
 
+    _progress(f"done: {len(out)} windows in {time.time() - started:.1f} s")
     leg = SampledLeg(
         windows=out,
         temperature_k=float(temperature_k),
