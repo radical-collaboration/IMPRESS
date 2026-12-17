@@ -379,11 +379,16 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # NaN` on the first exchange step, and left NOTHING that could say whether the annealing
     # had helped -- the annealed state was a local that went out of scope. Answering "did 250
     # ps clear the overlap?" then costs another GPU hour. It costs one `getState` here.
-    try:
-        with open(os.path.join(out_dir or ".", ANNEALED_FILENAME), "w") as fh:
-            fh.write(openmm.XmlSerializer.serialize(annealed))
-    except OSError as exc:  # noqa: BLE001  -- a leg must not die for want of a diagnostic
-        _progress(f"could not save the annealed frame: {exc}")
+    # **Only when there is a leg directory to put it in.** `out_dir or "."` wrote it into the
+    # working directory instead, which on a login node means into the repository -- caught by
+    # `git status` after this very change, which is exactly how a library comes to litter the
+    # tree of whoever imports it.
+    if out_dir:
+        try:
+            with open(os.path.join(out_dir, ANNEALED_FILENAME), "w") as fh:
+                fh.write(openmm.XmlSerializer.serialize(annealed))
+        except OSError as exc:  # noqa: BLE001  -- a leg must not die for want of a diagnostic
+            _progress(f"could not save the annealed frame: {exc}")
     _progress(f"annealing moved u0 {u0_before:.4e} -> {_perturbation(atm_force, context)[1]:.4e}"
               f" and u1 {u1_before:.4e} -> {_perturbation(atm_force, context)[0]:.4e} kJ/mol")
 

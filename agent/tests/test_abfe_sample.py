@@ -329,3 +329,26 @@ def test_the_annealed_frame_is_saved_so_the_next_run_need_not_re_earn_it(tmp_pat
     assert (tmp_path / smp.ANNEALED_FILENAME).exists()
     text = (tmp_path / smp.ANNEALED_FILENAME).read_text()
     assert "<State" in text and "Positions" in text
+
+
+def test_without_an_out_dir_nothing_is_written_to_the_working_directory(tmp_path, monkeypatch):
+    """A library that writes into the CWD litters the tree of whoever imports it.
+
+    The first version of the annealed-frame save used `out_dir or "."`, and two tests in this
+    file promptly left an `abfe_annealed.xml` in the repository root. **It was caught by
+    `git status`, not by a test** -- which is the whole reason this one exists.
+    """
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+    built = _tiny_leg(4)
+    state_dir = tmp_path / "inputs"
+    state_dir.mkdir()
+    inputs = _state_xml(state_dir, built)
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    smp.sample(built, inputs, ns_per_window=0.001, timestep_fs=1.0, seed=5)
+    assert list(work.iterdir()) == [], "no out_dir was given, so nothing may be written here"
