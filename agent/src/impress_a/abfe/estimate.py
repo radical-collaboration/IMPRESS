@@ -208,13 +208,24 @@ def _reraise_pymbar(exc: BaseException, n_states: int) -> None:
 
 
 def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: float,
-             *, provenance: Dict[str, Any] | None = None) -> FreeEnergyEstimate:
+             *, provenance: Dict[str, Any] | None = None,
+             standard_state_kcal: float | None = None) -> FreeEnergyEstimate:
     """MBAR over every window, returning the end-to-end ΔG and the overlap that qualifies it.
 
     **The sign convention, stated because it is the easy thing to get silently wrong.** ATM's
     lambda runs from the ligand bound (λ=0) to displaced into bulk (λ=1), so MBAR's
     `f_k[-1] - f_k[0]` is the free energy of REMOVING the ligand. `dg_abfe` is a binding free
     energy, which is the negative of that, and is reported in kcal/mol.
+
+    **`standard_state_kcal` is ADDED, and omitting it is a real choice rather than a default.**
+    The ligand is confined by a flat-bottom restraint to `V_site`, in the unbound leg as well
+    as the bound one, where a real unbound ligand would roam the whole 1 M standard-state
+    volume -- so the raw transfer energy is more negative than the truth and
+    `restraints.standard_state_correction_kcal` is the amount to add back. Passing `None`
+    leaves `dg_kcal` as the **raw transfer energy**, which is what an unrestrained system or an
+    analytic fixture should get; provenance records which of the two happened, so no label is
+    ambiguous about it. The uncorrected value is kept there either way, so a reader can undo
+    the correction without re-running anything.
     """
     import numpy as np  # noqa: PLC0415
 
@@ -259,7 +270,8 @@ def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: fl
     removal_kj = float(delta_f[0, -1]) * kt_kj
     sem_kj = float(d_delta_f[0, -1]) * kt_kj
     # Binding is the negative of removal; see the docstring.
-    dg_kcal = -removal_kj * KCAL_PER_KJ
+    dg_raw_kcal = -removal_kj * KCAL_PER_KJ
+    dg_kcal = dg_raw_kcal + (0.0 if standard_state_kcal is None else float(standard_state_kcal))
     sem_kcal = abs(sem_kj) * KCAL_PER_KJ
 
     # Inside the same conversion, because `compute_overlap` normalises the same weight matrix
@@ -296,7 +308,13 @@ def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: fl
         provenance={**(provenance or {}), "estimator": "pymbar.MBAR",
                     "temperature_k": float(temperature_k),
                     "pymbar_version": _pymbar_version(),
-                    "cycle_closure_signed_kcal": closure_signed},
+                    "cycle_closure_signed_kcal": closure_signed,
+                    # BOTH, ALWAYS. A label that carried only the corrected number could not
+                    # be re-read if the site definition ever changed, and one that carried
+                    # only the raw number would be mistaken for a binding free energy.
+                    "dg_uncorrected_kcal": dg_raw_kcal,
+                    "standard_state_kcal": standard_state_kcal,
+                    "standard_state_applied": standard_state_kcal is not None},
     )
 
 

@@ -362,3 +362,57 @@ def test_a_ladder_with_no_junction_omits_the_closure_rather_than_zeroing_it():
     assert result.refused == ""
     assert result.cycle_closure_kcal is None
     assert "cycle_closure_kcal" not in result.as_metrics()
+
+
+def test_the_standard_state_correction_is_added_and_both_numbers_survive():
+    """R-7 (row 219 (c)): a label must say what was added, and be undoable.
+
+    `dg_abfe` is a BINDING free energy, which means it carries the standard-state correction.
+    But the correction depends on a site radius that is a baseline and could move, so a label
+    that carried only the corrected number could never be re-read against a new definition --
+    and one that carried only the raw number would be mistaken for a binding free energy.
+    Both go to provenance, always, along with whether the correction happened at all.
+    """
+    samples = _harmonic_samples([10.0, 400.0, 16000.0], 500, 300.0)
+    plain = est.estimate(samples, temperature_k=300.0)
+    corrected = est.estimate(samples, temperature_k=300.0, standard_state_kcal=0.75)
+
+    assert corrected.dg_kcal == pytest.approx(plain.dg_kcal + 0.75, abs=1e-9)
+    # The uncertainty is a property of the sampling and the correction is a constant, so the
+    # correction must NOT inflate it.
+    assert corrected.sem_kcal == pytest.approx(plain.sem_kcal, abs=1e-12)
+
+    assert corrected.provenance["standard_state_applied"] is True
+    assert corrected.provenance["standard_state_kcal"] == pytest.approx(0.75)
+    assert corrected.provenance["dg_uncorrected_kcal"] == pytest.approx(plain.dg_kcal, abs=1e-9)
+
+    # Omitting it is a real choice and is recorded as one, not left to be inferred from a
+    # missing key: an analytic fixture and an unrestrained system should get no correction.
+    assert plain.provenance["standard_state_applied"] is False
+    assert plain.provenance["standard_state_kcal"] is None
+    assert plain.provenance["dg_uncorrected_kcal"] == pytest.approx(plain.dg_kcal, abs=1e-12)
+
+
+def test_the_cli_path_passes_a_correction_computed_from_the_restraints_own_tolerance():
+    """R-7: the wiring, because a correction nobody passes is a correction nobody applies.
+
+    `estimate` cannot know whether the system behind an energy matrix was restrained, so the
+    default is "no correction" and the CLI -- which built that system -- is what supplies one.
+    That makes the wiring the thing to test, and it is one line that is easy to lose.
+    """
+    import inspect
+
+    from impress_a.abfe import __main__ as cli
+    from impress_a.abfe import restraints as rst
+
+    source = inspect.getsource(cli)
+    assert "standard_state_kcal=" in source, (
+        "the CLI no longer passes a standard-state correction, so every label it writes "
+        "reports a raw transfer energy under the name dg_abfe"
+    )
+    assert "standard_state_correction_kcal" in source
+
+    # And the number that wiring produces is the one the restraint's own tolerance implies.
+    assert rst.standard_state_correction_kcal(300.0) == pytest.approx(
+        -(est.KB_KJ_PER_MOL_K * 300.0 * est.KCAL_PER_KJ)
+        * math.log(rst.site_volume_a3(rst.CM_TOL_A) / rst.standard_volume_a3()))

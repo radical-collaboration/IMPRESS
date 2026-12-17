@@ -174,10 +174,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         leg.save(args.out_dir)
         _stage("sampled and saved", t0)
+        # THE CORRECTION IS PASSED HERE, NOT DEFAULTED INSIDE THE ESTIMATOR (row 219 (c)).
+        # `estimate` is a pure estimator over an energy matrix and has no way to know whether
+        # the system it came from was restrained; this CLI built that system, so this is the
+        # one place that knows. `atm.build` always adds the restraint, so a leg from this path
+        # always gets the correction -- and `standard_state_applied` in provenance says so.
+        from . import restraints as _restraints
         result = _estimate.estimate(
             leg.energies(), leg.temperature_k,
             provenance={**(built.provenance or {}), **(leg.provenance or {}),
                         "device": leg.device, "sampling_seconds": leg.seconds},
+            standard_state_kcal=_restraints.standard_state_correction_kcal(leg.temperature_k),
         )
     except Exception as exc:  # noqa: BLE001 - sorted into refusal vs crash just below
         # Refusals of the tool are exit 3; anything else is 4, with the traceback. The two are

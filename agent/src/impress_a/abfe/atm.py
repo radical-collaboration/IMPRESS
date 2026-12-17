@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Sequence
 
 from . import box as _box
+from . import restraints as _restraints
 
 __all__ = ["AtmBuildFailed", "AtmSystem", "build", "lambda_schedule", "provenance"]
 
@@ -123,6 +124,9 @@ class AtmSystem:
     schedule: List[Dict[str, float]] = field(default_factory=list)
     #: The box measurement this was built against.
     box_report: Any = None
+    #: What the site restraint and the positional restraints were built over, including how far
+    #: the ligand centroid sits from the pocket centroid.
+    restraints: Any = None
     provenance: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -323,6 +327,20 @@ def build(
             system.removeForce(index)
     system.addForce(atm)
 
+    # THE RESTRAINTS GO IN AFTER, AND THE ORDER IS THE WHOLE POINT (row 219 (b)). Everything
+    # above was moved INTO the ATMForce; these two must stay in the System, because a force
+    # inside the ATMForce is evaluated at the displaced coordinates too -- and a site restraint
+    # evaluated there would be violated by the full 22 A displacement instead of restraining
+    # anything. AToM does the same: `AtomUtils.addVsiteRestraintForceCMCM` ends
+    # `self.system.addForce(force)`. See `abfe/restraints.py` for why that also makes the
+    # restraint cancel from every free-energy difference, which is correct and not a defect.
+    with open(inputs.equilibrated_xml) as handle:
+        state = openmm.XmlSerializer.deserialize(handle.read())
+    positions_nm = [[float(v) for v in row] for row in
+                    state.getPositions().value_in_unit(unit.nanometer)]
+    restraint_report = _restraints.add_restraints(
+        system, prmtop.topology, positions_nm, ligand_indices)
+
     schedule = lambda_schedule(n_lambda_windows)
     return AtmSystem(
         system=system,
@@ -330,9 +348,11 @@ def build(
         displacement_nm=[round(v, 4) for v in vector],
         schedule=schedule,
         box_report=report,
+        restraints=restraint_report,
         provenance=provenance(
             inputs=inputs, report=report, vector=vector, cutoff_nm=cutoff,
             n_windows=len(schedule), openmm_version=openmm.version.version,
+            restraints=restraint_report,
         ),
     )
 
@@ -345,6 +365,7 @@ def provenance(
     cutoff_nm: float,
     n_windows: int,
     openmm_version: str,
+    restraints: Any = None,
 ) -> Dict[str, Any]:
     """What was built, inspectable without rebuilding it.
 
@@ -372,6 +393,10 @@ def provenance(
             "at Lambda1 = Lambda2 = 0, so window 0 is exactly u0 and the last is exactly u1"
         ),
         "n_legs": 2,
+        # The site, and the standard state it defines -- one decision, so one block.
+        "restraints": (restraints.as_dict() if hasattr(restraints, "as_dict") else restraints),
+        "site_volume_a3": round(_restraints.site_volume_a3(), 4),
+        "standard_volume_a3": round(_restraints.standard_volume_a3(), 4),
         # BOTH UNITS, because a label on disk is read by someone who has only the label.
         # ATM states these in kcal/mol and OpenMM takes kJ/mol, and row 218 is what one unit
         # alone costs: a reader of `umax_kj: 200.0` could not tell a correct build from the
