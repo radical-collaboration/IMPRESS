@@ -307,3 +307,58 @@ def test_the_refusal_is_one_the_cli_turns_into_exit_3():
         "a third-party exception in the refusal tuple would make the CLI's exit-code contract "
         "depend on another project's class names"
     )
+
+
+def test_the_cycle_closure_is_the_gap_between_the_two_intermediate_states():
+    """S-5 (row 219): the metric the spec declared in 2026-11 and nothing ever produced.
+
+    ATM's ladder is two legs meeting at an alchemical intermediate. The last state of leg 1 and
+    the first of leg 2 carry the same `Lambda1 = Lambda2 = 1/2` and differ only in `Direction`,
+    so they are **nominally the same thermodynamic state** and their free-energy difference
+    should be zero. It is not, whenever the softcore is doing real work: ATM's `u_sc` caps
+    above and not below, so `u_sc(u) != -u_sc(-u)` and the two legs see different potentials at
+    the junction.
+
+    That makes this a read on **whether the softcore is being asked to do too much**, which is
+    a different question from `min_window_overlap` and is why both are declared.
+
+    The fixture puts a deliberate step between states 3 and 4 of an 8-state ladder, so the
+    closure has a value this test knows independently of the estimator.
+    """
+    kt_kcal = est.KB_KJ_PER_MOL_K * 300.0 * est.KCAL_PER_KJ
+    step_kt = 2.0
+    # Eight states, flat except for one step at the junction: f_k rises by `step_kt` between
+    # state 3 and state 4 and nowhere else.
+    offsets = [0.0, 0.0, 0.0, 0.0, step_kt, step_kt, step_kt, step_kt]
+    samples = _shifted(_harmonic_samples([25.0] * 8, 600, 300.0),
+                       [o * est.KB_KJ_PER_MOL_K * 300.0 for o in offsets])
+
+    result = est.estimate(samples, temperature_k=300.0)
+    assert result.refused == "", result.refused
+    assert result.cycle_closure_kcal is not None, "an even ladder has a junction to report"
+    assert result.cycle_closure_kcal == pytest.approx(step_kt * kt_kcal, abs=0.05), (
+        f"closure reads {result.cycle_closure_kcal}, and the fixture put "
+        f"{step_kt * kt_kcal:.4f} kcal/mol between the two intermediate states"
+    )
+    # A magnitude, because "closure" names how far from closing. The sign is kept in
+    # provenance rather than discarded.
+    assert result.cycle_closure_kcal >= 0.0
+    assert result.provenance["cycle_closure_signed_kcal"] == pytest.approx(
+        result.cycle_closure_kcal, abs=1e-9)
+
+    # And it reaches the label, which is the whole point of the spec declaring it.
+    assert result.as_metrics()["cycle_closure_kcal"] == pytest.approx(
+        result.cycle_closure_kcal)
+
+
+def test_a_ladder_with_no_junction_omits_the_closure_rather_than_zeroing_it():
+    """An odd state count has no two-state junction, so there is nothing to report.
+
+    `lambda_schedule` cannot produce one -- it refuses an odd window count -- but `estimate` is
+    callable on any matrix, and reporting 0.0 would say "the cycle closes perfectly" about a
+    ladder that has no cycle. Omitted, never defaulted, as the dataclass docstring requires.
+    """
+    result = est.estimate(_harmonic_samples([25.0] * 5, 400, 300.0), temperature_k=300.0)
+    assert result.refused == ""
+    assert result.cycle_closure_kcal is None
+    assert "cycle_closure_kcal" not in result.as_metrics()

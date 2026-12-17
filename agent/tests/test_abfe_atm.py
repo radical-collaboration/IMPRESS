@@ -19,6 +19,7 @@ and says nothing about whether a real re-solvated system samples well.
 """
 from __future__ import annotations
 
+import copy
 import os
 
 import pytest
@@ -26,6 +27,7 @@ import pytest
 from impress_a.abfe import atm, box
 
 openmm = pytest.importorskip("openmm", reason="the ATM build needs OpenMM")
+unit = pytest.importorskip("openmm.unit", reason="the ATM build needs OpenMM")
 
 _REAL_LEG = os.environ.get("ABFE_TEST_HOLO_LEG", "")
 _RESNAME = os.environ.get("ABFE_TEST_RESNAME", "ALR")
@@ -44,14 +46,29 @@ def test_the_engine_this_episode_claims_is_present_is_actually_present():
 
 @pytest.mark.parametrize("windows", [8, 22, 64])
 def test_the_schedule_has_one_entry_per_window_at_the_spec_s_bounds(windows):
-    """8, 22 and 64 are the spec's min, default and max."""
+    """8, 22 and 64 are the spec's min, default and max.
+
+    **REWRITTEN BY ROW 219, AND THE OLD ASSERTIONS WERE RIGHT WHEN WRITTEN.** This test used to
+    assert `Lambda1 == Lambda2` on every window, with the comment *"separating them is a second
+    decision, not taken here"*. That decision is now taken: ATM's arrangement is two legs whose
+    middle states hold the two apart, and holding them equal multiplies the softplus term by
+    zero. It also asserted `Lambda1` rising monotonically from 0 to 1, which described a single
+    linear leg; the two-leg ladder never exceeds one half and comes back down.
+
+    What survives is what the old test was really protecting -- one entry per window, and the
+    ends pinned -- so that is what is asserted, against the new ends.
+    """
     schedule = atm.lambda_schedule(windows)
     assert len(schedule) == windows
-    lambdas = [entry["Lambda1"] for entry in schedule]
-    assert lambdas[0] == pytest.approx(0.0) and lambdas[-1] == pytest.approx(1.0)
-    assert lambdas == sorted(lambdas)
-    # Lambda1 and Lambda2 are held equal: separating them is a second decision, not taken here.
-    assert all(e["Lambda1"] == e["Lambda2"] for e in schedule)
+    # Both ends are now Lambda1 = Lambda2 = 0: the bound state, and via Direction = -1 the
+    # unbound one. Neither end carries any softcore at all.
+    for end in (schedule[0], schedule[-1]):
+        assert end["Lambda1"] == pytest.approx(0.0)
+        assert end["Lambda2"] == pytest.approx(0.0)
+    # Nothing in either leg exceeds one half; the intermediate is the maximum.
+    assert max(e["Lambda1"] for e in schedule) == pytest.approx(0.5)
+    assert max(e["Lambda2"] for e in schedule) == pytest.approx(0.5)
+    assert {e["Direction"] for e in schedule} == {1.0, -1.0}
 
 
 def test_the_softplus_parameters_are_named_constants_rather_than_inlined_numbers():
@@ -292,3 +309,153 @@ def test_the_provenance_reports_both_units_so_a_label_can_be_read_alone():
     assert soft["kj_per_kcal"] == 4.184
     assert soft["umax_kj"] == pytest.approx(soft["umax_kcal"] * soft["kj_per_kcal"])
     assert soft["alpha_per_kj"] == pytest.approx(soft["alpha_per_kcal"] / soft["kj_per_kcal"])
+
+
+#: AToM-OpenMM's own ABFE schedule, transcribed from
+#: ``examples/ABFE/temoa-g1/temoa-g1_asyncre.cntl`` -- (Direction, Lambda1, Lambda2) for each of
+#: its 22 states, in order. **This is an EXTERNAL table and is the point of the test below.**
+#: `lambda_schedule` generalises a rule across the spec's 8-64 bound; checking that rule against
+#: itself would prove nothing, so it is checked against the numbers ATM publishes.
+_ATOM_TEMOA_G1 = [
+    (+1, 0.00, 0.00), (+1, 0.00, 0.10), (+1, 0.00, 0.20), (+1, 0.00, 0.30),
+    (+1, 0.00, 0.40), (+1, 0.00, 0.50), (+1, 0.10, 0.50), (+1, 0.20, 0.50),
+    (+1, 0.30, 0.50), (+1, 0.40, 0.50), (+1, 0.50, 0.50),
+    (-1, 0.50, 0.50), (-1, 0.40, 0.50), (-1, 0.30, 0.50), (-1, 0.20, 0.50),
+    (-1, 0.10, 0.50), (-1, 0.00, 0.50), (-1, 0.00, 0.40), (-1, 0.00, 0.30),
+    (-1, 0.00, 0.20), (-1, 0.00, 0.10), (-1, 0.00, 0.00),
+]
+
+
+def test_the_schedule_reproduces_atoms_own_twenty_two_state_table():
+    """S-1 (row 219): the two-leg arrangement, checked against ATM rather than against itself.
+
+    `lambda_schedule` does not hard-code this table -- it generalises a rule, so that the
+    spec's 8-64 window bound means something -- and a rule checked against its own output is
+    not checked at all. At 22 windows the rule must land on ATM's published numbers.
+    """
+    schedule = atm.lambda_schedule(22)
+    assert len(schedule) == len(_ATOM_TEMOA_G1) == 22
+    got = [(int(e["Direction"]), round(e["Lambda1"], 10), round(e["Lambda2"], 10))
+           for e in schedule]
+    want = [(d, round(a, 10), round(b, 10)) for d, a, b in _ATOM_TEMOA_G1]
+    assert got == want, (
+        "the generated schedule and AToM's temoa-g1 table disagree; first difference at state "
+        f"{next(i for i, (g, w) in enumerate(zip(got, want)) if g != w)}"
+    )
+
+
+@pytest.mark.parametrize("n", [8, 10, 12, 22, 32, 64])
+def test_both_legs_are_equal_and_mirror_each_other(n):
+    """S-2: the structure the arrangement depends on, at every width the spec allows."""
+    schedule = atm.lambda_schedule(n)
+    assert len(schedule) == n
+    half = n // 2
+    leg1, leg2 = schedule[:half], schedule[half:]
+    assert len(leg1) == len(leg2) == half, "the two legs must carry the same number of states"
+    assert all(e["Direction"] == 1.0 for e in leg1)
+    assert all(e["Direction"] == -1.0 for e in leg2)
+
+    # Leg 2 is leg 1 reversed. If this ever fails the ladder is no longer a cycle and
+    # `cycle_closure_kcal` is measuring two different things.
+    for a, b in zip(leg1, reversed(leg2)):
+        assert a["Lambda1"] == pytest.approx(b["Lambda1"])
+        assert a["Lambda2"] == pytest.approx(b["Lambda2"])
+
+    # The ends are the real Hamiltonians: Lambda1 = Lambda2 = 0 zeroes both the softplus term
+    # and `Lambda2 * usc`, leaving u0 at one end and -- via Direction = -1 -- u1 at the other.
+    for end in (schedule[0], schedule[-1]):
+        assert end["Lambda1"] == 0.0 and end["Lambda2"] == 0.0
+    # And the junction: both intermediate states sit at one half.
+    for mid in (schedule[half - 1], schedule[half]):
+        assert mid["Lambda1"] == pytest.approx(0.5)
+        assert mid["Lambda2"] == pytest.approx(0.5)
+
+
+def test_an_odd_window_count_refuses_rather_than_rounding():
+    """S-6: two legs cannot be equal at an odd count, and rounding would be a silent rename.
+
+    Determination 2 of this project is that a silent rename is a defect and a declared
+    transcode is not. Quietly sampling 21 windows when 22 were asked for, or the reverse, is
+    the same shape: the artifact would say one thing and the run would have done another.
+    """
+    with pytest.raises(atm.AtmBuildFailed) as excinfo:
+        atm.lambda_schedule(21)
+    message = str(excinfo.value)
+    assert "EVEN" in message
+    assert "20" in message and "22" in message, "the refusal should name the counts that work"
+    # And the lower bound still refuses, now at two states per leg rather than two in total.
+    with pytest.raises(atm.AtmBuildFailed):
+        atm.lambda_schedule(3)
+
+
+def test_the_two_ends_of_the_ladder_are_the_exact_bound_and_unbound_hamiltonians():
+    """S-3: what the single linear leg could not express, on a system small enough to assert.
+
+    **The old schedule's far end was never the unbound state.** At `Lambda1 = Lambda2 = 1` and
+    `Direction = +1` the potential is `u0 + usc(u1 - u0)`, and `usc` saturates at `Umax` -- so
+    the terminal Hamiltonian was a CAPPED STAND-IN that differed from the true `u1` by whatever
+    the cap discarded. On job `25418364`'s own frame that difference is 1.75e10 kJ/mol.
+
+    Two particles are enough to show it, and are the system OpenMM's own `ATMForce`
+    documentation uses. The displaced particle's interaction is the whole perturbation, so
+    `u0` and `u1` are known independently of the force being tested.
+
+    Note for anyone extending this: **`getPerturbationEnergy` returns `(u1, u0, energy)`**, in
+    that order. Reading it as `(u0, u1, ...)` silently swaps the bound and unbound states and
+    makes every number here look wrong in a way that is hard to attribute.
+    """
+    system = openmm.System()
+    system.addParticle(1.0)
+    system.addParticle(1.0)
+    bond = openmm.CustomBondForce("100.0*r^2")
+    bond.addBond(0, 1, [])
+    system.addForce(bond)
+
+    force = openmm.ATMForce(
+        0.0, 0.0, atm.ALPHA_PER_KJ / unit.kilojoule_per_mole,
+        atm.UH_KJ * unit.kilojoule_per_mole, atm.W0_KJ * unit.kilojoule_per_mole,
+        atm.UMAX_KJ * unit.kilojoule_per_mole, atm.UBCORE_KJ * unit.kilojoule_per_mole,
+        atm.ACORE, 1.0,
+    )
+    zero = openmm.Vec3(0.0, 0.0, 0.0) * unit.nanometer
+    force.addParticle(zero, zero)
+    force.addParticle(openmm.Vec3(2.0, 0.0, 0.0) * unit.nanometer, zero)
+    force.addForce(copy.deepcopy(bond))
+    system.removeForce(0)
+    system.addForce(force)
+
+    integrator = openmm.VerletIntegrator(1.0 * unit.femtosecond)
+    context = openmm.Context(system, integrator, openmm.Platform.getPlatformByName("Reference"))
+    context.setPositions([openmm.Vec3(0, 0, 0), openmm.Vec3(0.5, 0, 0)] * unit.nanometer)
+
+    def energy(params):
+        for name, value in params.items():
+            context.setParameter(name, float(value))
+        return (context.getState(getEnergy=True).getPotentialEnergy()
+                .value_in_unit(unit.kilojoule_per_mole))
+
+    u1, u0, _ = force.getPerturbationEnergy(context)
+    u1 = u1.value_in_unit(unit.kilojoule_per_mole)
+    u0 = u0.value_in_unit(unit.kilojoule_per_mole)
+    # r = 0.5 bound, r = 2.5 displaced, under 100 r^2: 25 and 625. The 600 kJ/mol
+    # perturbation is deliberately ABOVE `Ubcore` (418.4), because below it the softcore is
+    # the identity and the old linear form reaches u1 exactly -- measured, and the reason this
+    # test carries the assertion at the end.
+    assert u0 == pytest.approx(25.0, abs=1e-6)
+    assert u1 == pytest.approx(625.0, abs=1e-6)
+    assert u1 - u0 > atm.UBCORE_KJ, "below Ubcore the softcore does not cap and proves nothing"
+
+    schedule = atm.lambda_schedule(22)
+    assert energy(schedule[0]) == pytest.approx(u0, rel=1e-9), "window 0 must BE the bound state"
+    assert energy(schedule[-1]) == pytest.approx(u1, rel=1e-9), (
+        "the last window must BE the unbound state, which is what Direction = -1 buys"
+    )
+
+    # And the single linear leg's terminal state, which is what this replaces. The softcore
+    # caps a 200 kJ/mol perturbation well below itself, so it lands on neither endpoint.
+    old_end = energy({"Lambda1": 1.0, "Lambda2": 1.0, "Alpha": atm.ALPHA_PER_KJ,
+                      "Uh": atm.UH_KJ, "W0": atm.W0_KJ, "Direction": 1.0})
+    assert old_end != pytest.approx(u1, rel=1e-6), (
+        f"the old terminal state reads {old_end}, and if that equals u1 = {u1} this test has "
+        "stopped demonstrating anything -- pick a perturbation that exceeds Ubcore"
+    )

@@ -61,6 +61,15 @@ class FreeEnergyEstimate:
     sem_kcal: float | None = None
     n_lambda: int = 0
     min_window_overlap: float | None = None
+    #: **The two-leg junction discrepancy, kcal/mol.** ATM's ladder is two legs meeting at an
+    #: alchemical intermediate, and the last state of leg 1 and the first of leg 2 are
+    #: NOMINALLY THE SAME THERMODYNAMIC STATE -- `Lambda1 = Lambda2 = 1/2` on both. They are
+    #: equal only if the softcore is odd-symmetric, and ATM's **caps above and not below**, so
+    #: a configuration carrying a large clash breaks the symmetry. This is how far the cycle
+    #: misses closing, and a large value says the softcore is being asked to do too much rather
+    #: than that more sampling is owed. `None` when the ladder has no junction (an odd state
+    #: count cannot arise from `lambda_schedule`, but `estimate` is callable on any matrix).
+    cycle_closure_kcal: float | None = None
     #: Nearest-neighbour overlaps, window i with i+1, in schedule order.
     neighbour_overlaps: List[float] = field(default_factory=list)
     #: Per-window sample counts, so a leg that lost a window says so rather than averaging it
@@ -78,6 +87,8 @@ class FreeEnergyEstimate:
             out["dg_sem"] = float(self.sem_kcal)
         if self.min_window_overlap is not None:
             out["min_window_overlap"] = float(self.min_window_overlap)
+        if self.cycle_closure_kcal is not None:
+            out["cycle_closure_kcal"] = float(self.cycle_closure_kcal)
         return out
 
 
@@ -261,16 +272,31 @@ def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: fl
         raise
     neighbours = [float(overlap[i, i + 1]) for i in range(n_states - 1)]
 
+    # THE TWO-LEG JUNCTION. `lambda_schedule` emits two equal legs meeting at the alchemical
+    # intermediate, so states `mid-1` and `mid` carry the same `Lambda1 = Lambda2 = 1/2` and
+    # differ only in `Direction`. Their free-energy difference is therefore a measurement of
+    # how far the softcore's ONE-SIDED cap breaks a symmetry the arrangement assumes -- not a
+    # quantity that should be anything but zero. Reported as a magnitude, because "closure"
+    # names how far from closing; the signed value goes to provenance so nothing is discarded.
+    closure_kcal = None
+    closure_signed = None
+    if n_states >= 4 and n_states % 2 == 0:
+        mid = n_states // 2
+        closure_signed = float(delta_f[mid - 1, mid]) * kt_kj * KCAL_PER_KJ
+        closure_kcal = abs(closure_signed)
+
     return FreeEnergyEstimate(
         dg_kcal=dg_kcal,
         sem_kcal=sem_kcal,
         n_lambda=n_states,
         min_window_overlap=min(neighbours) if neighbours else None,
+        cycle_closure_kcal=closure_kcal,
         neighbour_overlaps=neighbours,
         samples_per_window=list(counts),
         provenance={**(provenance or {}), "estimator": "pymbar.MBAR",
                     "temperature_k": float(temperature_k),
-                    "pymbar_version": _pymbar_version()},
+                    "pymbar_version": _pymbar_version(),
+                    "cycle_closure_signed_kcal": closure_signed},
     )
 
 

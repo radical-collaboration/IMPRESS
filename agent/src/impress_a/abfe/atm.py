@@ -130,32 +130,88 @@ class AtmSystem:
         return len(self.schedule)
 
 
+def _leg_lambdas(s: float) -> tuple[float, float]:
+    """ATM's two alchemical parameters at fractional position `s` along ONE leg.
+
+    A leg ramps `Lambda2` from 0 to 1/2 over its first half with `Lambda1` held at 0, then
+    ramps `Lambda1` from 0 to 1/2 over its second half with `Lambda2` held at 1/2.
+
+    **This rule is not invented here: it is read off AToM-OpenMM's own 22-state table**
+    (`examples/ABFE/temoa-g1/temoa-g1_asyncre.cntl`) and reproduces all 22 rows exactly at
+    `m = 11`, which `test_abfe_atm.py` checks against the transcribed table rather than against
+    this formula. That is the point of transcribing it.
+
+    **Why the asymmetry is the whole mechanism.** OpenMM documents the ATM potential as
+
+        U = select(step(Direction), u0, u1)
+            + ((Lambda2 - Lambda1)/Alpha) * log(1 + exp(-Alpha*(usc - Uh)))
+            + Lambda2 * usc + W0
+
+    For large positive `usc` the log term vanishes and the slope in `usc` is `Lambda2`; for
+    large negative `usc` it goes linear and the slope is `Lambda1`, crossing over at `Uh`. So a
+    state with `Lambda1 = 0 < Lambda2` charges **nothing** for a favourable perturbation and
+    `Lambda2` for an unfavourable one. Holding the two equal -- which is what this package did
+    until row 219 -- multiplies the whole middle term by zero and throws that away, along with
+    any effect `Alpha` and `Uh` could have had.
+    """
+    return 0.5 * max(0.0, 2.0 * s - 1.0), 0.5 * min(1.0, 2.0 * s)
+
+
 def lambda_schedule(n_windows: int) -> List[Dict[str, float]]:
-    """``n_windows`` evenly spaced lambda values, as the parameters a Context would carry.
+    """ATM's **two-leg** schedule: the parameters a Context would carry, window by window.
 
-    **Linear placement is a baseline and is the thing most likely to move.** Even spacing is the
-    honest starting point -- it assumes nothing about where the transformation is hard -- and the
-    overlap between neighbours is exactly what `min_window_overlap` measures. When a real leg
-    says the middle windows are starved, this is the function that changes, and the spec's own
-    bounds (8 to 64) are the room it has to move in.
+    Leg 1 runs `Direction = +1` from the bound state to the alchemical intermediate at
+    `Lambda1 = Lambda2 = 1/2`; leg 2 runs `Direction = -1` from that same intermediate back out
+    to the unbound state. Each leg takes `n_windows // 2` states, and leg 2 is leg 1 reversed.
 
-    `lambda1` and `lambda2` are held equal, which is ATM's linear-alchemical form; separating
-    them is a second decision and is not taken here.
+    **BOTH ENDS ARE NOW EXACT HAMILTONIANS, WHICH THE SINGLE LINEAR LEG'S WERE NOT.** At
+    `Lambda1 = Lambda2 = 0` the softplus term is zero and so is `Lambda2 * usc`, leaving `u0` at
+    window 0 and -- because `Direction = -1` selects `u1` as the reference -- `u1` at the last
+    window. The old schedule's terminal state was `u0 + usc(u1 - u0)` with `usc` saturated at
+    `Umax`, so it was a **capped stand-in for the unbound state** that differed from the real
+    one by whatever the cap discarded: 1.75e10 kJ/mol on job `25418364`'s own frame.
+
+    **The free energy needs no second estimator.** Both legs meet at the intermediate, so the
+    ladder is connected end to end and `Delta_f[0, -1]` already spans it. Writing
+    `dG1 = G(I) - G(bound)` and `dG2 = G(I) - G(unbound)`, `dG*b = dG2 - dG1` -- which is the
+    same number `Delta_f[0, -1]` reports, because the intermediate cancels. `estimate.py`'s sign
+    convention is therefore unchanged; what changed is that it now means what it says.
+
+    **Window placement within a leg is still a baseline and is still the thing most likely to
+    move.** Even spacing assumes nothing about where the transformation is hard, and the
+    overlap between neighbours is exactly what `min_window_overlap` measures.
     """
     n = int(n_windows)
-    if n < 2:
+    if n < 4:
         raise AtmBuildFailed(
-            f"an ATM schedule needs at least 2 windows and was asked for {n}. The spec's own "
-            "bound is 8 (abfe_label/spec.yaml), and below it the overlap integrity gate exists "
-            "precisely because the free energy stops meaning anything."
+            f"an ATM schedule needs at least 4 windows -- two per leg -- and was asked for {n}. "
+            "The spec's own bound is 8 (abfe_label/spec.yaml), and below it the overlap "
+            "integrity gate exists precisely because the free energy stops meaning anything."
         )
+    if n % 2:
+        raise AtmBuildFailed(
+            f"an ATM schedule needs an EVEN window count and was asked for {n}. The two legs "
+            "must have the same number of states: leg 1 runs the bound end to the alchemical "
+            "intermediate and leg 2 runs that intermediate to the unbound end, and an odd "
+            f"count would make one leg longer than the other. {n - 1} or {n + 1} both work. "
+            "This refuses rather than rounding, because silently sampling a schedule nobody "
+            "asked for is exactly the kind of quiet rename this project treats as a defect."
+        )
+    per_leg = n // 2
     out: List[Dict[str, float]] = []
-    for i in range(n):
-        lam = i / float(n - 1)
-        out.append({
-            "Lambda1": lam, "Lambda2": lam,
-            "Alpha": ALPHA_PER_KJ, "Uh": UH_KJ, "W0": W0_KJ,
-        })
+    for leg, direction in ((0, 1.0), (1, -1.0)):
+        for i in range(per_leg):
+            # Leg 2 is leg 1 reversed: it starts AT the intermediate and walks back out.
+            step = i if leg == 0 else per_leg - 1 - i
+            lam1, lam2 = _leg_lambdas(step / float(per_leg - 1))
+            out.append({
+                "Lambda1": lam1, "Lambda2": lam2,
+                "Alpha": ALPHA_PER_KJ, "Uh": UH_KJ, "W0": W0_KJ,
+                # PER WINDOW, NOT A CONSTRUCTOR CONSTANT. `Direction` is ATMForce global
+                # parameter 8, so it is set like any other; fixing it at +1.0 in the
+                # constructor is what made leg 2 impossible to express.
+                "Direction": direction,
+            })
     return out
 
 
@@ -307,6 +363,15 @@ def provenance(
         "box_nm": list(getattr(report, "box_nm", [])),
         "solute_extent_nm": list(getattr(report, "solute_extent_nm", [])),
         "n_lambda_windows": n_windows,
+        # THE ARRANGEMENT, named in the artifact. Row 219: this package ran a single linear
+        # leg until 2026-12-17, whose terminal state was a softcore-capped stand-in for the
+        # unbound state rather than the unbound state. A label written by either version
+        # carries the same `n_lambda_windows`, so the count alone cannot tell them apart.
+        "arrangement": (
+            "two legs, Direction +1 then -1, meeting at Lambda1 = Lambda2 = 1/2; both ends "
+            "at Lambda1 = Lambda2 = 0, so window 0 is exactly u0 and the last is exactly u1"
+        ),
+        "n_legs": 2,
         # BOTH UNITS, because a label on disk is read by someone who has only the label.
         # ATM states these in kcal/mol and OpenMM takes kJ/mol, and row 218 is what one unit
         # alone costs: a reader of `umax_kj: 200.0` could not tell a correct build from the
