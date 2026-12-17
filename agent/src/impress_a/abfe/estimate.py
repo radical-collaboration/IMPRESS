@@ -13,6 +13,12 @@ live VE before taking it: `pymbar==4.0.3` resolves pulling exactly one new packa
 extra that is not pulled. It is imported function-locally and refused BY NAME when absent, the
 same rule every heavy import in this package follows.
 
+**MBAR is STARTED from BAR, and that is not a second estimator.** pymbar begins at `f_k = 0`,
+which is only near the answer when the states are within a few kT; job `25418364`'s real leg
+had them **10.685 kT** apart and the solver could not move at all. BAR needs no starting guess,
+so the cumulative sum of the neighbouring BAR estimates lands MBAR inside its own basin --
+see `_bar_initial_f_k`, which carries the measurement. **The number reported is always MBAR's.**
+
 **What `min_window_overlap` is, and why the gate reads it rather than `dg_abfe`.** It is the
 smallest nearest-neighbour entry of MBAR's own overlap matrix. Two adjacent windows that do not
 share configuration space have not measured a free energy difference between them, and the sum
@@ -100,6 +106,96 @@ def reduced_potentials(energies_kj: Sequence[Sequence[Sequence[float]]],
     return beta * stacked.T
 
 
+def _bar_initial_f_k(u_kn: Any, n_k: Any) -> Any:
+    """A starting `f_k` for MBAR, from BAR over each neighbouring pair.
+
+    **WHY MBAR CANNOT START FROM ZERO ON A REAL LEG, MEASURED (job `25418364`).** pymbar's
+    default start is `f_k = 0`, which is only near the answer when the states are within a few
+    kT of each other. A real ATM leg is not: that job's eight windows sat **10.685 kT** apart,
+    so at `f = 0` every one of the 80 samples had its lowest reduced potential at state 0, the
+    weights of states 1-7 underflowed, and the self-consistent iteration had nowhere to go --
+    ``sum_n W_nk = [7.999802, 1.97e-04, 0, 0, 0, 0, 0, 0]`` and a gradient of exactly `N_k` on
+    the seven starved states, norm `sqrt(7 x 10^2) = 26.4575`. pymbar reported that same column
+    sum and that same norm, so the mechanism is confirmed rather than inferred. The solver then
+    made **no progress at all** (`max_delta = 0.0` after 9,999 iterations) and
+    `check_w_normalized` raised.
+
+    **And its message sends you the wrong way.** It reads *"This generally indicates the free
+    energies are not converged"*, which invites more sampling. More sampling would not have
+    helped: pairwise BAR solves every neighbouring pair of that same matrix cleanly, because
+    the forward and reverse work distributions coincide. The configuration space was shared all
+    along; only the starting point was wrong.
+
+    BAR needs no starting guess -- it is a two-state root find -- so the cumulative sum of the
+    neighbouring BAR estimates lands MBAR inside its own basin. This is a starting point and
+    **not a fallback estimator**: if MBAR disagrees with it, MBAR is what is reported.
+
+    Returns `None` when BAR cannot be formed (fewer than two states, or a pair that raises), so
+    the caller falls back to pymbar's own default rather than failing here.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    try:
+        from pymbar import other_estimators as _bar  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - pymbar's own layout changing
+        return None
+
+    n_states = int(u_kn.shape[0])
+    if n_states < 2:
+        return None
+    # Where each state's own samples live in the concatenated axis; `reduced_potentials`
+    # stacked them in schedule order, so the offsets are the running sum of the counts.
+    starts = np.concatenate([[0], np.cumsum(np.asarray(n_k, dtype=int))])
+    out = [0.0]
+    for k in range(n_states - 1):
+        here = slice(int(starts[k]), int(starts[k + 1]))
+        there = slice(int(starts[k + 1]), int(starts[k + 2]))
+        try:
+            step = _bar.bar(u_kn[k + 1, here] - u_kn[k, here],
+                            u_kn[k, there] - u_kn[k + 1, there])["Delta_f"]
+        except Exception:  # noqa: BLE001 - a bad pair means no guess, not a failure
+            return None
+        out.append(out[-1] + float(step))
+    guess = np.asarray(out, dtype=float)
+    return guess if np.all(np.isfinite(guess)) else None
+
+
+def _reraise_pymbar(exc: BaseException, n_states: int) -> None:
+    """Turn pymbar's own failure into this package's refusal, or let it through.
+
+    **`_refusal_types()` is deliberately NOT edited for this.** That tuple is the list of
+    exceptions *this package* raises on purpose, each with a message naming what was wrong;
+    putting a third-party type in it would make the CLI's refusal contract depend on another
+    project's class names. The conversion belongs at the call that raises, which is here.
+
+    The consequence is the exit code. `abfe.__main__` returns **3** for a refusal and **4** for
+    a crash, and job `25418364` returned 4 with a traceback for a condition the tool can
+    describe perfectly well -- which is a defect in this module, not in pymbar.
+    """
+    try:
+        from pymbar import utils as _utils  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - pymbar's own layout changing
+        return
+    # `ConvergenceError` is read by name rather than imported, because it is pymbar's to rename
+    # and its absence must not turn a refusal into an ImportError three frames away.
+    named = tuple(
+        t for t in (getattr(_utils, "ParameterError", None),
+                    getattr(_utils, "ConvergenceError", None))
+        if isinstance(t, type) and issubclass(t, BaseException)
+    )
+    if not named or not isinstance(exc, named):
+        return
+    raise EstimatorRefused(
+        f"MBAR could not estimate a free energy over these {n_states} windows, and it is the "
+        f"SAMPLES that cannot support one rather than the estimator that broke. pymbar said: "
+        f"{exc}. Read that message with care -- it blames convergence, but the usual cause "
+        "here is neighbouring windows that share no configuration space, which more sampling "
+        "at the same schedule does not fix. `min_window_overlap` is the figure that "
+        "distinguishes the two, and the spec's integrity gate exists to demote exactly this "
+        "rather than file it as a weak binder"
+    ) from exc
+
+
 def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: float,
              *, provenance: Dict[str, Any] | None = None) -> FreeEnergyEstimate:
     """MBAR over every window, returning the end-to-end ΔG and the overlap that qualifies it.
@@ -137,8 +233,13 @@ def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: fl
             "pair the wrong ones"
         )
 
-    mbar = MBAR(u_kn, np.asarray(counts, dtype=int))
-    result = mbar.compute_free_energy_differences()
+    n_k = np.asarray(counts, dtype=int)
+    try:
+        mbar = MBAR(u_kn, n_k, initial_f_k=_bar_initial_f_k(u_kn, n_k))
+        result = mbar.compute_free_energy_differences()
+    except Exception as exc:  # noqa: BLE001 - re-raised by name just below
+        _reraise_pymbar(exc, n_states)
+        raise
     delta_f = np.asarray(result["Delta_f"], dtype=float)
     d_delta_f = np.asarray(result["dDelta_f"], dtype=float)
 
@@ -150,7 +251,14 @@ def estimate(energies_kj: Sequence[Sequence[Sequence[float]]], temperature_k: fl
     dg_kcal = -removal_kj * KCAL_PER_KJ
     sem_kcal = abs(sem_kj) * KCAL_PER_KJ
 
-    overlap = np.asarray(mbar.compute_overlap()["matrix"], dtype=float)
+    # Inside the same conversion, because `compute_overlap` normalises the same weight matrix
+    # and so refuses for the same reason -- and `min_window_overlap` failing is precisely the
+    # case the spec's integrity gate must see as a refusal rather than as a crash.
+    try:
+        overlap = np.asarray(mbar.compute_overlap()["matrix"], dtype=float)
+    except Exception as exc:  # noqa: BLE001 - re-raised by name just below
+        _reraise_pymbar(exc, n_states)
+        raise
     neighbours = [float(overlap[i, i + 1]) for i in range(n_states - 1)]
 
     return FreeEnergyEstimate(

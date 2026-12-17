@@ -194,3 +194,116 @@ def test_the_physical_constants_are_pinned_to_values_from_outside_this_package()
         "the molar gas constant decides every beta in this module, and the harmonic fixture "
         "cannot catch an error in it because it uses the same value"
     )
+
+
+def _shifted(samples, offsets_kj):
+    """Add a per-STATE constant to every cross-evaluation. Returns the same nested shape.
+
+    A constant added to state `k`'s energy shifts `F_k` by exactly that constant and leaves
+    state `k`'s Boltzmann distribution untouched -- so the analytic answer stays closed-form
+    while the free energies move as far apart as we like. That is the structure a real ATM leg
+    has and the harmonic chain alone cannot produce: pulling the force constants apart to widen
+    `F` also destroys the overlap, whereas an ATM window's perturbation energy is nearly a
+    constant offset (measured: job `25418364`'s W varied by 2-3 kT about 74.8).
+    """
+    return [[[e + off for e, off in zip(row, offsets_kj)] for row in window]
+            for window in samples]
+
+
+def test_the_estimator_starts_when_the_windows_are_tens_of_kT_apart():
+    """E-2: the scale a real leg actually has, which no fixture in this file reached.
+
+    **Why this test exists, measured (job `25418364`).** pymbar starts its solver at
+    `f_k = 0`. Every other fixture here separates `F` by at most **3.69 kT** (`k = 10, 400,
+    16000`), so zero was always already close to the answer. That job's eight windows sat
+    **10.685 kT** apart, and at `f = 0` state 0 took the entire weight while states 1-7
+    underflowed -- `sum_n W_nk = [7.999802, 1.97e-04, 0, 0, 0, 0, 0, 0]`, gradient norm
+    `26.4568`, both reproducing pymbar's own reported figures. The solver moved by exactly
+    `0.0` and the estimate raised.
+
+    So the gap was never a missing assertion; it was that **no fixture was at the scale of the
+    instrument's own input**. This one is, and it stays analytic: the force constants give the
+    closed-form `ln(k_j/k_i)` term and the offsets give the rest, exactly.
+    """
+    pytest.importorskip("pymbar")
+    temperature = 300.0
+    kt_kj = est.KB_KJ_PER_MOL_K * temperature
+    force_constants = [10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5]
+    # Job 25418364's own measured neighbour gap, in kT, turned into a constant per state.
+    offsets_kj = [i * 10.685 * kt_kj for i in range(len(force_constants))]
+    assert (offsets_kj[-1] - offsets_kj[0]) / kt_kj == pytest.approx(74.795, abs=0.01), (
+        "the fixture must reproduce the real leg's 74.8 kT span, or it is not testing the "
+        "condition that broke"
+    )
+
+    samples = _shifted(_harmonic_samples(force_constants, 400, temperature),
+                       offsets_kj)
+    result = est.estimate(samples, temperature)
+
+    # F_last - F_0 = (1/2beta) ln(k_last/k_0) + (offset_last - offset_0), in kJ/mol.
+    expected_removal_kj = (_analytic_differences(force_constants, temperature)[-1]
+                           + offsets_kj[-1] - offsets_kj[0])
+    expected_dg_kcal = -expected_removal_kj * est.KCAL_PER_KJ
+    assert result.dg_kcal is not None, "the estimate was refused at a scale it must handle"
+    assert result.dg_kcal == pytest.approx(expected_dg_kcal, abs=0.1), (
+        f"recovered {result.dg_kcal:.3f} kcal/mol against the closed form "
+        f"{expected_dg_kcal:.3f}; the windows are {(offsets_kj[1] - offsets_kj[0]) / kt_kj:.3f} "
+        f"kT apart, which is where pymbar's f_k = 0 start fails"
+    )
+    # The states share a distribution by construction, so the overlap must be healthy -- this
+    # is what distinguishes "MBAR could not start" from "these windows do not overlap".
+    assert result.min_window_overlap is not None
+    assert result.min_window_overlap > 0.1, (
+        f"min_window_overlap {result.min_window_overlap:.4f} on states that share a "
+        "distribution; a poor figure here would mean the fixture, not the estimator"
+    )
+
+
+def test_pymbars_own_failure_crosses_back_as_this_packages_refusal():
+    """E-3: a leg that cannot be estimated REFUSES by name instead of raising pymbar's type.
+
+    **The exit code is the point.** `abfe.__main__` sorts exceptions by TYPE into exit 3
+    (refused) and exit 4 (crashed), and job `25418364` returned **4 with a traceback** for a
+    condition this module can describe perfectly well. A `ParameterError` escaping from here
+    is a crash as far as the adapter is concerned.
+
+    The case below is genuinely unestimable rather than merely hard: two harmonic states whose
+    widths differ by ten orders of magnitude share no configuration space at all, so BAR cannot
+    seed it and MBAR cannot solve it. That is the honest answer, and saying so beats returning
+    a number.
+    """
+    pytest.importorskip("pymbar")
+    with pytest.raises(est.EstimatorRefused) as caught:
+        est.estimate(_harmonic_samples([1.0, 1e20], 200, 300.0), 300.0)
+
+    message = str(caught.value)
+    assert "pymbar said" in message, "the refusal must carry what pymbar actually reported"
+    assert "min_window_overlap" in message, (
+        "the refusal must name the figure that distinguishes 'no shared configuration space' "
+        "from 'not converged yet', because pymbar's own message blames the latter"
+    )
+    assert caught.value.__cause__ is not None, (
+        "the original pymbar exception must travel as __cause__, or the traceback loses what "
+        "actually failed"
+    )
+
+
+def test_the_refusal_is_one_the_cli_turns_into_exit_3():
+    """E-3, the other half: `EstimatorRefused` must be in `__main__`'s refusal tuple.
+
+    Pinning the two together here is the cheap version of running the CLI: the conversion
+    above is worth nothing if `_refusal_types()` does not list the type it converts to.
+    """
+    from impress_a.abfe.__main__ import EXIT_CRASHED, EXIT_REFUSED, _refusal_types
+
+    assert est.EstimatorRefused in _refusal_types()
+    assert est.EstimatorUnavailable in _refusal_types()
+    assert EXIT_REFUSED == 3 and EXIT_CRASHED == 4
+
+    # And pymbar's own type must NOT be in there: that tuple is this package's exceptions, and
+    # the conversion belongs at the call that raises. See `estimate._reraise_pymbar`.
+    names = {t.__name__ for t in _refusal_types()}
+    assert "ParameterError" not in names, (
+        "a third-party exception in the refusal tuple would make the CLI's exit-code contract "
+        "depend on another project's class names"
+    )
