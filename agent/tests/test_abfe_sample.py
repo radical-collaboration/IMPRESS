@@ -278,3 +278,54 @@ def test_the_shortened_protocol_is_the_decision_that_was_taken():
     # Shortened from ATM's 50 %, because the legs are five times shorter and the annealing
     # does part of the same job.
     assert 0.0 < smp.EQUILIBRATION_FRACTION < 0.5
+
+
+def test_a_window_that_cannot_be_stepped_is_refused_by_name_before_any_step(tmp_path,
+                                                                            monkeypatch):
+    """Job `25435318`: a NaN at `integrator.step` named no replica, no state and no lambda.
+
+    That leg spent 7 minutes -- 100 ps of equilibration and 250 ps of annealing -- to produce
+    `openmm.OpenMMException: Particle coordinate is NaN`, and which end of the ladder was
+    unusable had to be reconstructed afterwards by hand from the saved box. Every one of those
+    windows was knowable in the seconds this guard takes.
+
+    The threshold is lowered here rather than building a clashing system, because what is under
+    test is the REFUSAL -- that it fires before stepping, names the windows, and carries their
+    lambdas and direction.
+    """
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setattr(smp, "MAX_START_ENERGY_KJ", 1e-9)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+    built = _tiny_leg(4)
+    with pytest.raises(smp.SamplingFailed) as caught:
+        smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                   timestep_fs=1.0, seed=5, out_dir=str(tmp_path))
+
+    message = str(caught.value)
+    assert "windows cannot be stepped" in message
+    # The lambdas and the direction are IN the message, because "window 5 failed" does not say
+    # which leg it was on, and the two legs fail for different reasons.
+    assert "L1=" in message and "L2=" in message and "dir=" in message
+    # And it refused rather than stepping: no samples were written.
+    assert not (tmp_path / smp.SAMPLES_FILENAME).exists()
+
+
+def test_the_annealed_frame_is_saved_so_the_next_run_need_not_re_earn_it(tmp_path, monkeypatch):
+    """Also job `25435318`: the annealed state was a local that went out of scope.
+
+    Answering "did 250 ps of annealing help?" then costs another GPU hour. It costs one
+    `getState` here -- and on that leg's own box two steps alone took u1 from 1.80e10 to
+    8.76e9, so the question was worth being able to ask.
+    """
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+    built = _tiny_leg(4)
+    smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001, timestep_fs=1.0,
+               seed=5, out_dir=str(tmp_path))
+    assert (tmp_path / smp.ANNEALED_FILENAME).exists()
+    text = (tmp_path / smp.ANNEALED_FILENAME).read_text()
+    assert "<State" in text and "Positions" in text

@@ -154,8 +154,18 @@ def test_the_system_builds_in_a_box_that_can_host_the_displacement(tmp_path, win
 
     # The forces were MOVED in, not copied beside the originals: anything left behind would be
     # evaluated twice and the system would still run.
+    # `CustomCentroidBondForce` and `CustomExternalForce` are E4's site and positional
+    # restraints, and they belong in the System rather than inside the ATMForce ON PURPOSE:
+    # inside, they would see the DISPLACED coordinates and pull the ligand toward the pocket
+    # it has just been moved out of. See `abfe/restraints.py`.
+    #
+    # **This line is here because job `25435318` found it, and the CPU suite could not.** The
+    # test only runs with `ABFE_TEST_HOLO_LEG` set, so E4 added two forces to the System and
+    # its own read-out never executed the assertion that forbids them -- three failures that
+    # first appeared on a GPU node, in a test that had been passing for weeks.
     leftover = [f for f in forces if not isinstance(
-        f, (openmm.ATMForce, openmm.MonteCarloBarostat, openmm.CMMotionRemover))]
+        f, (openmm.ATMForce, openmm.MonteCarloBarostat, openmm.CMMotionRemover,
+            openmm.CustomCentroidBondForce, openmm.CustomExternalForce))]
     assert leftover == [], f"{len(leftover)} force(s) left in the System beside the ATMForce"
 
     # Every particle, in System order -- OpenMM requires it and a short list mis-maps silently.

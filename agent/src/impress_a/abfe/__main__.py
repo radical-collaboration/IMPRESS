@@ -171,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
             temperature_k=args.temperature_k,
             timestep_fs=args.timestep_fs,
             seed=args.seed,
+            out_dir=args.out_dir,
         )
         leg.save(args.out_dir)
         _stage("sampled and saved", t0)

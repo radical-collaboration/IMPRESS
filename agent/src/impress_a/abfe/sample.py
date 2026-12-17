@@ -68,6 +68,41 @@ EXCHANGE_PS = 5.0
 EQUILIBRATION_FRACTION = 0.2
 
 
+#: The annealed frame, saved beside the samples. See `sample` for why it is not a local.
+ANNEALED_FILENAME = "abfe_annealed.xml"
+
+#: Above this, a window is refused rather than stepped. Not a tuned threshold: it is four
+#: orders of magnitude above a healthy window of this box (-1.83e6 kJ/mol, measured on job
+#: `25435318`) and six below the 1.8e10 that leg 2 actually read there, so nothing plausible
+#: sits near it.
+MAX_START_ENERGY_KJ = 1e9
+
+
+def _atm_force(system: Any) -> Any:
+    """The one `ATMForce` in the System, or `None`. Named rather than indexed by position."""
+    import openmm  # noqa: PLC0415
+    for index in range(system.getNumForces()):
+        force = system.getForce(index)
+        if isinstance(force, openmm.ATMForce):
+            return force
+    return None
+
+
+def _perturbation(atm_force: Any, context: Any) -> tuple:
+    """`(u1, u0)` in kJ/mol, or `(nan, nan)`.
+
+    **In THAT order, which is OpenMM's.** `getPerturbationEnergy` returns `(u1, u0, energy)`,
+    and reading it as `(u0, u1, ...)` silently swaps bound and unbound -- it did, once, in this
+    project, and the swapped numbers looked entirely plausible.
+    """
+    from openmm import unit  # noqa: PLC0415
+    if atm_force is None:
+        return (float("nan"), float("nan"))
+    u1, u0, _ = atm_force.getPerturbationEnergy(context)
+    return (u1.value_in_unit(unit.kilojoule_per_mole),
+            u0.value_in_unit(unit.kilojoule_per_mole))
+
+
 def exchange_pairs(cycle: int, n_states: int) -> List[tuple]:
     """Neighbouring state pairs to try this cycle: even pairs, then odd, alternating.
 
@@ -241,7 +276,7 @@ def _device_report(context: Any) -> str:
 
 def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: float = 300.0,
            timestep_fs: float = 2.0, seed: int | None = None,
-           friction_per_ps: float = 1.0) -> SampledLeg:
+           friction_per_ps: float = 1.0, out_dir: str = "") -> SampledLeg:
     """Run every window of `built.schedule`, cross-evaluating each sample at every lambda.
 
     `built` is an `abfe.atm.AtmSystem` and `inputs` the `abfe.inputs.AbfeInputs` it was built
@@ -319,6 +354,8 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # invented here: it is the first half of the ladder, run fast. At Lambda1 = Lambda2 = 1/2
     # the system must accommodate u0 and u1 at once, which is what evacuates the water sitting
     # where the displaced ligand has to go.
+    atm_force = _atm_force(system)
+    u1_before, u0_before = _perturbation(atm_force, context)
     anneal_started = time.time()
     anneal_steps = max(1, int(round(ANNEAL_PS * 1000.0 / timestep_fs)))
     per_state = max(1, anneal_steps // max(1, half))
@@ -335,6 +372,49 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # the point of annealing: the far windows are entered from a box that has already made
     # room for the displaced ligand.
     annealed = context.getState(getPositions=True, getVelocities=True)
+
+    # THE ANNEALED FRAME IS SAVED, AND u0/u1 REPORTED EITHER SIDE OF THE ANNEALING.
+    #
+    # **Why, measured: job `25435318`.** It annealed for 250 s, took a `Particle coordinate is
+    # NaN` on the first exchange step, and left NOTHING that could say whether the annealing
+    # had helped -- the annealed state was a local that went out of scope. Answering "did 250
+    # ps clear the overlap?" then costs another GPU hour. It costs one `getState` here.
+    try:
+        with open(os.path.join(out_dir or ".", ANNEALED_FILENAME), "w") as fh:
+            fh.write(openmm.XmlSerializer.serialize(annealed))
+    except OSError as exc:  # noqa: BLE001  -- a leg must not die for want of a diagnostic
+        _progress(f"could not save the annealed frame: {exc}")
+    _progress(f"annealing moved u0 {u0_before:.4e} -> {_perturbation(atm_force, context)[1]:.4e}"
+              f" and u1 {u1_before:.4e} -> {_perturbation(atm_force, context)[0]:.4e} kJ/mol")
+
+    # A WINDOW THAT CANNOT BE STEPPED IS NAMED NOW, NOT DISCOVERED BY A NaN LATER.
+    #
+    # Job `25435318` again: the traceback came from `integrator.step` and named no replica, no
+    # state and no lambda, so which end of the ladder was unusable had to be reconstructed
+    # afterwards by hand. Measured on that leg's own box, windows 5 and 6 read `inf` and
+    # windows 4 and 7 carried forces of 1.9e12 and 3.8e12 kJ/mol/nm -- every one of them
+    # knowable in the two seconds this loop takes, before a single step is run.
+    unusable = []
+    for index, params in enumerate(schedule):
+        _set(params)
+        energy = context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(
+            unit.kilojoule_per_mole)
+        if not math.isfinite(energy) or abs(energy) > MAX_START_ENERGY_KJ:
+            unusable.append((index, params.get("Lambda1", 0.0), params.get("Lambda2", 0.0),
+                             params.get("Direction", 1.0), energy))
+    if unusable:
+        rows = "; ".join(f"window {i} (L1={l1:.2f} L2={l2:.2f} dir={d:+.0f}) U={e:.4e}"
+                         for i, l1, l2, d, e in unusable)
+        raise SamplingFailed(
+            f"{len(unusable)} of {n_states} windows cannot be stepped from the annealed frame: "
+            f"{rows}. A window reading `inf` or |U| above {MAX_START_ENERGY_KJ:.0e} kJ/mol is "
+            "not a sampling problem and more steps will not reach it -- it is a configuration "
+            "that has never accommodated the displaced ligand. **On a Direction=-1 leg the "
+            "softcore does NOT protect this**: it caps the perturbation from ABOVE only, so a "
+            "large NEGATIVE u0-u1 passes through uncapped and the softplus overflows. The leg "
+            "needs a starting configuration for its second leg, which annealing to Lambda=1/2 "
+            "did not produce"
+        )
     states = [annealed] * n_states
     assignment = list(range(n_states))          # assignment[replica] -> state
 
