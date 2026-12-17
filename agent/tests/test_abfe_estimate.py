@@ -168,3 +168,29 @@ def test_the_estimator_names_pymbar_and_the_version_it_actually_loaded():
     import pymbar
 
     assert version == pymbar.__version__
+
+
+def test_the_physical_constants_are_pinned_to_values_from_outside_this_package():
+    """The analytic case above is independent of MBAR but NOT of these two numbers.
+
+    **Measured, not supposed** (2026-12-16, D-6): mutating `KCAL_PER_KJ` to `1/4.0` and
+    `KB_KJ_PER_MOL_K` to `0.0083` left every other test in this file passing. Both cancel:
+    the harmonic fixture draws its samples at `beta` built from the package's own `KB`, and
+    `test_..._recovers_a_free_energy...` undoes `dg_kcal` with the package's own
+    `KCAL_PER_KJ`, so an error in either appears on both sides of the comparison.
+
+    A free energy carries units; a `dg_abfe` reported in the wrong ones is wrong by a factor
+    nothing downstream would question. So the constants are pinned here against literals
+    written from outside the package -- CODATA's gas constant and the thermochemical
+    calorie, which is EXACTLY 4.184 J by definition -- and this is the only test in the file
+    that would catch a typo in them.
+    """
+    assert est.KCAL_PER_KJ == pytest.approx(1.0 / 4.184, rel=1e-12), (
+        "the thermochemical calorie is exactly 4.184 J; this is a definition, not a "
+        "measurement, so there is no tolerance to argue about"
+    )
+    # R = 8.314462618 J/(mol K) (CODATA 2018), i.e. 0.008314462618 kJ/(mol K).
+    assert est.KB_KJ_PER_MOL_K == pytest.approx(0.008314462618, rel=1e-9), (
+        "the molar gas constant decides every beta in this module, and the harmonic fixture "
+        "cannot catch an error in it because it uses the same value"
+    )
