@@ -202,3 +202,93 @@ def test_the_provenance_says_what_was_built_without_rebuilding_it(tmp_path):
     assert prov["n_lambda_windows"] == 12
     assert prov["openmm"]
     assert prov["displacement_nm"] != [0.0, 0.0, 0.0]
+
+
+def test_the_atm_constants_are_pinned_to_the_units_atm_states_them_in():
+    """U-2 (row 218): ATM's values are kcal/mol, and they were written as kJ/mol.
+
+    **Measured, not supposed (2026-12-17).** `atm.py` carried `UMAX_KJ = 200.0`,
+    `UBCORE_KJ = 100.0` and `ALPHA_PER_KJ = 0.1` -- ATM's own numerals in the wrong unit, so
+    three of them were **4.184x out** and `uh` was 0 where ATM uses 110 kcal/mol. Nothing in
+    this package noticed, because the only thing downstream of these numbers is a free energy
+    nobody had ever successfully estimated.
+
+    Three independent sources state the unit, and the literals below are written from them
+    rather than from the package:
+
+    * AToM-OpenMM ``examples/ABFE/temoa-g1/temoa-g1_asyncre.cntl``: ``UMAX = 200.00``,
+      ``UBCORE = 100.0``, ``ACORE = 0.062500``, ``ALPHA = 0.10``, ``U0 = 110.``;
+    * ``openmm-atmmetaforce-plugin``'s README example: ``200.0 * kilocalorie_per_mole`` and
+      ``100.0 * kilocalorie_per_mole``;
+    * the AToM control-file reference: UMAX and UBCORE in kcal/mol, ACORE dimensionless, and
+      *"the values of the other arrays are in kcal/mol"*.
+
+    The conversion is a **definition** -- the thermochemical calorie is exactly 4.184 J -- so
+    it is pinned with no tolerance to argue about, the same as `estimate.KCAL_PER_KJ`.
+    """
+    assert atm.KJ_PER_KCAL == 4.184, (
+        "the thermochemical calorie is exactly 4.184 J by definition; a value near it is a "
+        "typo, not a measurement"
+    )
+    assert atm.UMAX_KCAL == 200.0
+    assert atm.UBCORE_KCAL == 100.0
+    assert atm.ALPHA_PER_KCAL == 0.1
+    assert atm.UH_KCAL == 110.0
+    assert atm.W0_KCAL == 0.0
+    assert atm.ACORE == 0.0625, "dimensionless, and the one of the five that was never wrong"
+
+    # And the derived kJ/mol values, which are what actually reach OpenMM. These literals are
+    # the arithmetic done by hand, so a sign or a direction error in the conversion fails here
+    # rather than silently building a different force.
+    assert atm.UMAX_KJ == pytest.approx(836.8, rel=1e-12)
+    assert atm.UBCORE_KJ == pytest.approx(418.4, rel=1e-12)
+    assert atm.UH_KJ == pytest.approx(460.24, rel=1e-12)
+    assert atm.W0_KJ == pytest.approx(0.0, abs=0.0)
+    # alpha is an INVERSE energy and is therefore DIVIDED, not multiplied. Reversing it would
+    # give 0.4184 rather than 0.0239 -- a 17.5x error, not a 4.184x one.
+    assert atm.ALPHA_PER_KJ == pytest.approx(0.0239, abs=5e-5), (
+        f"alpha reads {atm.ALPHA_PER_KJ}; ATM's 0.1 per kcal/mol is 0.0239 per kJ/mol, and "
+        "0.4184 would mean the conversion was applied in the wrong direction"
+    )
+
+
+def test_the_schedule_carries_the_converted_parameters_not_the_kcal_literals():
+    """The schedule's values go to `context.setParameter`, which takes OpenMM's units.
+
+    `sample.py` passes each entry straight through as a bare float, so a kcal/mol number here
+    would build one force and sample another -- and with `Lambda1 == Lambda2` the mismatch
+    would be invisible, because the softplus term is multiplied by zero.
+    """
+    schedule = atm.lambda_schedule(8)
+    assert all(e["Alpha"] == atm.ALPHA_PER_KJ for e in schedule)
+    assert all(e["Uh"] == atm.UH_KJ for e in schedule)
+    assert all(e["W0"] == atm.W0_KJ for e in schedule)
+    assert schedule[0]["Alpha"] != atm.ALPHA_PER_KCAL, (
+        "the schedule is emitting the kcal/mol value; OpenMM will read it as kJ/mol"
+    )
+
+
+def test_the_provenance_reports_both_units_so_a_label_can_be_read_alone():
+    """U-3: a label on disk is read by someone who has only the label.
+
+    Row 218 is what one unit alone costs: a reader of `umax_kj: 200.0` could not tell a correct
+    build from the 4.184x-low one that produced job `25418364`, because 200 is a plausible
+    number in either unit. Carrying both, plus the factor, makes the question answerable from
+    the artifact.
+    """
+    # `provenance` reads everything through `getattr` with defaults, so it needs no real leg
+    # and no build -- which is the point of it being a pure function over plain values.
+    blank = object()
+    prov = atm.provenance(
+        inputs=blank, report=blank, vector=[2.2, 0.0, 0.0], cutoff_nm=1.0,
+        n_windows=8, openmm_version="8.6",
+    )
+    soft = prov["softplus"]
+    for key in ("umax_kj", "ubcore_kj", "alpha_per_kj", "uh_kj", "w0_kj", "acore",
+                "umax_kcal", "ubcore_kcal", "alpha_per_kcal", "uh_kcal", "w0_kcal",
+                "kj_per_kcal"):
+        assert key in soft, f"provenance lost {key}"
+    assert soft["umax_kcal"] == 200.0 and soft["umax_kj"] == pytest.approx(836.8)
+    assert soft["kj_per_kcal"] == 4.184
+    assert soft["umax_kj"] == pytest.approx(soft["umax_kcal"] * soft["kj_per_kcal"])
+    assert soft["alpha_per_kj"] == pytest.approx(soft["alpha_per_kcal"] / soft["kj_per_kcal"])

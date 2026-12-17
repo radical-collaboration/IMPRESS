@@ -41,18 +41,61 @@ from . import box as _box
 
 __all__ = ["AtmBuildFailed", "AtmSystem", "build", "lambda_schedule", "provenance"]
 
-#: ATM's softplus alchemical potential parameters, at OpenMM's documented defaults.
-#: **Baselines, in this project's sense**: each is defensible now and each is measurable later
-#: against a real overlap profile. They are named here rather than inlined so a change to one is
-#: a visible diff rather than a magic number moving.
-ALPHA_PER_KJ = 0.1
-UH_KJ = 0.0
-W0_KJ = 0.0
+#: kJ per kcal. **A DEFINITION, NOT A MEASUREMENT** -- the thermochemical calorie is exactly
+#: 4.184 J -- so there is no tolerance to argue about and no reason for it to drift. It is
+#: named here for the same reason `estimate.KCAL_PER_KJ` is named there: a unit conversion that
+#: happens in one visible place is a conversion, and one spread across call sites is a hazard.
+KJ_PER_KCAL = 4.184
+
+#: ATM's softplus alchemical potential parameters, **IN kcal/mol, WHICH IS THE UNIT ATM STATES
+#: THEM IN**, converted once below where they reach OpenMM.
+#:
+#: **WHY THIS IS SPELLED OUT (row 218, found 2026-12-17).** These were `ALPHA_PER_KJ = 0.1`,
+#: `UMAX_KJ = 200.0`, `UBCORE_KJ = 100.0` -- ATM's own numerals written straight into a kJ/mol
+#: API, so three of them were **4.184x too small** and `uh` was 0 where ATM uses 110 kcal/mol.
+#: Three independent sources agree on the unit: AToM-OpenMM's `examples/ABFE/temoa-g1` control
+#: file (`UMAX = 200.00`, `UBCORE = 100.0`, `ALPHA = 0.10`, `U0 = 110.`), the plugin README's
+#: example (`200.0 * kilocalorie_per_mole`), and the AToM control-file reference, which says
+#: outright that UMAX and UBCORE are kcal/mol and *"the values of the other arrays are in
+#: kcal/mol"*. The ABFE paper's own runs used `umax = 300`, `u0 = 100` kcal/mol.
+#:
+#: **MEASURED CONSEQUENCE, on the real 185,432-particle system of job `25418364`**: the
+#: lambda span goes **75.42 kT -> 311.93 kT**. That is 4.14x WORSE for a fixed window count,
+#: and it is correct: 75.42 kT was the measurement of a ceiling set 4.184x too low, and a leg
+#: that overlaps because its cap is wrong has measured nothing.
+#:
+#: **AND `alpha` AND `uh` ARE INERT UNTIL THE SCHEDULE EPISODE (219), MEASURED.** With
+#: `Lambda1 = Lambda2` the softplus term carries a factor of `lambda2 - lambda1 = 0`, so
+#: neither can reach the energy: the same single-point evaluation reads **75.42 kT both with
+#: and without them**, identical to the digit. They are corrected here so the schedule episode
+#: inherits them right; **a reader must not credit this diff's `alpha` with an effect it
+#: cannot have had**.
+#:
+#: **Baselines, in this project's sense**: ATM's own published values, and what would move
+#: them is a real overlap profile from a leg that can cross them.
+ALPHA_PER_KCAL = 0.1
+UH_KCAL = 110.0
+W0_KCAL = 0.0
 #: The soft-core cap and its core parameters: what stops the transformed interaction diverging
-#: when the ligand overlaps solvent at intermediate lambda.
-UMAX_KJ = 200.0
-UBCORE_KJ = 100.0
+#: when the ligand overlaps solvent at intermediate lambda. `ACORE` is **dimensionless** and is
+#: the one of the five that was never wrong.
+UMAX_KCAL = 200.0
+UBCORE_KCAL = 100.0
 ACORE = 0.0625
+
+#: The same five in OpenMM's own units, converted ONCE, here. Two places need them -- the
+#: `ATMForce` constructor and the per-window parameter dict `lambda_schedule` emits, which
+#: reaches `context.setParameter` as a bare float -- and converting at each would be two places
+#: to get it wrong rather than one.
+#:
+#: **`alpha` is an INVERSE energy**, so it is DIVIDED by the factor the energies are multiplied
+#: by. Getting that backwards is a 17.5x error rather than a 4.184x one, which is why it is
+#: written on its own line with this comment attached.
+ALPHA_PER_KJ = ALPHA_PER_KCAL / KJ_PER_KCAL
+UH_KJ = UH_KCAL * KJ_PER_KCAL
+W0_KJ = W0_KCAL * KJ_PER_KCAL
+UMAX_KJ = UMAX_KCAL * KJ_PER_KCAL
+UBCORE_KJ = UBCORE_KCAL * KJ_PER_KCAL
 
 #: The method, as it should read in a provenance block.
 METHOD = "ATM (alchemical transfer), OpenMM ATMForce, softplus"
@@ -183,6 +226,7 @@ def build(
         )
 
     vector = _displacement_vector(report, displacement_nm=displacement_nm)
+    # The `*_KJ` names are ATM's kcal/mol values converted once, at the top of this module.
     atm = openmm.ATMForce(
         0.0, 0.0, ALPHA_PER_KJ / unit.kilojoule_per_mole, UH_KJ * unit.kilojoule_per_mole,
         W0_KJ * unit.kilojoule_per_mole, UMAX_KJ * unit.kilojoule_per_mole,
@@ -263,9 +307,20 @@ def provenance(
         "box_nm": list(getattr(report, "box_nm", [])),
         "solute_extent_nm": list(getattr(report, "solute_extent_nm", [])),
         "n_lambda_windows": n_windows,
+        # BOTH UNITS, because a label on disk is read by someone who has only the label.
+        # ATM states these in kcal/mol and OpenMM takes kJ/mol, and row 218 is what one unit
+        # alone costs: a reader of `umax_kj: 200.0` could not tell a correct build from the
+        # 4.184x-low one that produced job 25418364.
         "softplus": {
             "alpha_per_kj": ALPHA_PER_KJ, "uh_kj": UH_KJ, "w0_kj": W0_KJ,
             "umax_kj": UMAX_KJ, "ubcore_kj": UBCORE_KJ, "acore": ACORE,
+            "alpha_per_kcal": ALPHA_PER_KCAL, "uh_kcal": UH_KCAL, "w0_kcal": W0_KCAL,
+            "umax_kcal": UMAX_KCAL, "ubcore_kcal": UBCORE_KCAL,
+            "kj_per_kcal": KJ_PER_KCAL,
+            "units_source": (
+                "ATM states these in kcal/mol: AToM-OpenMM examples/ABFE/temoa-g1, the "
+                "openmm-atmmetaforce-plugin README, and the AToM control-file reference"
+            ),
         },
         "sampled": False,
         "notes": (
