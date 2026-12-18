@@ -167,3 +167,85 @@ def test_a_ligand_with_no_pocket_refuses_rather_than_restraining_to_nothing():
         rst.add_restraints(system, topology, far, [0])
     with pytest.raises(ValueError, match="ligand"):
         rst.add_restraints(system, topology, far, [])
+
+
+def test_the_preparation_pins_cover_every_non_solvent_heavy_atom_and_nothing_else():
+    """P-1. The solute is pinned so that during preparation only the SOLVENT moves.
+
+    If the ligand and receptor were free, the clash with the displaced ligand would be relieved
+    by the solute moving -- which is the one thing that must not change, because `u0` is
+    supposed to stay the bound state.
+    """
+    app = pytest.importorskip("openmm.app")
+
+    topology = app.Topology()
+    chain = topology.addChain()
+    carbon = app.Element.getBySymbol("C")
+    hydrogen = app.Element.getBySymbol("H")
+    oxygen = app.Element.getBySymbol("O")
+    protein = topology.addResidue("ALA", chain)
+    topology.addAtom("CA", carbon, protein)
+    topology.addAtom("HA", hydrogen, protein)          # hydrogen: not pinned
+    ligand = topology.addResidue("ALR", chain)
+    topology.addAtom("C1", carbon, ligand)
+    water = topology.addResidue("HOH", chain)
+    topology.addAtom("O", oxygen, water)               # solvent: not pinned
+    ion = topology.addResidue("NA", chain)
+    topology.addAtom("NA", carbon, ion)                # solvent: not pinned
+
+    system = openmm.System()
+    for _ in range(topology.getNumAtoms()):
+        system.addParticle(1.0)
+    positions = [[0.0, 0.0, 0.0]] * topology.getNumAtoms()
+
+    pinned = rst.add_prep_restraints(system, topology, positions)
+    assert pinned == 2, "the protein CA and the ligand carbon, and only those"
+
+    forces = [system.getForce(i) for i in range(system.getNumForces())]
+    external = [f for f in forces if isinstance(f, openmm.CustomExternalForce)]
+    assert len(external) == 1
+    assert external[0].getNumParticles() == 2
+    # The LIGAND is pinned too, which is the part that is easy to get wrong: it must not chase
+    # the water it is clashing with.
+    assert sorted(external[0].getParticleParameters(i)[0] for i in range(2)) == [0, 2]
+
+
+def test_the_preparation_pins_are_inert_until_switched_on():
+    """P-1. `atm.build` adds this force unconditionally, so its default must change nothing.
+
+    A system from `build` has to be exactly as unrestrained as it was before the force existed,
+    or every caller that does not prepare silently gets a restrained system.
+    """
+    app = pytest.importorskip("openmm.app")
+
+    topology = app.Topology()
+    chain = topology.addChain()
+    residue = topology.addResidue("ALR", chain)
+    topology.addAtom("C1", app.Element.getBySymbol("C"), residue)
+    system = openmm.System()
+    system.addParticle(1.0)
+    rst.add_prep_restraints(system, topology, [[0.0, 0.0, 0.0]])
+
+    force = [system.getForce(i) for i in range(system.getNumForces())][0]
+    names = {force.getGlobalParameterName(i): force.getGlobalParameterDefaultValue(i)
+             for i in range(force.getNumGlobalParameters())}
+    assert names == {rst.PREP_RESTRAINT_PARAMETER: 0.0}
+
+    # And a displaced atom costs nothing while the parameter is zero.
+    context = openmm.Context(system, openmm.VerletIntegrator(1.0),
+                             openmm.Platform.getPlatformByName("Reference"))
+    context.setPositions([openmm.Vec3(5.0, 5.0, 5.0)])
+    energy = context.getState(getEnergy=True).getPotentialEnergy()
+    assert energy.value_in_unit(energy.unit) == pytest.approx(0.0)
+
+    # Switched on, the same displacement costs something.
+    context.setParameter(rst.PREP_RESTRAINT_PARAMETER,
+                         rst.prep_restraint_k_kj())
+    energy = context.getState(getEnergy=True).getPotentialEnergy()
+    assert energy.value_in_unit(energy.unit) > 1.0
+
+
+def test_the_pin_force_constant_is_atoms_own_number_in_openmms_units():
+    """25 kcal/mol/A^2 is AToM's `POSRE_FORCE_CONSTANT`; OpenMM wants kJ/mol/nm^2."""
+    assert rst.POSRE_KF_KCAL_PER_MOL_A2 == 25.0
+    assert rst.prep_restraint_k_kj() == pytest.approx(25.0 * 4.184 * 100.0)

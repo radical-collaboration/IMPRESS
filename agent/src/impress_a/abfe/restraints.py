@@ -76,6 +76,16 @@ AVOGADRO_PER_MOL = 6.02214076e23
 
 _ANGSTROM_PER_NM = 10.0
 
+#: Residue names treated as solvent. **One list, used by both restraint functions**: the pocket
+#: definition and the preparation pins must agree on what counts as solute, or a water would be
+#: pinned by one and ignored by the other.
+_SOLVENT_RESNAMES = frozenset(
+    {"HOH", "WAT", "TIP", "TIP3", "NA", "CL", "K", "MG", "ZN", "SOD", "CLA"})
+
+#: The global parameter that switches the preparation pins on. **Zero by default**, so a system
+#: from `atm.build` carries the force inert and nothing is restrained unless preparation asks.
+PREP_RESTRAINT_PARAMETER = "prep_posre_k"
+
 
 def standard_volume_a3() -> float:
     """The volume per molecule at the 1 M standard state, cubic angstrom.
@@ -172,7 +182,7 @@ def add_restraints(
 
     # The pocket: protein heavy atoms near the ligand. Water, ions and the ligand itself are
     # excluded -- a pocket centroid that included the solvent would follow the solvent.
-    solvent = {"HOH", "WAT", "TIP", "TIP3", "NA", "CL", "K", "MG", "ZN", "SOD", "CLA"}
+    solvent = _SOLVENT_RESNAMES
     atoms = list(topology.atoms())
     cutoff2 = float(pocket_cutoff_nm) ** 2
     lig_positions = [positions_nm[i] for i in sorted(ligand)]
@@ -245,3 +255,65 @@ def add_restraints(
         posre_tol_a=float(posre_tol_a),
         posre_kf_kcal_per_mol_a2=float(posre_kf_kcal_per_mol_a2),
     )
+
+
+def add_prep_restraints(system: Any, topology: Any, positions_nm: Sequence[Sequence[float]],
+                        *, kf_kcal_per_mol_a2: float = POSRE_KF_KCAL_PER_MOL_A2,
+                        tol_a: float = POSRE_TOL_A) -> int:
+    """Pin EVERY non-solvent heavy atom, so that during preparation only the solvent moves.
+
+    Returns the number of atoms pinned.
+
+    **This is the mechanism AToM's preparation relies on and ours did not have.** The displaced
+    ligand starts on top of a water molecule, and the job of preparation is to get that water
+    out of the way. If the ligand and receptor are free while it happens, they relax toward the
+    water instead -- the clash is relieved by the solute moving, which is the one thing that
+    must not change, because `u0` is supposed to stay the bound state. Pinning both and letting
+    the solvent reorganise is what makes the relaxation go the right way.
+
+    AToM does this through `POS_RESTRAINED_ATOMS`, which `abfe_structprep.massage_keywords`
+    overrides to *every atom in a residue that is not solvent*, for minimisation, thermalization
+    AND annealing -- then restores the original value before the lambda=1/2 equilibration.
+
+    **The force constant is a GLOBAL PARAMETER, zero by default.** So `atm.build` can add this
+    force unconditionally and the system it returns is unrestrained until preparation switches
+    it on; a caller who never prepares gets exactly the system they got before. Releasing the
+    pins is then one `setParameter` rather than a system rebuild, which matters because the
+    whole leg runs in one `Context`.
+
+    The flat-bottom form is the same one `add_restraints` uses for the C-alphas -- see there
+    for the provenance note, which applies equally here.
+    """
+    import openmm  # noqa: PLC0415
+
+    pinned = []
+    for atom in topology.atoms():
+        if atom.residue.name.upper() in _SOLVENT_RESNAMES:
+            continue
+        element = getattr(atom, "element", None)
+        if element is None or getattr(element, "symbol", "") == "H":
+            continue
+        pinned.append(atom.index)
+
+    force = openmm.CustomExternalForce(
+        f"({PREP_RESTRAINT_PARAMETER}/2)*step(dist-tol)*(dist-tol)^2; "
+        "dist=periodicdistance(x,y,z,x0,y0,z0)")
+    force.addGlobalParameter(PREP_RESTRAINT_PARAMETER, 0.0)
+    for name in ("tol", "x0", "y0", "z0"):
+        force.addPerParticleParameter(name)
+    tol_nm = float(tol_a) / _ANGSTROM_PER_NM
+    for index in pinned:
+        x, y, z = positions_nm[index]
+        force.addParticle(index, [tol_nm, float(x), float(y), float(z)])
+    if force.getNumParticles():
+        system.addForce(force)
+    return len(pinned)
+
+
+def prep_restraint_k_kj(kf_kcal_per_mol_a2: float = POSRE_KF_KCAL_PER_MOL_A2) -> float:
+    """The preparation pin's force constant in OpenMM's units, kJ/mol/nm^2.
+
+    Named rather than inlined because two places need the same number -- the value preparation
+    switches on, and the test that checks preparation switched on the right one.
+    """
+    return float(kf_kcal_per_mol_a2) * 4.184 * _ANGSTROM_PER_NM ** 2

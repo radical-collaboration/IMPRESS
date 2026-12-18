@@ -24,6 +24,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List
 
+from . import atm as _atm
+
 #: The file the sampler writes and the adapter reads back. Named like `md_label.json` and for
 #: the same reason: the result crosses the process boundary as the artifact the tool already
 #: wrote, so there is no second serialisation format to keep in step.
@@ -58,6 +60,29 @@ ANNEAL_PS = 250.0
 
 #: Simulation time between exchange attempts, picoseconds. ATM's own value, unchanged.
 EXCHANGE_PS = 5.0
+
+#: Preparation runs at a shorter timestep than production, as AToM's does (`TIME_STEP = 0.001`
+#: in `massage_keywords`). A clash being relieved moves atoms fast, and 2 fs is sized for an
+#: equilibrated box rather than for one with a water being pushed out of the way.
+PREP_TIMESTEP_FS = 1.0
+
+#: Equilibration at the alchemical intermediate after annealing, with the preparation pins
+#: RELEASED -- AToM's `do_equil`, whose `EQUILIBRATION_STEPS` default is 150,000 at 1 fs.
+PREP_EQUIL_PS = 150.0
+
+#: Where the `Direction=-1` softplus overflows, kJ/mol.
+#:
+#: **Derived, then confirmed against a real `ATMForce`.** The term is
+#: `((L2-L1)/alpha)*log(1+exp(-alpha*(u_sc - uh)))`, and the softcore caps `u_sc` from ABOVE
+#: only -- so a large NEGATIVE perturbation passes through untouched and the exponential
+#: overflows at float64's limit: `uh - 709.78/alpha`. Measured, `inf` appears between
+#: -1.06e3 and -3.52e4 kJ/mol, bracketing this. **Leg 2 is usable only below it**, which is
+#: what makes it a bar the preparation has to clear rather than a diagnostic.
+#:
+#: **Imported from `atm`, not retyped.** The bar is a function of `alpha` and `uh`, so a copy
+#: here would silently stop describing the force the moment either moved -- which is exactly
+#: what row 218 was.
+SOFTPLUS_OVERFLOW_KJ = abs(_atm.UH_KJ - 709.782712893384 / _atm.ALPHA_PER_KJ)
 
 #: The leading fraction of each replica's trajectory discarded before anything is estimated.
 #:
@@ -354,19 +379,121 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # invented here: it is the first half of the ladder, run fast. At Lambda1 = Lambda2 = 1/2
     # the system must accommodate u0 and u1 at once, which is what evacuates the water sitting
     # where the displaced ligand has to go.
+    from . import restraints as _restraints  # noqa: PLC0415
+
     atm_force = _atm_force(system)
     u1_before, u0_before = _perturbation(atm_force, context)
+
+    prep_sequence: List[List[Any]] = []
+
+    def _clock_ps() -> float:
+        """The Context's OWN simulation clock, picoseconds.
+
+        **Recorded because a stage that did not run must not look like one that did.** The
+        first version logged `("equilibrate", PREP_EQUIL_PS)` -- the value ASKED FOR -- and
+        deleting the `integrator.step` call left the whole suite green. A clock delta can only
+        come from stepping. Third time this exact shape has appeared in this work.
+        """
+        return float(context.getState().getTime().value_in_unit(unit.picosecond))
+
+    def _record(action: str, detail: Any = None) -> None:
+        """Append to the preparation's own record of what it did, in order.
+
+        **This is in the artifact rather than in a test harness, and that is deliberate.** The
+        first version of these tests monkey-patched `Context.setParameter` and
+        `Integrator.step` to observe the order -- which crashed the interpreter, because they
+        are SWIG proxies. More to the point it would have proved the order only in a test. A
+        leg that prepared in the wrong order on a GPU node would have said nothing.
+        """
+        prep_sequence.append([action, detail])
+
+    def _set_global(name: str, value: float) -> bool:
+        """Set a Context global, reporting LOUDLY when the system has no such parameter.
+
+        **Silence here would be the worst outcome.** A system built without the preparation
+        pins would simply not be pinned, the annealing would proceed, and the leg would look
+        exactly like a prepared one -- so absence is announced rather than tolerated quietly.
+        It is not fatal, because a caller may legitimately hand in a system built elsewhere.
+        """
+        if name not in context.getParameters():
+            _progress(f"NOT PREPARED: this system has no {name!r} parameter, so that part of "
+                      "the preparation did not happen. A system from `atm.build` always has "
+                      "it; one built another way may not")
+            return False
+        context.setParameter(name, float(value))
+        _record(f"set:{name}", float(value))
+        return True
+
+    def _report_gap(label: str) -> float:
+        """`u1 - u0` against the bar leg 2 has to clear, after every preparation stage.
+
+        **The bar is not a style choice.** `Direction=-1` evaluates the softplus on a NEGATIVE
+        perturbation, which the softcore does not cap, so once `u1 - u0` exceeds
+        `SOFTPLUS_OVERFLOW_KJ` the exponential overflows and the window reads `inf`. Reporting
+        it here is what turns "the leg died" into "the preparation got this far".
+        """
+        u1, u0 = _perturbation(atm_force, context)
+        gap = u1 - u0
+        verdict = "under the bar" if abs(gap) < SOFTPLUS_OVERFLOW_KJ else "OVER THE BAR"
+        _progress(f"{label}: u0={u0:.4e} u1={u1:.4e} u1-u0={gap:.4e} kJ/mol "
+                  f"({verdict}; bar {SOFTPLUS_OVERFLOW_KJ:.4e})")
+        return gap
+
+    # ---- PREPARATION ---------------------------------------------------------------------
+    # AToM's `abfe_structprep`, whose two halves we did not have: pin the solute so only the
+    # solvent reorganises, and widen the softcore while that happens. Minimisation and NPT are
+    # already done upstream by `rebuild_for_atm` on a system that has no ATMForce at all --
+    # which is also where AToM does them.
+    integrator.setStepSize(PREP_TIMESTEP_FS * unit.femtosecond)
+    _record("timestep_fs", PREP_TIMESTEP_FS)
+    pinned = _set_global(_restraints.PREP_RESTRAINT_PARAMETER,
+                         _restraints.prep_restraint_k_kj())
+    _set_global(openmm.ATMForce.Umax(), _atm.PREP_UMAX_KJ)
+    _set_global(openmm.ATMForce.Ubcore(), _atm.PREP_UBCORE_KJ)
+    _record("gap", _report_gap("before annealing"))
+
     anneal_started = time.time()
-    anneal_steps = max(1, int(round(ANNEAL_PS * 1000.0 / timestep_fs)))
+    anneal_clock = _clock_ps()
+    anneal_steps = max(1, int(round(ANNEAL_PS * 1000.0 / PREP_TIMESTEP_FS)))
     per_state = max(1, anneal_steps // max(1, half))
     _progress(f"annealing: {ANNEAL_PS:.0f} ps over {half} states to the intermediate "
-              f"({per_state} steps each)")
+              f"({per_state} steps each at {PREP_TIMESTEP_FS:.0f} fs, solute pinned, "
+              f"softcore umax={_atm.PREP_UMAX_KCAL:.0f} ubcore="
+              f"{_atm.PREP_UBCORE_KCAL:.0f} kcal/mol)")
     for index in range(half):
         _set(schedule[index])
         integrator.step(per_state)
     anneal_seconds = round(time.time() - anneal_started, 3)
     _progress(f"annealed in {anneal_seconds:.1f} s; at Lambda1=Lambda2="
               f"{schedule[half - 1].get('Lambda1', 0.0):.2f}")
+    _record("anneal", round(_clock_ps() - anneal_clock, 4))
+    _record("gap", _report_gap("after annealing"))
+
+    # RELEASE THE PINS, THEN EQUILIBRATE AT LAMBDA=1/2 -- in that order, which is AToM's.
+    # The pins exist to make the solvent do the moving; holding them through the equilibration
+    # would hand production a solute frozen in a pose it never relaxed into.
+    if pinned:
+        _set_global(_restraints.PREP_RESTRAINT_PARAMETER, 0.0)
+    equil_steps = max(1, int(round(PREP_EQUIL_PS * 1000.0 / PREP_TIMESTEP_FS)))
+    _progress(f"equilibrating {PREP_EQUIL_PS:.0f} ps at the intermediate, pins released "
+              f"({equil_steps} steps)")
+    equil_started = time.time()
+    equil_clock = _clock_ps()
+    _set(schedule[half - 1])
+    integrator.step(equil_steps)
+    equil_seconds = round(time.time() - equil_started, 3)
+    _record("equilibrate", round(_clock_ps() - equil_clock, 4))
+    _record("gap", _report_gap("after the intermediate equilibration"))
+
+    # Back to production: the softcore the SCHEDULE was built against, and the production
+    # timestep. Leaving the wide one in place would estimate a different Hamiltonian from the
+    # one `atm.build` and `estimate` both describe.
+    _set_global(openmm.ATMForce.Umax(), _atm.UMAX_KJ)
+    _set_global(openmm.ATMForce.Ubcore(), _atm.UBCORE_KJ)
+    integrator.setStepSize(timestep_fs * unit.femtosecond)
+    _record("timestep_fs", float(timestep_fs))
+    prep_gap = _report_gap("at the production softcore")
+    _record("gap", prep_gap)
 
     # Every replica starts from the ANNEALED configuration, not from the bound frame. That is
     # the point of annealing: the far windows are entered from a box that has already made
@@ -512,6 +639,14 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
             # records the request alone cannot tell a run that annealed from one that skipped
             # it, which is a mutation that measured no effect until these two were added.
             "anneal_steps_per_state": per_state,
+            # WHAT PREPARATION DID, IN ORDER. Every claim about the preparation -- widened
+            # then restored, pinned then released, prep timestep then production -- is a
+            # claim about SEQUENCE, and a final state cannot carry one.
+            "prep_sequence": prep_sequence,
+            "prep_equil_ps": PREP_EQUIL_PS,
+            "prep_timestep_fs": PREP_TIMESTEP_FS,
+            "prep_gap_kj": prep_gap,
+            "softplus_overflow_kj": SOFTPLUS_OVERFLOW_KJ,
             "anneal_states": half,
             "exchange_acceptance": acceptance,
             "replicas_visiting_every_state": traversed,

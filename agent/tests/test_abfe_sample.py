@@ -126,6 +126,19 @@ def _tiny_leg(n_states=4):
     system.removeForce(0)
     system.addForce(force)
 
+    # The REAL preparation pins, so the end-to-end tests exercise the shipped function rather
+    # than a system that happens not to have them -- which is how the first run of this file
+    # discovered `sample` crashed on their absence instead of reporting it.
+    from impress_a.abfe import restraints as _r
+    import openmm.app as _app
+    topology = _app.Topology()
+    chain = topology.addChain()
+    residue = topology.addResidue("LIG", chain)
+    carbon = _app.Element.getBySymbol("C")
+    for _ in range(2):
+        topology.addAtom("C", carbon, residue)
+    _r.add_prep_restraints(system, topology, [[0.0, 0.0, 0.0], [0.3, 0.0, 0.0]])
+
     class _Built:
         pass
 
@@ -352,3 +365,119 @@ def test_without_an_out_dir_nothing_is_written_to_the_working_directory(tmp_path
 
     smp.sample(built, inputs, ns_per_window=0.001, timestep_fs=1.0, seed=5)
     assert list(work.iterdir()) == [], "no out_dir was given, so nothing may be written here"
+
+
+def _prepared(tmp_path, monkeypatch):
+    """Run the shipped loop on the tiny system and hand back its preparation record.
+
+    **The record is the artifact's, not a harness's.** An earlier version of these tests
+    monkey-patched `Context.setParameter` and `Integrator.step` to observe the order; they are
+    SWIG proxies and it crashed the interpreter. It would also have proved the order only
+    under test, while a GPU leg that prepared wrongly said nothing. `prep_sequence` is in
+    provenance for that reason.
+    """
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setattr(smp, "PREP_EQUIL_PS", 0.1)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+    built = _tiny_leg(4)
+    leg = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                     timestep_fs=2.0, seed=5, out_dir=str(tmp_path))
+    return leg, [tuple(e) for e in leg.provenance["prep_sequence"]]
+
+
+def _at(seq, action, detail=None):
+    return [i for i, (a, d) in enumerate(seq)
+            if a == action and (detail is None or d == detail)]
+
+
+def test_the_softcore_is_widened_for_preparation_and_restored_for_production(tmp_path,
+                                                                             monkeypatch):
+    """P-2. Leaving the wide softcore in place would estimate a different Hamiltonian.
+
+    `atm.build` and `estimate` both describe the PRODUCTION softcore, so a leg sampled at the
+    preparation one would be internally consistent and wrong. Nothing would error -- which is
+    exactly why it needs a test.
+    """
+    from impress_a.abfe import atm
+
+    _, seq = _prepared(tmp_path, monkeypatch)
+    umax = [d for a, d in seq if a == "set:Umax"]
+    ubcore = [d for a, d in seq if a == "set:Ubcore"]
+    assert umax == [pytest.approx(atm.PREP_UMAX_KJ), pytest.approx(atm.UMAX_KJ)], \
+        "widened once, restored once"
+    assert ubcore == [pytest.approx(atm.PREP_UBCORE_KJ), pytest.approx(atm.UBCORE_KJ)]
+    assert atm.PREP_UMAX_KJ > atm.UMAX_KJ and atm.PREP_UBCORE_KJ > atm.UBCORE_KJ
+
+    # Widened BEFORE the anneal and restored AFTER the equilibration, not merely both present.
+    assert _at(seq, "set:Umax")[0] < _at(seq, "anneal")[0]
+    assert _at(seq, "set:Umax")[1] > _at(seq, "equilibrate")[0]
+
+
+def test_the_pins_go_on_before_annealing_and_come_off_before_the_equilibration(tmp_path,
+                                                                               monkeypatch):
+    """P-3. The ORDER, not merely that both happened.
+
+    Releasing them before the anneal would let the ligand chase the water it is clashing with,
+    instead of the water moving. Holding them through the equilibration would hand production
+    a solute frozen in a pose it never relaxed into.
+    """
+    from impress_a.abfe import restraints as rst
+
+    _, seq = _prepared(tmp_path, monkeypatch)
+    pins = [d for a, d in seq if a == f"set:{rst.PREP_RESTRAINT_PARAMETER}"]
+    assert pins == [pytest.approx(rst.prep_restraint_k_kj()), 0.0], "on once, off once"
+
+    on_at, off_at = _at(seq, f"set:{rst.PREP_RESTRAINT_PARAMETER}")
+    anneal_at = _at(seq, "anneal")[0]
+    equil_at = _at(seq, "equilibrate")[0]
+    # Both stages must have ADVANCED THE CLOCK, not merely been recorded: the entry carries
+    # the Context's own elapsed picoseconds, which only stepping can produce.
+    assert seq[anneal_at][1] > 0.0, "the anneal recorded no simulation time"
+    assert seq[equil_at][1] > 0.0, "the equilibration recorded no simulation time"
+    assert on_at < anneal_at < off_at < equil_at, (
+        f"wrong order: pinned at {on_at}, annealed at {anneal_at}, "
+        f"released at {off_at}, equilibrated at {equil_at}")
+
+
+def test_preparation_runs_at_one_femtosecond_and_production_at_two(tmp_path, monkeypatch):
+    """P-4. A clash being relieved moves atoms fast; 2 fs is sized for an equilibrated box."""
+    _, seq = _prepared(tmp_path, monkeypatch)
+    steps = [d for a, d in seq if a == "timestep_fs"]
+    assert steps == [pytest.approx(smp.PREP_TIMESTEP_FS), pytest.approx(2.0)]
+    assert smp.PREP_TIMESTEP_FS < 2.0
+    first, second = _at(seq, "timestep_fs")
+    anneal_at = _at(seq, "anneal")[0]
+    assert first < anneal_at < second, "the anneal did not run at the prep timestep"
+    # And it really stepped: the clock advanced by about what was asked for, at 1 fs.
+    assert seq[anneal_at][1] == pytest.approx(smp.ANNEAL_PS, rel=0.25)
+
+
+def test_the_bar_leg_two_must_clear_is_derived_from_the_force_not_retyped():
+    """P-5. 29,237 kJ/mol, and it must move if alpha or uh move.
+
+    Row 218 is what retyping a constant from the reference costs, so the bar is computed from
+    the softplus's own parameters.
+    """
+    from impress_a.abfe import atm
+
+    assert smp.SOFTPLUS_OVERFLOW_KJ == pytest.approx(29237.0, abs=1.0)
+    assert smp.SOFTPLUS_OVERFLOW_KJ == pytest.approx(
+        abs(atm.UH_KJ - 709.782712893384 / atm.ALPHA_PER_KJ))
+    # Measured on a real ATMForce: `inf` appeared between these two.
+    assert 1.06e3 < smp.SOFTPLUS_OVERFLOW_KJ < 3.52e4
+
+
+def test_the_perturbation_gap_is_reported_after_every_preparation_stage(tmp_path, monkeypatch,
+                                                                        capsys):
+    """P-5. Job `25435318` could say neither which window failed nor how far prep had got."""
+    leg, seq = _prepared(tmp_path, monkeypatch)
+    assert len([d for a, d in seq if a == "gap"]) == 4, \
+        "a gap before annealing, after it, after equilibration, and at production"
+    assert leg.provenance["softplus_overflow_kj"] == pytest.approx(smp.SOFTPLUS_OVERFLOW_KJ)
+    assert "prep_gap_kj" in leg.provenance
+
+    err = capsys.readouterr().err
+    for stage in ("before annealing", "after annealing",
+                  "after the intermediate equilibration", "at the production softcore"):
+        assert stage in err, f"no gap reported {stage}"

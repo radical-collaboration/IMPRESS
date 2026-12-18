@@ -98,6 +98,22 @@ W0_KJ = W0_KCAL * KJ_PER_KCAL
 UMAX_KJ = UMAX_KCAL * KJ_PER_KCAL
 UBCORE_KJ = UBCORE_KCAL * KJ_PER_KCAL
 
+#: **The PREPARATION softcore, which is five times wider than production's.** AToM's
+#: `abfe_structprep.do_lambda_annealing` and `do_equil` both hardcode `umsc = 1000.0` and
+#: `ubcore = 500.0` kcal/mol, against the 200 / 100 its production control files carry -- so
+#: the widening is AToM's, not ours, and these are its numerals in its own units.
+#:
+#: **What it buys, measured rather than assumed.** At the 1.8e10 kJ/mol clash job `25435318`
+#: started from, `du_sc/du` is 3.78e-10 with production constants and 2.24e-9 with these --
+#: so against that configuration's 3.8e12 kJ/mol/nm the softcore transmits **719 kJ/mol/nm**
+#: and **4,262** respectively, at Lambda2 = 0.5. **Both are far above thermal (~25), so this
+#: is a 6x improvement and NOT the difference between working and not** -- a claim an earlier
+#: draft of this episode made and which these numbers refute.
+PREP_UMAX_KCAL = 1000.0
+PREP_UBCORE_KCAL = 500.0
+PREP_UMAX_KJ = PREP_UMAX_KCAL * KJ_PER_KCAL
+PREP_UBCORE_KJ = PREP_UBCORE_KCAL * KJ_PER_KCAL
+
 #: The method, as it should read in a provenance block.
 METHOD = "ATM (alchemical transfer), OpenMM ATMForce, softplus"
 
@@ -340,6 +356,12 @@ def build(
                     state.getPositions().value_in_unit(unit.nanometer)]
     restraint_report = _restraints.add_restraints(
         system, prmtop.topology, positions_nm, ligand_indices)
+    # The preparation pins, added here and INERT: their force constant is a global parameter
+    # that defaults to zero, so the system returned is exactly as unrestrained as it was before
+    # this line existed. `sample` switches them on for the anneal and off again afterwards --
+    # which is one `setParameter` rather than a system rebuild, and the whole leg runs in one
+    # Context. See `restraints.add_prep_restraints` for why the solute must be pinned at all.
+    n_pinned = _restraints.add_prep_restraints(system, prmtop.topology, positions_nm)
 
     schedule = lambda_schedule(n_lambda_windows)
     return AtmSystem(
@@ -352,7 +374,7 @@ def build(
         provenance=provenance(
             inputs=inputs, report=report, vector=vector, cutoff_nm=cutoff,
             n_windows=len(schedule), openmm_version=openmm.version.version,
-            restraints=restraint_report,
+            restraints=restraint_report, prep_atoms_pinned=n_pinned,
         ),
     )
 
@@ -366,6 +388,7 @@ def provenance(
     n_windows: int,
     openmm_version: str,
     restraints: Any = None,
+    prep_atoms_pinned: int = 0,
 ) -> Dict[str, Any]:
     """What was built, inspectable without rebuilding it.
 
@@ -395,6 +418,8 @@ def provenance(
         "n_legs": 2,
         # The site, and the standard state it defines -- one decision, so one block.
         "restraints": (restraints.as_dict() if hasattr(restraints, "as_dict") else restraints),
+        "prep_atoms_pinned": prep_atoms_pinned,
+        "prep_softcore_kcal": {"umax": PREP_UMAX_KCAL, "ubcore": PREP_UBCORE_KCAL},
         "site_volume_a3": round(_restraints.site_volume_a3(), 4),
         "standard_volume_a3": round(_restraints.standard_volume_a3(), 4),
         # BOTH UNITS, because a label on disk is read by someone who has only the label.
