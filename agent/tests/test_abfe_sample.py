@@ -497,3 +497,186 @@ def test_the_production_rate_is_timed_from_production_not_from_the_leg(tmp_path,
     assert prep > 0.0 and production > 0.0
     assert prep + production == pytest.approx(leg.seconds, abs=1.0), \
         "the two clocks must account for the whole leg between them"
+
+
+# ---------------------------------------------------------------------------------------
+# E7: mixing and hydration -- the instrument, not the method (asteer rows 227, 228).
+# ---------------------------------------------------------------------------------------
+
+
+def test_traversals_count_crossings_and_not_end_touches():
+    """S-1. A replica that rattles against one end has traversed nothing.
+
+    This is the mutation the cheap version fails: counting arrivals at either end would score
+    the rattler highly, and the rattler is exactly the pathology the statistic exists to find.
+    """
+    # Replica 0 touches state 0 four times and never reaches the far end.
+    rattler = [[0], [1], [0], [1], [0], [1], [0]]
+    assert smp.count_traversals(rattler, 4) == ([0], 0)
+
+    # Replica 0 crosses 0 -> 3 (one traversal), then 3 -> 0 (a second; a round trip is two).
+    crosser = [[0], [1], [2], [3], [2], [1], [0]]
+    assert smp.count_traversals(crosser, 4) == ([2], 2)
+
+    # Touching the same end twice in a row does not re-count.
+    assert smp.count_traversals([[0], [0], [3], [3], [0]], 4) == ([2], 2)
+
+
+def test_traversals_are_per_replica_and_sum():
+    """S-1. The per-replica breakdown is what shows one replica carrying the whole statistic."""
+    history = [[0, 3], [1, 2], [2, 1], [3, 0], [2, 1], [1, 2], [0, 3]]
+    trips, total = smp.count_traversals(history, 4)
+    assert trips == [2, 2]
+    assert total == 4
+
+    # Degenerate inputs answer rather than raise: an instrument must not be able to kill a leg.
+    assert smp.count_traversals([], 4) == ([], 0)
+    assert smp.count_traversals([[0, 0]], 1) == ([0, 0], 0)
+
+
+def test_hydration_measures_both_sites_and_wraps_the_box():
+    """S-2. The displaced site is measured at `x + d`, and the wrap is not optional.
+
+    The displaced centroid routinely lands outside the primary cell, and a water across the
+    boundary reads as a box-length away without minimum-image -- which would report the
+    occupied site as empty at the exact moment it is most clashed.
+    """
+    from impress_a.abfe import box as bx
+
+    box_nm = [4.0, 4.0, 4.0]
+    # The ligand at the origin and the displaced point at x = -2.0, i.e. OUTSIDE the primary
+    # cell -- which is the ordinary case at a 2.2 nm displacement, not a contrived one.
+    # **THE TWO SITES MUST DIFFER IN BOTH COUNT AND DISTANCE.** The first version of this
+    # fixture put one water 0.1 nm from each site, so measuring at `x` instead of `x + d`
+    # produced identical numbers and the mutation passed the test. Two waters here, one there,
+    # at different distances: now only the right site gives the right answer.
+    positions = [
+        [0.0, 0.0, 0.0],          # 0: ligand
+        [0.1, 0.0, 0.0],          # 1: water O, 0.10 nm from the vacated site
+        [0.0, 0.15, 0.0],         # 2: water O, 0.15 nm from the vacated site
+        [2.15, 0.0, 0.0],         # 3: water O, 4.15 nm from x+d -- 0.15 nm AFTER the wrap
+        [1.0, 1.0, 1.0],          # 4: water O, far from both
+    ]
+    report = bx.site_hydration(
+        positions, box_nm, ligand_indices=[0], water_oxygens=[1, 2, 3, 4],
+        displacement_nm=[-2.0, 0.0, 0.0])
+    assert report["vacated_waters"] == 2
+    assert report["vacated_min_nm"] == pytest.approx(0.1, abs=1e-6)
+    # WITHOUT the wrap this reads 0: atom 3 is 4.15 nm from the displaced point in raw
+    # coordinates, so the most clashed site in the system would report as empty.
+    assert report["occupied_waters"] == 1
+    assert report["occupied_min_nm"] == pytest.approx(0.15, abs=1e-6)
+
+    # Measured at `x` rather than `x + d`, both counts would read the vacated site's water.
+    same = bx.site_hydration(
+        positions, box_nm, ligand_indices=[0], water_oxygens=[1, 2, 3],
+        displacement_nm=[0.0, 0.0, 0.0])
+    assert same["occupied_min_nm"] == pytest.approx(0.1, abs=1e-6)
+    assert same["vacated_waters"] == same["occupied_waters"] == 2
+
+
+def test_water_oxygens_exclude_hydrogens_ions_and_solute():
+    """S-2. A count that included hydrogens would read 3x high and move when a water rotated."""
+    from impress_a.abfe import box as bx
+
+    class _El:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+    class _Res:
+        def __init__(self, name):
+            self.name = name
+
+    class _Atom:
+        def __init__(self, index, resname, symbol):
+            self.index, self.residue, self.element = index, _Res(resname), _El(symbol)
+
+    class _Topo:
+        def __init__(self, atoms):
+            self._atoms = atoms
+
+        def atoms(self):
+            return iter(self._atoms)
+
+    topology = _Topo([
+        _Atom(0, "HOH", "O"), _Atom(1, "HOH", "H"), _Atom(2, "HOH", "H"),
+        _Atom(3, "WAT", "O"),
+        _Atom(4, "NA", "Na"),       # an ion: a solvent resname, but not an oxygen
+        _Atom(5, "ALR", "O"),       # the ligand's own oxygen: not solvent
+    ])
+    assert bx.water_oxygen_indices(topology) == [0, 3]
+
+
+def _short(monkeypatch):
+    """The protocol constants shortened so a leg runs in a test, and nothing else."""
+    monkeypatch.setattr(smp, "ANNEAL_PS", 0.2)
+    monkeypatch.setattr(smp, "EXCHANGE_PS", 0.05)
+    monkeypatch.setattr(smp, "PREP_EQUIL_PS", 0.05)
+    monkeypatch.setenv("OPENMM_DEFAULT_PLATFORM", "Reference")
+
+
+def test_the_leg_reports_traversals_and_says_when_hydration_was_not_measured(
+        tmp_path, monkeypatch):
+    """S-1, S-2. The instrument lands in provenance, and `[]` means CANNOT PROVE.
+
+    The two-particle system has no prmtop, so hydration genuinely cannot be measured. **That
+    must read as absent, not as a profile of zeros** -- zeros would say the sites are dry,
+    which is a finding about the solvent, and this system has none.
+    """
+    _short(monkeypatch)
+    built = _tiny_leg(4)
+    leg = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                     temperature_k=300.0, timestep_fs=1.0, seed=5)
+
+    assert leg.provenance["site_hydration"] == [], "no topology must read as NOT MEASURED"
+    assert leg.provenance["hydration_shell_nm"] > 0.0
+
+    trips = leg.provenance["ladder_traversals_by_replica"]
+    assert len(trips) == 4, "one entry per replica, so one replica carrying it all is visible"
+    assert all(t >= 0 for t in trips)
+    assert leg.provenance["ladder_traversals"] == sum(trips)
+
+
+def test_arm_d_holds_the_pins_through_the_intermediate_equilibration(tmp_path, monkeypatch):
+    """S-7. The seam row 225's missing arm needs, and it must be visible in provenance.
+
+    Arm D is *150 ps at lambda=1/2 with the pins held*. Shipped behaviour releases them, and
+    the sequence record has to distinguish the two -- otherwise the arm runs and the artifact
+    cannot say which one it was.
+    """
+    _short(monkeypatch)
+    built = _tiny_leg(4)
+
+    monkeypatch.setattr(smp, "RELEASE_PINS_BEFORE_EQUIL", False)
+    held = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                      temperature_k=300.0, timestep_fs=1.0, seed=5)
+    assert ("pins", "held") in [tuple(s) for s in held.provenance["prep_sequence"]]
+
+    monkeypatch.setattr(smp, "RELEASE_PINS_BEFORE_EQUIL", True)
+    released = smp.sample(built, _state_xml(tmp_path, built), ns_per_window=0.001,
+                          temperature_k=300.0, timestep_fs=1.0, seed=5)
+    assert ("pins", "released") in [tuple(s) for s in released.provenance["prep_sequence"]]
+
+
+def test_hydration_summary_omits_unmeasured_windows_and_keeps_the_final_frame():
+    """S-2. An unmeasured window must not read as a dry one, and a drying window must show.
+
+    The mean alone would hide a window that started wet and dried out, which is the shape a
+    far window takes if the configuration it inherited was never relaxed for its Hamiltonian.
+    """
+    frames = [
+        {"vacated_waters": 10, "occupied_waters": 0, "occupied_min_nm": 0.05},
+        {"vacated_waters": 0, "occupied_waters": 8, "occupied_min_nm": 0.31},
+    ]
+    summary = smp.summarise_hydration([frames, [], frames[:1]])
+
+    # Window 1 measured nothing and is ABSENT -- not present with zeros.
+    assert [h["window"] for h in summary] == [0, 2]
+    assert summary[0]["vacated_waters_mean"] == 5.0
+    assert summary[0]["vacated_waters_final"] == 0, "the final frame, not the mean"
+    assert summary[0]["occupied_waters_final"] == 8
+    assert summary[0]["occupied_min_nm_final"] == 0.31
+    assert summary[0]["frames"] == 2
+    assert summary[1]["frames"] == 1
+
+    assert smp.summarise_hydration([[], []]) == []

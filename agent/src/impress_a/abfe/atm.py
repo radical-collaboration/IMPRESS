@@ -184,6 +184,15 @@ def lambda_schedule(n_windows: int) -> List[Dict[str, float]]:
     `Lambda1 = Lambda2 = 1/2`; leg 2 runs `Direction = -1` from that same intermediate back out
     to the unbound state. Each leg takes `n_windows // 2` states, and leg 2 is leg 1 reversed.
 
+    **"LEG 1" AND "LEG 2" HERE ARE NOT THE APO AND HOLO LEGS, AND THE COLLISION HAS ALREADY
+    MISLED A READING OF THIS WORK.** `md/system.py` builds two separately solvated boxes and
+    calls them `apo` and `holo`; those are `md_label`'s. **ATM is a single-box method**: there
+    is ONE solvated holo box (`solvate.rebuild_for_atm`), the ligand is never deleted and never
+    decoupled, and these two "legs" are the two halves of one alchemical path through the
+    intermediate -- same box, same waters, same coordinate array, differing only in
+    `Direction`. Classical double decoupling, which *does* use a second box for the ligand in
+    water, is a different method and is this project's M3 audit instrument, not this path.
+
     **BOTH ENDS ARE NOW EXACT HAMILTONIANS, WHICH THE SINGLE LINEAR LEG'S WERE NOT.** At
     `Lambda1 = Lambda2 = 0` the softplus term is zero and so is `Lambda2 * usc`, leaving `u0` at
     window 0 and -- because `Direction = -1` selects `u1` as the reference -- `u1` at the last
@@ -235,14 +244,30 @@ def lambda_schedule(n_windows: int) -> List[Dict[str, float]]:
     return out
 
 
-def _displacement_vector(report: Any, *, displacement_nm: float) -> List[float]:
-    """Displace along the roomiest axis, away from the solute's centre.
+def _displacement_vector(report: Any, *, displacement_nm: float,
+                         candidates: Any = None) -> List[float]:
+    """Where to displace the ligand. **Occupancy first, geometry as the fallback.**
 
-    The axis is chosen from the measurement rather than fixed at *x*: a box is not cubic after a
-    barostat has worked on it, and the roomiest axis is the one most likely to clear the rule in
-    `abfe.box`. The sign points the ligand away from the box centre, so the displacement leaves
-    the solute instead of travelling through it.
+    With `candidates` -- `box.rank_displacement_axes`' output, best first -- this takes the
+    accepted axis with the most room between the displaced ligand and the nearest water.
+    Without them it keeps the original rule: the roomiest axis, signed away from the box
+    centre so the displacement leaves the solute instead of travelling through it.
+
+    **THE GEOMETRY-ONLY RULE WAS NOT WRONG SO MUCH AS ARBITRARY** (asteer row 228). On the
+    arms box of job `25448585` the three axes had 7.643 / 7.664 / 7.172 nm of room -- x and y
+    tied to 0.3 % -- so which one "roomiest" returned was effectively a coin flip, while the
+    minimum ligand-to-water contact over the six candidates spanned 0.103 A to 0.767 A. The
+    quantity being optimised was flat and the quantity that matters was not.
+
+    The fallback is kept rather than removed: a caller with no positions in hand -- every
+    existing test, and any future one that builds a system without a frame -- still gets a
+    valid displacement, and an occupancy tie resolves to exactly what geometry would have
+    chosen.
     """
+    for candidate in (candidates or []):
+        if candidate.get("accepted"):
+            return [float(v) for v in candidate["vector_nm"]]
+
     box = list(report.box_nm)
     extent = list(report.solute_extent_nm)
     centroid = list(report.ligand_centroid_nm)
@@ -301,7 +326,25 @@ def build(
             "the parameter artifact disagree."
         )
 
-    vector = _displacement_vector(report, displacement_nm=displacement_nm)
+    # WHERE THE WATER IS, before deciding where to put the ligand. Reported on failure rather
+    # than fatal: an instrument that can refuse a build is worse than the arbitrary choice it
+    # replaces, and the geometry rule below is a correct fallback.
+    axis_ranking: List[Dict[str, Any]] = []
+    try:
+        import openmm as _mm  # noqa: PLC0415
+        with open(inputs.equilibrated_xml) as _fh:
+            _frame = _mm.XmlSerializer.deserialize(_fh.read())
+        axis_ranking = _box.rank_displacement_axes(
+            report,
+            _frame.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            ligand_indices=ligand_indices,
+            water_oxygens=_box.water_oxygen_indices(prmtop.topology),
+            displacement_nm=displacement_nm,
+            cutoff_nm=cutoff)
+    except Exception:  # noqa: BLE001 -- the geometry rule still answers; see below
+        axis_ranking = []
+    vector = _displacement_vector(report, displacement_nm=displacement_nm,
+                                  candidates=axis_ranking)
     # The `*_KJ` names are ATM's kcal/mol values converted once, at the top of this module.
     atm = openmm.ATMForce(
         0.0, 0.0, ALPHA_PER_KJ / unit.kilojoule_per_mole, UH_KJ * unit.kilojoule_per_mole,
@@ -375,6 +418,7 @@ def build(
             inputs=inputs, report=report, vector=vector, cutoff_nm=cutoff,
             n_windows=len(schedule), openmm_version=openmm.version.version,
             restraints=restraint_report, prep_atoms_pinned=n_pinned,
+            axis_ranking=axis_ranking,
         ),
     )
 
@@ -389,6 +433,7 @@ def provenance(
     openmm_version: str,
     restraints: Any = None,
     prep_atoms_pinned: int = 0,
+    axis_ranking: Sequence[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """What was built, inspectable without rebuilding it.
 
@@ -403,6 +448,13 @@ def provenance(
         "ligand_resname": getattr(inputs, "ligand_resname", ""),
         "n_ligand_atoms": getattr(report, "n_ligand_atoms", 0),
         "displacement_nm": [round(float(v), 4) for v in vector],
+        # WHICH RULE CHOSE IT, and what it chose between. `"geometry"` means the occupancy
+        # ranking was unavailable and the roomiest-axis fallback answered -- a different
+        # displacement on the same box between two legs would otherwise be invisible, and
+        # `abfe.box.rank_displacement_axes` records why this project stopped trusting
+        # roominess alone.
+        "displacement_rule": "occupancy" if axis_ranking else "geometry",
+        "axis_ranking": list(axis_ranking or []),
         "cutoff_nm": cutoff_nm,
         "box_nm": list(getattr(report, "box_nm", [])),
         "solute_extent_nm": list(getattr(report, "solute_extent_nm", [])),

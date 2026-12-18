@@ -56,12 +56,17 @@ from typing import Any, Dict, List, Sequence
 __all__ = [
     "AbfeBoxTooSmall",
     "BoxReport",
+    "CLASH_NM",
     "DEFAULT_DISPLACEMENT_NM",
+    "HYDRATION_SHELL_NM",
     "check_box",
     "displacement_for_nm",
     "measure_box",
     "padding_for_nm",
     "required_edge_nm",
+    "site_hydration",
+    "water_contacts",
+    "water_oxygen_indices",
 ]
 
 #: The displacement this protocol asks for by default, in nm. **A baseline, not a constant of
@@ -260,3 +265,173 @@ def cutoff_from(nonbonded: Sequence | Dict[str, Any] | None, default: float = 1.
     if isinstance(nonbonded, dict) and nonbonded.get("cutoff_nm"):
         return float(nonbonded["cutoff_nm"])
     return float(default)
+
+
+#: Contact shell for a water-occupancy count, nm. **0.4 nm is the first solvation shell** -- the
+#: O-O peak of bulk water sits near 0.28 nm and the first minimum near 0.34, so 0.4 counts the
+#: waters actually touching a site rather than the bulk beyond it.
+HYDRATION_SHELL_NM = 0.4
+
+#: What counts as a clash for the displacement audit, nm. 2.0 A, which is well inside any
+#: real contact: at this separation a Lennard-Jones pair is on the repulsive wall.
+CLASH_NM = 0.2
+
+
+def water_oxygen_indices(topology: Any) -> List[int]:
+    """Indices of water OXYGENS, in System order.
+
+    Oxygens only, and not every solvent atom: a count of "waters in the site" that included
+    hydrogens would read three times high and would move when a water merely rotated. The
+    residue test is `SOLVENT_RESNAMES`, the same set `measure_box` splits on, so the two cannot
+    drift apart -- and **ions are excluded by the element test**, not by a second name list.
+    """
+    out: List[int] = []
+    for atom in topology.atoms():
+        if atom.residue.name not in SOLVENT_RESNAMES:
+            continue
+        element = getattr(atom, "element", None)
+        symbol = getattr(element, "symbol", "") if element is not None else ""
+        if symbol == "O":
+            out.append(atom.index)
+    return out
+
+
+def water_contacts(water_xyz_nm: Any, probe_xyz_nm: Any, box_nm: Sequence[float],
+                   *, cutoff_nm: float) -> tuple:
+    """`(minimum distance, count within cutoff)` from one probe point to a set of waters.
+
+    **Minimum-image, which is not optional here.** The displaced centroid is 2.2 nm from the
+    ligand and routinely lands outside the primary cell; measured without the wrap, a water
+    across the boundary reads as 6 nm away and the site looks empty. The boxes this protocol
+    builds are rectangular, so the per-axis wrap is exact rather than an approximation.
+
+    Returns `(inf, 0)` for an empty water set rather than raising: a system with no solvent is
+    a legitimate thing to ask this about in a test, and `inf` is the honest minimum distance.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    waters = np.asarray(water_xyz_nm, dtype=float).reshape(-1, 3)
+    if waters.size == 0:
+        return (float("inf"), 0)
+    box = np.asarray(box_nm, dtype=float).reshape(3)
+    delta = waters - np.asarray(probe_xyz_nm, dtype=float).reshape(3)
+    delta -= box * np.round(delta / box)
+    squared = (delta ** 2).sum(axis=1)
+    return (float(np.sqrt(squared.min())),
+            int(np.count_nonzero(squared <= float(cutoff_nm) ** 2)))
+
+
+def site_hydration(positions_nm: Any, box_nm: Sequence[float], *, ligand_indices: Sequence[int],
+                   water_oxygens: Sequence[int], displacement_nm: Sequence[float],
+                   shell_nm: float = HYDRATION_SHELL_NM) -> Dict[str, Any]:
+    """Waters at the **vacated** site and at the **occupied** site, from one frame.
+
+    The two sites are the ligand centroid `x` and the displaced centroid `x + d`. **Both are
+    measured, because they answer different questions and only one of them is loud.** The
+    occupied site is the clash that crashes a leg; the vacated site is whether water flowed into
+    the space the ligand leaves behind, which nothing in this project has ever measured and
+    which biases a ΔG silently if it does not happen.
+
+    Measured from the **centroid**, not from every ligand atom: this runs inside the sampling
+    loop once per replica per cycle, and an all-atom version is ~40x the arithmetic for a
+    distinction a 0.4 nm shell does not resolve. `probes/abfe_occupancy_probe.py` does the
+    all-atom version, once, where the cost does not matter.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    positions = np.asarray(positions_nm, dtype=float)
+    centroid = positions[list(ligand_indices)].mean(axis=0)
+    waters = positions[list(water_oxygens)]
+    vacated_min, vacated_n = water_contacts(waters, centroid, box_nm, cutoff_nm=shell_nm)
+    displaced = centroid + np.asarray(displacement_nm, dtype=float).reshape(3)
+    occupied_min, occupied_n = water_contacts(waters, displaced, box_nm, cutoff_nm=shell_nm)
+    return {
+        "vacated_waters": vacated_n,
+        "vacated_min_nm": round(vacated_min, 4),
+        "occupied_waters": occupied_n,
+        "occupied_min_nm": round(occupied_min, 4),
+    }
+
+
+def closest_water(water_xyz_nm: Any, probe_xyz_nm: Any, box_nm: Sequence[float],
+                  *, cutoff_nm: float) -> tuple:
+    """`(minimum distance, count within cutoff)` for a SET of probe points at once.
+
+    The all-atom form of `water_contacts`, broadcast rather than looped: ranking six candidate
+    displacements over a 44-atom ligand and 45,000 waters is 12 M pairs, which numpy does in
+    one pass and a Python loop does in six seconds.
+
+    **The minimum over ligand atoms is the statistic that matters, not the mean or the count.**
+    `u1` is dominated by the closest contact because Lennard-Jones repulsion goes as r^-12: on
+    the measured arms box the six candidates ranked 0.103-0.767 A on minimum contact while
+    their 2 A counts ran the other way, and it is the minimum that sets the energy.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    waters = np.asarray(water_xyz_nm, dtype=float).reshape(-1, 1, 3)
+    probes = np.asarray(probe_xyz_nm, dtype=float).reshape(1, -1, 3)
+    if waters.size == 0 or probes.size == 0:
+        return (float("inf"), 0)
+    box = np.asarray(box_nm, dtype=float).reshape(1, 1, 3)
+    delta = waters - probes
+    delta -= box * np.round(delta / box)
+    squared = (delta ** 2).sum(axis=2)
+    return (float(np.sqrt(squared.min())),
+            int(np.count_nonzero(squared <= float(cutoff_nm) ** 2)))
+
+
+def rank_displacement_axes(report: Any, positions_nm: Any, *, ligand_indices: Sequence[int],
+                           water_oxygens: Sequence[int], displacement_nm: float,
+                           cutoff_nm: float) -> List[Dict[str, Any]]:
+    """The six axis-aligned displacements, best first. **Deterministic.**
+
+    "Best" is the largest minimum ligand-to-water contact among the candidates that have ROOM,
+    with the roomiest axis as the tie-break -- so when occupancy cannot separate two axes the
+    answer is the one the geometry-only rule would have given, and this is a refinement of
+    that rule rather than a replacement for it.
+
+    **Room is tested PER AXIS, not with `check_box`.** `check_box` compares the shortest box
+    edge with the largest solute extent, so it answers the same for every candidate; a box
+    that can host the displacement along y and not along z would have had all six marked
+    acceptable.
+
+    **WHY THIS EXISTS, MEASURED (asteer row 228, the arms box of job `25448585`).** Room per
+    axis read 7.643 / 7.664 / 7.172 nm -- x and y tied to **0.3 %** -- while the minimum
+    contact over the six candidates ran **0.103 A to 0.767 A, a 7.48x spread**. So the
+    geometry-only rule was choosing between near-identical numbers while the thing that sets
+    `u1` varied by a factor whose twelfth power is 3e10. It picked `+y` on that box, which was
+    second best of six **by luck**; had the x/y tie fallen the other way it would have taken
+    `+x` at 0.408 A, 1.88x worse, and 1.88^12 is ~1,800 -- the order of the 1,900x actually
+    observed between two boxes built from the same recipe.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    positions = np.asarray(positions_nm, dtype=float)
+    ligand_xyz = positions[list(ligand_indices)]
+    water_xyz = positions[list(water_oxygens)]
+    box_nm = list(report.box_nm)
+    extent = list(report.solute_extent_nm)
+
+    out: List[Dict[str, Any]] = []
+    for axis in range(3):
+        room = displacement_for_nm(box_nm[axis], extent[axis], cutoff_nm)
+        for sign in (1.0, -1.0):
+            vector = [0.0, 0.0, 0.0]
+            vector[axis] = sign * float(displacement_nm)
+            nearest, n_clash = closest_water(
+                water_xyz, ligand_xyz + np.asarray(vector, dtype=float), box_nm,
+                cutoff_nm=CLASH_NM)
+            out.append({
+                "axis": f"{'+-'[sign < 0]}{'xyz'[axis]}",
+                "vector_nm": [round(v, 4) for v in vector],
+                "accepted": bool(room >= float(displacement_nm)),
+                "room_nm": round(room, 4),
+                "min_contact_nm": round(nearest, 4),
+                "waters_within_clash": n_clash,
+            })
+    # Accepted first, then most clearance, then roomiest, then a fixed axis order so two runs
+    # on the same box cannot disagree.
+    order = [c["axis"] for c in out]
+    out.sort(key=lambda c: (not c["accepted"], -c["min_contact_nm"], -c["room_nm"],
+                            order.index(c["axis"])))
+    return out

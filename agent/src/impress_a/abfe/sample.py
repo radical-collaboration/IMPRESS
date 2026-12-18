@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List
 
 from . import atm as _atm
+from . import box as _box
 
 #: The file the sampler writes and the adapter reads back. Named like `md_label.json` and for
 #: the same reason: the result crosses the process boundary as the artifact the tool already
@@ -69,6 +70,21 @@ PREP_TIMESTEP_FS = 1.0
 #: Equilibration at the alchemical intermediate after annealing, with the preparation pins
 #: RELEASED -- AToM's `do_equil`, whose `EQUILIBRATION_STEPS` default is 150,000 at 1 fs.
 PREP_EQUIL_PS = 150.0
+
+#: Whether the preparation pins come off before the intermediate equilibration. **True, which
+#: is AToM's order and what every leg so far has run.**
+#:
+#: **This is a seam for ONE experiment and is not a knob** (asteer row 225, arm D). Job
+#: `25448585` measured three arms and found the pins HARMFUL -- 250 ps pinned reached
+#: `1.85e10` where the same 250 ps unpinned reached `1.11e+02` -- but it could not say whether
+#: what clears the bar is *lambda ramping with a free solute* or *sitting at lambda=1/2 with a
+#: free solute*, because its unpinned arm cleared during the anneal. Setting this False with
+#: `ANNEAL_PS` near zero runs exactly the missing arm: 150 ps at lambda=1/2 with the pins held.
+#:
+#: It is a module constant rather than an argument because the probe is the only caller that
+#: should ever move it, and an argument would invite a config key for a question that gets
+#: ANSWERED and then deleted along with this constant.
+RELEASE_PINS_BEFORE_EQUIL = True
 
 #: Where the `Direction=-1` softplus overflows, kJ/mol.
 #:
@@ -199,6 +215,74 @@ def attempt_exchanges(assignment: List[int], rows: List[List[float]], kt_kj: flo
             occupant[state_i], occupant[state_j] = b, a
         tried.append((state_i, state_j, bool(accepted)))
     return out, tried
+
+
+def count_traversals(history: List[List[int]], n_states: int) -> tuple:
+    """End-to-end traversals of the ladder, per replica and in total.
+
+    `history[cycle][replica]` is the state replica `r` occupied at that cycle. A replica is
+    tagged `up` when it reaches state 0 and `down` when it reaches state `n-1`; a traversal is
+    counted on each **flip** of that tag. A round trip is two traversals.
+
+    **WHY THIS AND NOT `replicas_visiting_every_state`, WHICH THE LEG ALREADY REPORTS.** That
+    statistic is satisfied the first time a replica drifts across the ladder once, and it stays
+    satisfied for the rest of the run however badly the ladder mixes afterwards. Decorrelation
+    needs replicas going **back and forth**, so a leg can read `22/22 replicas visited every
+    state` and still have sampled one configuration per end.
+
+    **AND NOT END-TOUCHES, WHICH IS THE TEMPTING CHEAP VERSION.** Counting arrivals at either
+    end rewards a replica that rattles against one end and never crosses -- which is precisely
+    the pathology this is here to detect, so the cheap version reports health in the one case
+    that matters. The tag is what makes a crossing a crossing.
+    """
+    if not history:
+        return ([], 0)
+    n_replicas = len(history[0])
+    trips = [0] * n_replicas
+    if int(n_states) < 2:
+        return (trips, 0)
+    last = int(n_states) - 1
+    tag: List[str] = [""] * n_replicas
+    for row in history:
+        for replica, state in enumerate(row):
+            if state == 0:
+                if tag[replica] == "down":
+                    trips[replica] += 1
+                tag[replica] = "up"
+            elif state == last:
+                if tag[replica] == "up":
+                    trips[replica] += 1
+                tag[replica] = "down"
+    return (trips, sum(trips))
+
+
+def summarise_hydration(by_state: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Per-window water counts, from the frames actually measured.
+
+    **A window with no frames is OMITTED, never reported as zero.** `[]` out of this function
+    means the measurement did not happen -- no topology, or a leg that never reached that
+    window -- and a profile of zeros would instead say the sites are dry, which is a claim
+    about the solvent. The two are different findings and the artifact has to tell them apart.
+
+    Mean AND final are both kept: the mean is what the profile is read off, and the final frame
+    is what the next window inherits, so a window whose mean looks healthy because it started
+    wet and dried out is visible rather than averaged away.
+    """
+    out: List[Dict[str, Any]] = []
+    for index, frames in enumerate(by_state):
+        if not frames:
+            continue
+        n = len(frames)
+        out.append({
+            "window": index,
+            "frames": n,
+            "vacated_waters_mean": round(sum(f["vacated_waters"] for f in frames) / n, 2),
+            "vacated_waters_final": frames[-1]["vacated_waters"],
+            "occupied_waters_mean": round(sum(f["occupied_waters"] for f in frames) / n, 2),
+            "occupied_waters_final": frames[-1]["occupied_waters"],
+            "occupied_min_nm_final": frames[-1]["occupied_min_nm"],
+        })
+    return out
 
 
 def _progress(message: str) -> None:
@@ -472,11 +556,13 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # RELEASE THE PINS, THEN EQUILIBRATE AT LAMBDA=1/2 -- in that order, which is AToM's.
     # The pins exist to make the solvent do the moving; holding them through the equilibration
     # would hand production a solute frozen in a pose it never relaxed into.
-    if pinned:
+    released = bool(pinned) and RELEASE_PINS_BEFORE_EQUIL
+    if released:
         _set_global(_restraints.PREP_RESTRAINT_PARAMETER, 0.0)
+    _record("pins", "released" if released else ("held" if pinned else "never set"))
     equil_steps = max(1, int(round(PREP_EQUIL_PS * 1000.0 / PREP_TIMESTEP_FS)))
-    _progress(f"equilibrating {PREP_EQUIL_PS:.0f} ps at the intermediate, pins released "
-              f"({equil_steps} steps)")
+    _progress(f"equilibrating {PREP_EQUIL_PS:.0f} ps at the intermediate, pins "
+              f"{'released' if released else 'HELD'} ({equil_steps} steps)")
     equil_started = time.time()
     equil_clock = _clock_ps()
     _set(schedule[half - 1])
@@ -568,6 +654,28 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     rng = random.Random(seed if seed is not None else 0)
     report_every = max(1, n_cycles // 10)
 
+    # WHERE THE WATER IS, PER STATE. Resolved once, outside the loop: the topology does not
+    # change and re-reading the prmtop every cycle would cost more than the measurement.
+    # `water_oxygens` is empty when the topology cannot be read, and the hydration record is
+    # then omitted entirely rather than filled with zeros -- a zero count and "not measured"
+    # are different findings and only one of them is about the solvent.
+    ligand_indices = [int(i) for i in (getattr(built, "ligand_indices", None) or [])]
+    displacement = [float(v) for v in (getattr(built, "displacement_nm", None) or [0.0] * 3)]
+    water_oxygens: List[int] = []
+    try:
+        import openmm.app as _app  # noqa: PLC0415
+        water_oxygens = _box.water_oxygen_indices(
+            _app.AmberPrmtopFile(str(getattr(inputs, "prmtop", ""))).topology)
+    except Exception as exc:  # noqa: BLE001 -- reported, never fatal: this is an instrument
+        _progress(f"hydration: NOT MEASURED, could not read the topology ({exc})")
+    hydration_by_state: List[List[Dict[str, Any]]] = [[] for _ in range(n_states)]
+    history: List[List[int]] = []
+    measuring_hydration = bool(water_oxygens and ligand_indices)
+    if measuring_hydration:
+        _progress(f"hydration: {len(water_oxygens)} water oxygens, "
+                  f"{len(ligand_indices)} ligand atoms, shell "
+                  f"{_box.HYDRATION_SHELL_NM:.2f} nm")
+
     for cycle in range(n_cycles):
         rows: List[List[float]] = [[] for _ in range(n_states)]
         for replica in range(n_states):
@@ -585,11 +693,24 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
                            .value_in_unit(unit.kilojoule_per_mole))
             rows[replica] = row
             states[replica] = context.getState(getPositions=True, getVelocities=True)
+            # FILED UNDER THE STATE IT WAS SAMPLED AT, for the same reason the energy rows are
+            # (`file_rows_by_state`): hydration is a property of the lambda window, and filing
+            # it under the replica would pool frames drawn from different Hamiltonians.
+            if measuring_hydration:
+                hydration_by_state[state_index].append(_box.site_hydration(
+                    states[replica].getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+                    [states[replica].getPeriodicBoxVectors()
+                     .value_in_unit(unit.nanometer)[i][i] for i in range(3)],
+                    ligand_indices=ligand_indices,
+                    water_oxygens=water_oxygens,
+                    displacement_nm=displacement))
             seconds_by_state[state_index] += time.time() - replica_started
 
         # Filed BEFORE the exchange, under the assignment the stepping actually used.
         if cycle >= discard:
             file_rows_by_state(rows_by_state, rows, assignment)
+        # The assignment the stepping ACTUALLY used, appended before the swap rewrites it.
+        history.append(list(assignment))
 
         assignment, tried = attempt_exchanges(assignment, rows, kt_kj, rng, cycle)
         for state_i, state_j, accepted in tried:
@@ -620,8 +741,23 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
     # window count, a free energy that is simply wrong. These are what distinguish them.
     acceptance = {key: round(c[1] / c[0], 4) for key, c in sorted(attempts.items()) if c[0]}
     traversed = sum(1 for seen in visited if len(seen) == n_states)
+    trips, total_trips = count_traversals(history, n_states)
     _progress(f"done: {n_cycles} cycles in {time.time() - started:.1f} s; "
-              f"{traversed}/{n_states} replicas visited every state")
+              f"{traversed}/{n_states} replicas visited every state; "
+              f"{total_trips} end-to-end ladder traversals "
+              f"({sum(1 for t in trips if t)} of {n_states} replicas crossed at least once)")
+
+    # THE HYDRATION PROFILE, WHICH IS THE PART THAT SPEAKS TO PHYSICS. Mean waters in the
+    # vacated site should RISE with state index -- near the bound value at window 0 and at
+    # bulk density by the last window of leg 2 -- because the ligand's real coordinates never
+    # move and the unbound end is only physical once water has filled the space it leaves.
+    # **A FLAT PROFILE IS THE FINDING, NOT A NULL RESULT**: it would mean the far windows are
+    # sampling a cavity that should not be there, and no amount of ladder tuning fixes that.
+    hydration = summarise_hydration(hydration_by_state)
+    if hydration:
+        _progress("hydration by window (vacated/occupied mean waters): " + ", ".join(
+            f"{h['window']}:{h['vacated_waters_mean']:.1f}/{h['occupied_waters_mean']:.1f}"
+            for h in hydration))
 
     leg = SampledLeg(
         windows=out,
@@ -658,6 +794,14 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
             "anneal_states": half,
             "exchange_acceptance": acceptance,
             "replicas_visiting_every_state": traversed,
+            # MIXING, THE STATISTIC THAT CAN FALL. See `count_traversals`: coverage above is
+            # satisfied once and forever, traversals keep counting. A round trip is two.
+            "ladder_traversals": total_trips,
+            "ladder_traversals_by_replica": trips,
+            # `[]` means NOT MEASURED -- the topology could not be read -- and is not the same
+            # as a profile of zeros, which would mean the sites are dry.
+            "site_hydration": hydration,
+            "hydration_shell_nm": _box.HYDRATION_SHELL_NM,
             "samples_per_state": [len(r) for r in rows_by_state],
             "platform": context.getPlatform().getName(),
             "seed": seed,

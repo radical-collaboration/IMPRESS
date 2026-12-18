@@ -469,3 +469,131 @@ def test_the_two_ends_of_the_ladder_are_the_exact_bound_and_unbound_hamiltonians
         f"the old terminal state reads {old_end}, and if that equals u1 = {u1} this test has "
         "stopped demonstrating anything -- pick a perturbation that exceeds Ubcore"
     )
+
+
+# ---------------------------------------------------------------------------------------
+# E7 / asteer row 228: the displacement is chosen on occupancy, with geometry as fallback.
+# ---------------------------------------------------------------------------------------
+
+
+class _Report:
+    """A measured box, with the two fields the axis rules read."""
+
+    def __init__(self, box_nm, extent_nm, centroid_nm):
+        self.box_nm = list(box_nm)
+        self.solute_extent_nm = list(extent_nm)
+        self.ligand_centroid_nm = list(centroid_nm)
+
+
+def test_the_ranking_puts_clearance_first_and_breaks_ties_on_room():
+    """S-5. Among axes with room, most clearance wins; a tie falls back to the old rule."""
+    from impress_a.abfe import box as bx
+
+    # A cube, so every axis has identical room and ONLY occupancy can separate them. One
+    # water sits very close to the +x displaced point and nothing else is near anything.
+    report = _Report([8.0, 8.0, 8.0], [2.0, 2.0, 2.0], [4.0, 4.0, 4.0])
+    positions = [
+        [4.0, 4.0, 4.0],          # 0: the ligand, one atom, at the centre
+        [6.21, 4.0, 4.0],         # 1: water 0.01 nm from the +x displaced point
+        [4.0, 1.5, 4.0],          # 2: water, far from every displaced point
+    ]
+    ranked = bx.rank_displacement_axes(
+        report, positions, ligand_indices=[0], water_oxygens=[1, 2],
+        displacement_nm=2.2, cutoff_nm=1.0)
+
+    assert [c["axis"] for c in ranked][0] != "+x", "the clashed axis must not rank first"
+    assert all(c["accepted"] for c in ranked), "an 8 nm cube hosts 2.2 nm on every axis"
+    worst = [c for c in ranked if c["axis"] == "+x"][0]
+    assert worst["min_contact_nm"] == pytest.approx(0.01, abs=1e-6)
+    assert ranked == sorted(ranked, key=lambda c: -c["min_contact_nm"]), "not best-first"
+
+    # Deterministic: the same box ranks the same way twice.
+    again = bx.rank_displacement_axes(
+        report, positions, ligand_indices=[0], water_oxygens=[1, 2],
+        displacement_nm=2.2, cutoff_nm=1.0)
+    assert [c["axis"] for c in again] == [c["axis"] for c in ranked]
+
+
+def test_an_axis_without_room_is_never_chosen_however_clear_it_is():
+    """S-5. Clearance cannot buy a displacement the box has no room for.
+
+    A ligand interacting with its own periodic image is the failure `abfe.box` exists to
+    refuse, and it would be a silent one -- the leg runs and the free energy is simply wrong.
+    """
+    from impress_a.abfe import atm, box as bx
+
+    # z is far too short for 2.2 nm + 2 x 1.0 nm cutoff + 2.0 nm extent; x and y are not.
+    report = _Report([8.0, 8.0, 4.5], [2.0, 2.0, 2.0], [4.0, 4.0, 2.25])
+    positions = [
+        [4.0, 4.0, 2.25],         # ligand
+        [4.01, 4.0, 2.25],        # water right on top of it -- near every in-plane choice
+    ]
+    ranked = bx.rank_displacement_axes(
+        report, positions, ligand_indices=[0], water_oxygens=[1],
+        displacement_nm=2.2, cutoff_nm=1.0)
+
+    accepted = [c["axis"] for c in ranked if c["accepted"]]
+    assert "+z" not in accepted and "-z" not in accepted
+    assert set(accepted) == {"+x", "-x", "+y", "-y"}
+    # Rejected candidates sort last whatever their clearance.
+    assert all(not c["accepted"] for c in ranked[len(accepted):])
+
+    chosen = atm._displacement_vector(report, displacement_nm=2.2, candidates=ranked)
+    assert chosen[2] == 0.0, "a z displacement was chosen on a box with no z room"
+
+
+def test_without_a_ranking_the_geometry_rule_still_answers():
+    """S-5. The fallback is kept: a caller with no frame in hand still gets a displacement."""
+    from impress_a.abfe import atm
+
+    report = _Report([10.951, 11.953, 10.65], [3.309, 4.289, 3.478], [5.009, 5.374, 4.972])
+    # The roomiest axis is y (7.664 against 7.643 and 7.172) and the centroid is below centre.
+    assert atm._displacement_vector(report, displacement_nm=2.2) == [0.0, 2.2, 0.0]
+    assert atm._displacement_vector(report, displacement_nm=2.2, candidates=[]) == [0.0, 2.2, 0.0]
+
+    # And an occupancy ranking OVERRIDES it -- this is the whole point of row 228.
+    ranked = [{"axis": "-y", "vector_nm": [0.0, -2.2, 0.0], "accepted": True}]
+    assert atm._displacement_vector(
+        report, displacement_nm=2.2, candidates=ranked) == [0.0, -2.2, 0.0]
+
+
+def test_closest_water_wraps_across_the_periodic_boundary():
+    """S-5. The displaced point routinely leaves the primary cell; the wrap is not optional.
+
+    Pinned separately from the ranking because the ranking's own fixtures happen not to need
+    it -- removing the minimum-image line left every other test in this file green, which
+    makes this the only thing standing between a wrong distance and a silent bad displacement.
+    """
+    from impress_a.abfe import box as bx
+
+    box_nm = [8.0, 8.0, 8.0]
+    # Probe at x = 9.2, i.e. OUTSIDE the cell, and a water at x = 1.25: 0.05 nm apart through
+    # the boundary and 7.95 nm apart without it.
+    nearest, count = bx.closest_water([[1.25, 4.0, 4.0]], [[9.2, 4.0, 4.0]], box_nm,
+                                      cutoff_nm=bx.CLASH_NM)
+    assert nearest == pytest.approx(0.05, abs=1e-6)
+    assert count == 1
+
+
+def test_a_rejected_candidate_is_refused_even_when_it_is_offered_first():
+    """S-5. The guard, pinned independently of the sort that usually makes it redundant.
+
+    `rank_displacement_axes` sorts rejected candidates last, so in practice the first entry is
+    always acceptable -- which means dropping the `accepted` check changes nothing and the
+    mutation does not bite. It would bite the day the ranking is reordered, reused, or
+    hand-built, so the guard is tested against a list that puts a rejected axis first.
+    """
+    from impress_a.abfe import atm
+
+    report = _Report([8.0, 8.0, 4.5], [2.0, 2.0, 2.0], [4.0, 4.0, 2.25])
+    candidates = [
+        {"axis": "+z", "vector_nm": [0.0, 0.0, 2.2], "accepted": False},
+        {"axis": "-y", "vector_nm": [0.0, -2.2, 0.0], "accepted": True},
+    ]
+    assert atm._displacement_vector(
+        report, displacement_nm=2.2, candidates=candidates) == [0.0, -2.2, 0.0]
+
+    # Every candidate rejected: fall through to geometry rather than take an unusable one.
+    none_usable = [dict(c, accepted=False) for c in candidates]
+    fallback = atm._displacement_vector(report, displacement_nm=2.2, candidates=none_usable)
+    assert fallback == atm._displacement_vector(report, displacement_nm=2.2)
