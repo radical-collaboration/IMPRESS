@@ -67,6 +67,15 @@ LOCAL_WORKERS = 4
 #: points it beside the watchdog, which reads it - the only poller is that separate process.
 POOL_STATE_ENV = "ASD_POOL_STATE"
 
+#: How long demand must stay at or below the pool's width before a saturation EPISODE closes.
+#: Job `25249809` (Q3) logged **38 episodes in ~28 minutes**, CLEAR/SATURATED pairs milliseconds
+#: apart, because demand sat at the threshold (`busy` 3-4, `queued` 1-2): every completion
+#: dipped it for an instant. Measured over that job's 58 dips: median **0.02 s**, p95 **5.7 s**,
+#: and three of **11.4, 11.6 and 28.2 s**. A 10 s hold turns its 59 episodes into **4** (5 s
+#: gives 5, 30 s gives 1): above the hand-offs, below a lull worth seeing. The user's decision
+#: 2026-12-13: time-based hysteresis.
+SATURATION_CLEAR_HOLD_S = 10.0
+
 _CURRENT = threading.local()
 
 
@@ -79,6 +88,14 @@ def local_queued_s() -> float | None:
 
 class SaturationPool(ThreadPoolExecutor):
     """The `local` route's thread pool, reporting its own saturation (asteer row 198).
+
+    **Hysteresis is on the EPISODE, not on the fact** (asteer Q3a). The state file's `saturated`
+    is the instantaneous fact. An *episode* opens the moment it becomes true and closes only
+    once it has stayed false for `clear_hold_s`; that is what the log lines, `saturations` and
+    the episode duration describe. The pool has no timer, so a pending close is confirmed at
+    its next event: a quiet pool can keep `episode_open` true past the hold, and the file's
+    `clearing_since` (absolute) says so -- which is why `saturated` itself never lags, and a
+    lull can never be read as a wedge.
 
     *Saturated* means more tasks than threads: `busy + queued > workers`. In steady state that
     is "every worker busy and something waiting", but it does not dip in the instant between a
@@ -104,7 +121,8 @@ class SaturationPool(ThreadPoolExecutor):
     """
 
     def __init__(self, max_workers: int, *, name: str = LOCAL, state_path: str | None = None,
-                 records: int = 2000) -> None:
+                 records: int = 2000,
+                 clear_hold_s: float = SATURATION_CLEAR_HOLD_S) -> None:
         super().__init__(max_workers=max_workers, thread_name_prefix=f"impress-{name}")
         self.pool_name = name
         self.workers = max_workers
@@ -116,23 +134,38 @@ class SaturationPool(ThreadPoolExecutor):
         self._written = -1
         self._waiting: dict[int, tuple[str, float]] = {}
         self._running: dict[int, tuple[str, float]] = {}
-        self._saturated = False
-        self._since = time.monotonic()
+        self.clear_hold_s = float(clear_hold_s)
+        self._episode = False
+        self._episode_start = 0.0
+        self._episode_peak = 0
+        self._clearing_since: float | None = None
         self.saturations = 0
         self.peak_queued = 0
         self.records: deque[dict[str, Any]] = deque(maxlen=records)
 
     # -- the counters, always under `_lock` ------------------------------------------------
-    def _state(self) -> tuple[bool, dict[str, Any]]:
-        """`(changed, snapshot)`: whether saturation flipped, and the state after."""
+    def _state(self) -> tuple[str | None, dict[str, Any]]:
+        """`(event, snapshot)`: `"open"` or `"close"` when an episode changed, else `None`."""
         now = time.monotonic()
         self.peak_queued = max(self.peak_queued, len(self._waiting))
         sat = len(self._running) + len(self._waiting) > self.workers
-        changed = sat != self._saturated
-        held = now - self._since
-        if changed:
-            self._saturated, self._since = sat, now
-            self.saturations += sat
+        event, episode_s, below_s = None, None, None
+        if sat:
+            self._clearing_since = None          # a dip that did not last is not a clear
+            if not self._episode:
+                self._episode, self._episode_start, self._episode_peak = True, now, 0
+                self.saturations += 1
+                event = "open"
+            self._episode_peak = max(self._episode_peak, len(self._waiting))
+        elif self._episode:
+            if self._clearing_since is None:
+                self._clearing_since = now
+            if now - self._clearing_since >= self.clear_hold_s:
+                # Duration up to when demand FELL, not to this confirming event.
+                episode_s = self._clearing_since - self._episode_start
+                below_s = now - self._clearing_since
+                self._episode, self._clearing_since = False, None
+                event = "close"
         self._seq += 1
         oldest = min(self._running.values(), key=lambda v: v[1], default=None)
         wall = time.time()
@@ -145,27 +178,37 @@ class SaturationPool(ThreadPoolExecutor):
             "oldest_age_s": round(now - oldest[1], 3) if oldest else None,
             "oldest_started_at": round(wall - (now - oldest[1]), 3) if oldest else None,
             "at": round(wall, 3),
-            # how long the PREVIOUS state held, on a transition; else how long this one has
-            "held_s": round(held, 3),
+            "episode_open": self._episode,
+            "episode_s": round(episode_s if episode_s is not None
+                               else (now - self._episode_start if self._episode else 0.0), 3),
+            "episode_peak_queued": self._episode_peak,
+            "clearing_since": (round(wall - (now - self._clearing_since), 3)
+                               if self._clearing_since is not None else None),
+            "clear_hold_s": self.clear_hold_s,
         }
-        return changed, snap
+        if below_s is not None:
+            snap["below_s"] = round(below_s, 3)
+        return event, snap
 
     def saturation_snapshot(self) -> dict[str, Any]:
         """The pool's state now, without counting as a change."""
         with self._lock:
             return self._state()[1]
 
-    def _report(self, changed: bool, snap: dict[str, Any], *, write: bool) -> None:
+    def _report(self, event: str | None, snap: dict[str, Any], *, write: bool) -> None:
+        changed = event is not None
         if changed:
-            if snap["saturated"]:
+            if event == "open":
                 log.warning("local pool SATURATED: workers=%d busy=%d queued=%d oldest=%s@%.1fs"
                             " (saturation #%d; asteer row 198)", snap["workers"], snap["busy"],
                             snap["queued"], snap["oldest"], snap["oldest_age_s"] or 0.0,
                             snap["saturations"])
             else:
-                log.warning("local pool CLEAR after %.1fs saturated: workers=%d busy=%d queued=%d"
-                            " peak_queued=%d", snap["held_s"], snap["workers"], snap["busy"],
-                            snap["queued"], snap["peak_queued"])
+                log.warning("local pool CLEAR: saturated for %.1fs, then below the threshold for "
+                            "%.1fs (hold %.0fs): workers=%d busy=%d queued=%d peak_queued=%d",
+                            snap["episode_s"], snap.get("below_s", 0.0), snap["clear_hold_s"],
+                            snap["workers"], snap["busy"], snap["queued"],
+                            snap["episode_peak_queued"])
         if (write or changed) and self.state_path:
             self._write(snap)
 
@@ -192,15 +235,15 @@ class SaturationPool(ThreadPoolExecutor):
         with self._lock:
             key = next(self._keys)
             self._waiting[key] = (name, time.monotonic())
-            changed, snap = self._state()
-        self._report(changed, snap, write=False)
+            event, snap = self._state()
+        self._report(event, snap, write=False)
         try:
             return super().submit(self._run_one, key, fn, args, kwargs)
         except BaseException:
             with self._lock:
                 self._waiting.pop(key, None)
-                changed, snap = self._state()
-            self._report(changed, snap, write=False)
+                event, snap = self._state()
+            self._report(event, snap, write=False)
             raise
 
     def _run_one(self, key: int, fn, args, kwargs):
@@ -208,8 +251,8 @@ class SaturationPool(ThreadPoolExecutor):
         with self._lock:
             name, submitted = self._waiting.pop(key, (repr(fn), started))
             self._running[key] = (name, started)
-            changed, snap = self._state()
-        self._report(changed, snap, write=True)
+            event, snap = self._state()
+        self._report(event, snap, write=True)
         _CURRENT.queued_s = round(started - submitted, 6)
         try:
             return fn(*args, **kwargs)
@@ -220,8 +263,8 @@ class SaturationPool(ThreadPoolExecutor):
                 self._running.pop(key, None)
                 self.records.append({"name": name, "queued_s": round(started - submitted, 6),
                                      "ran_s": round(finished - started, 6)})
-                changed, snap = self._state()
-            self._report(changed, snap, write=True)
+                event, snap = self._state()
+            self._report(event, snap, write=True)
 
 # Kinds whose constructor is pure bookkeeping - a pool object or an empty shell. None of
 # them can stall, so bounding them buys nothing and would only add a thread hop.

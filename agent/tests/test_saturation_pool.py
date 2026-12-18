@@ -51,7 +51,7 @@ def test_a_full_pool_says_so_once_on_entry_and_once_on_clear(caplog, tmp_path):
     fourth submit, and again on every start while the queue drains."""
     caplog.set_level(logging.WARNING, logger=backend_mod.__name__)
     gate = threading.Event()
-    pool = SaturationPool(2, state_path=str(tmp_path / "pool.json"))
+    pool = SaturationPool(2, state_path=str(tmp_path / "pool.json"), clear_hold_s=0)
     try:
         futs = [pool.submit(_named("first", gate)), pool.submit(_named("second", gate))]
         assert _until(lambda: pool.saturation_snapshot()["busy"] == 2)
@@ -83,7 +83,7 @@ def test_a_long_queue_draining_one_task_at_a_time_does_not_flap(caplog):
     caplog.set_level(logging.WARNING, logger=backend_mod.__name__)
     gates = {n: threading.Event() for n in "abcde"}
     seen: dict = {}
-    pool = SaturationPool(2, state_path="")
+    pool = SaturationPool(2, state_path="", clear_hold_s=0)
     try:
         futs = [pool.submit(_named(n, gates[n], seen)) for n in "ab"]
         assert _until(lambda: pool.saturation_snapshot()["busy"] == 2)
@@ -184,3 +184,106 @@ async def test_the_engine_a_campaign_builds_routes_every_node_adapter_through_th
     assert set(res.per_task) <= ran, (sorted(res.per_task), sorted(ran))
     for payload in res.per_task.values():
         assert payload.usage.phases.get("local_queued", -1) >= 0, payload.usage.phases
+
+
+# -- hysteresis on the episode (asteer Q3a) -------------------------------------------------
+
+def _threshold_dip(pool, gates, seen):
+    """Q3's shape on a pool of 2: two running and one queued, then one completes and its slot is
+    refilled from the queue (demand falls to exactly the width), then a new task arrives a moment
+    later (demand back above it). Returns the futures."""
+    futs = [pool.submit(_named(n, gates[n], seen)) for n in "ab"]
+    assert _until(lambda: pool.saturation_snapshot()["busy"] == 2)
+    futs.append(pool.submit(_named("c", gates["c"], seen)))
+    gates["a"].set()
+    assert _until(lambda: "c" in seen)
+    assert _until(lambda: not pool.saturation_snapshot()["saturated"]), "the dip never happened"
+    futs.append(pool.submit(_named("d", gates["d"], seen)))
+    return futs
+
+
+def test_without_a_hold_a_dip_at_the_threshold_flaps_as_q3_logged(caplog):
+    """The control: at `clear_hold_s=0` this shape logs a CLEAR and a second SATURATED for one
+    hand-off - which is what job `25249809` logged 38 times in 28 minutes. If this ever stops
+    flapping, the test below proves nothing."""
+    caplog.set_level(logging.WARNING, logger=backend_mod.__name__)
+    gates = {n: threading.Event() for n in "abcd"}
+    pool = SaturationPool(2, state_path="", clear_hold_s=0)
+    try:
+        futs = _threshold_dip(pool, gates, {})
+        assert len(_lines(caplog, "SATURATED")) == 2 and len(_lines(caplog, "CLEAR")) == 1
+        for g in gates.values():
+            g.set()
+        [f.result(5) for f in futs]
+    finally:
+        pool.shutdown(wait=True)
+
+
+def test_with_a_hold_the_same_dip_is_one_episode(caplog, tmp_path):
+    """Same shape, default-style hold: one SATURATED, no CLEAR, one episode. And the state file's
+    `saturated` is the instantaneous FACT - it reads false inside the dip - so a reader that wants
+    the level never gets a lagged one; only the episode is held."""
+    caplog.set_level(logging.WARNING, logger=backend_mod.__name__)
+    gates = {n: threading.Event() for n in "abcd"}
+    path = tmp_path / "pool.json"
+    pool = SaturationPool(2, state_path=str(path), clear_hold_s=30)
+    try:
+        futs = _threshold_dip(pool, gates, {})
+        assert len(_lines(caplog, "SATURATED")) == 1 and not _lines(caplog, "CLEAR"), \
+            [r.getMessage() for r in caplog.records]
+        assert pool.saturations == 1
+        snap = pool.saturation_snapshot()
+        assert snap["saturated"] and snap["episode_open"] and snap["clearing_since"] is None
+        for g in gates.values():
+            g.set()
+        [f.result(5) for f in futs]
+        state = json.loads(path.read_text())
+        assert state["saturated"] is False, "the fact must not lag behind a drained pool"
+        assert state["episode_open"] is True and state["clearing_since"] is not None
+    finally:
+        pool.shutdown(wait=True)
+    assert not _lines(caplog, "CLEAR"), "a hold not yet served must not close the episode"
+
+
+def test_a_real_lull_closes_the_episode_and_times_it_to_the_fall(caplog):
+    """Demand stays down past the hold: the next event closes the episode, and its duration runs
+    to when demand FELL, not to the event that confirmed it. A later saturation is a second
+    episode."""
+    caplog.set_level(logging.WARNING, logger=backend_mod.__name__)
+    gate = threading.Event()
+    hold = 0.2
+    pool = SaturationPool(1, state_path="", clear_hold_s=hold)
+    try:
+        futs = [pool.submit(_named(n, gate)) for n in ("p", "q")]
+        time.sleep(0.1)                               # the episode lasts ~0.1 s
+        gate.set()
+        [f.result(5) for f in futs]
+        time.sleep(hold + 0.3)                        # a lull longer than the hold
+        assert not _lines(caplog, "CLEAR"), "no event yet, so nothing can confirm the close"
+        pool.submit(_named("r", gate)).result(5)      # the confirming event
+        (clear,) = _lines(caplog, "CLEAR")
+        snap = pool.saturation_snapshot()
+        assert not snap["episode_open"] and snap["clearing_since"] is None
+        took = float(clear.split("saturated for ")[1].split("s")[0])
+        below = float(clear.split("threshold for ")[1].split("s")[0])
+        assert 0.05 <= took < 0.5, clear              # to the fall, not to the confirmation
+        assert below >= hold + 0.2, clear
+
+        gate.clear()
+        futs = [pool.submit(_named(n, gate)) for n in ("s", "t")]
+        assert pool.saturations == 2 and len(_lines(caplog, "SATURATED")) == 2
+        gate.set()
+        [f.result(5) for f in futs]
+    finally:
+        pool.shutdown(wait=True)
+
+
+def test_production_pool_holds_by_default():
+    """The pool `_routes` builds uses the module's hold, so a campaign gets the fix without
+    configuration."""
+    assert backend_mod.SATURATION_CLEAR_HOLD_S > 0
+    pool = SaturationPool(2, state_path="")
+    try:
+        assert pool.clear_hold_s == backend_mod.SATURATION_CLEAR_HOLD_S
+    finally:
+        pool.shutdown(wait=True)
