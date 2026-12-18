@@ -1661,6 +1661,12 @@ class CampaignExecutor:
                 # What those numbers mean, in the spec's own words. Absent keys are metrics
                 # whose unit nobody has declared - which is a gap, not a dimensionless value.
                 "metric_units": units,
+                # WHICH WEIGHTS produced them, keyed the same way (backlog 211). Written every
+                # line and beside the values for the same reason `metric_units` is: a corpus
+                # outlives the checkout, and a reader who has to go and find which version was
+                # promoted that week is a reader who will guess. Empty for tools that
+                # attribute nothing, which is most of them.
+                "provenance": task.provenance,
                 "qc": task.qc.verdict.value,
                 # `QCReport.failed()` returns provenance-shaped DICTS, not gate objects - its
                 # docstring says so, and the other caller (line ~506) records them whole. This

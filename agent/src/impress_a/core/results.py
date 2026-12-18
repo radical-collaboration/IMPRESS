@@ -53,6 +53,12 @@ class TaskOutcome(BaseModel):
     #: Wall clock, per phase, host and pid. See `tools/agent.TaskUsage`.
     usage: dict[str, Any] = Field(default_factory=dict)
     outputs: dict[str, ArtifactRef] = Field(default_factory=dict)
+    #: Which weights produced `metrics`, keyed the same way. See `tools/agent.TaskResult`.
+    #:
+    #: **This is the hop that reaches disk**: `tasks.jsonl` is written from a `TaskOutcome` and
+    #: not from a `TaskResult`, so a field that stopped at the latter would pass every
+    #: in-process test and leave the record exactly as empty as before.
+    provenance: dict[str, str] = Field(default_factory=dict)
 
 
 class RunOutcome(BaseModel):
