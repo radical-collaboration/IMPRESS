@@ -555,6 +555,12 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
               f"{system.getNumParticles()} particles, "
               f"platform {context.getPlatform().getName()}")
 
+    # PRODUCTION'S OWN CLOCK, separate from the leg's. Probe `25444989` reported "4.01 ns/day
+    # aggregate" for a cycle that actually ran at ~80 -- because `started` predates the 815 s
+    # of preparation, so the rate was understated twentyfold. A throughput number that silently
+    # includes setup is how a leg comes to be sized wrongly.
+    production_started = time.time()
+    prep_seconds = round(production_started - started, 3)
     rows_by_state: List[List[List[float]]] = [[] for _ in range(n_states)]
     seconds_by_state = [0.0] * n_states
     attempts: Dict[str, List[int]] = {}
@@ -595,7 +601,7 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
             visited[replica].add(state_index)
 
         if (cycle + 1) % report_every == 0 or cycle + 1 == n_cycles:
-            elapsed = time.time() - started
+            elapsed = time.time() - production_started
             done = (cycle + 1) * exchange_steps * n_states * timestep_fs * 1e-6
             taken = sum(c[1] for c in attempts.values())
             offered = sum(c[0] for c in attempts.values()) or 1
@@ -646,6 +652,8 @@ def sample(built: Any, inputs: Any, *, ns_per_window: float, temperature_k: floa
             "prep_equil_ps": PREP_EQUIL_PS,
             "prep_timestep_fs": PREP_TIMESTEP_FS,
             "prep_gap_kj": prep_gap,
+            "prep_seconds": prep_seconds,
+            "production_seconds": round(time.time() - production_started, 3),
             "softplus_overflow_kj": SOFTPLUS_OVERFLOW_KJ,
             "anneal_states": half,
             "exchange_acceptance": acceptance,

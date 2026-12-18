@@ -481,3 +481,19 @@ def test_the_perturbation_gap_is_reported_after_every_preparation_stage(tmp_path
     for stage in ("before annealing", "after annealing",
                   "after the intermediate equilibration", "at the production softcore"):
         assert stage in err, f"no gap reported {stage}"
+
+
+def test_the_production_rate_is_timed_from_production_not_from_the_leg(tmp_path, monkeypatch):
+    """Probe `25444989` reported 4.01 ns/day for a cycle that ran at about 80.
+
+    `started` predates the 815 s of preparation, so the throughput line was understated
+    twentyfold -- and a throughput number that silently includes setup is how the NEXT leg
+    comes to be sized wrongly. `prep_seconds` and `production_seconds` are now separate, and
+    the two must add up to the whole.
+    """
+    leg, _ = _prepared(tmp_path, monkeypatch)
+    prep = leg.provenance["prep_seconds"]
+    production = leg.provenance["production_seconds"]
+    assert prep > 0.0 and production > 0.0
+    assert prep + production == pytest.approx(leg.seconds, abs=1.0), \
+        "the two clocks must account for the whole leg between them"
