@@ -73,8 +73,11 @@ CHAIN = (
 #: Metrics only the scoring half can produce. Their presence is the difference between this
 #: chain and the two-stage one, and `dg_lcb` is the deepest metric in the chain — naming it in
 #: `objectives:` is what pulls every stage into the plan (item 42).
-SCORED = ("preorg_rmsd", "rotamer_entropy", "ligand_rmsf", "induced_fit_risk", "sigma_preorg",
-          "dg_corrected", "sigma_dg", "dg_lcb")
+#: `rotamer_entropy` was here until 2026-12-15 (asteer R2): Model B stopped predicting it, so
+#: no scoring stage reports it any more. `md_label` still MEASURES it -- see
+#: `test_labels_toolkit.py`, which is where that half of the contract is asserted.
+SCORED = ("preorg_rmsd", "ligand_rmsf", "induced_fit_risk", "induced_fit_risk_n",
+          "sigma_preorg", "dg_corrected", "sigma_dg", "dg_lcb")
 
 
 def _declared_metrics(tool_id: str) -> list[str]:

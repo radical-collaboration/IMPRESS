@@ -15,9 +15,12 @@ conservative estimate and item 14 ranks on it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import subprocess
 import sys
+
+from asteer.risk import z_key
 from pathlib import Path
 
 import pytest
@@ -42,8 +45,12 @@ REPO = Path(__file__).resolve().parents[1]
 DESIGN = REPO / "toolkits" / "asteer_design"
 MOCK = REPO / "toolkits" / "mock"
 
-B_VALUES = {"preorg_rmsd": 1.21, "rotamer_entropy": 2.33,
-            "ligand_rmsf": 0.84, "induced_fit_risk": 0.37}
+# What Model B's stream returns. **`rotamer_entropy` left on 2026-12-15** (asteer R2): the
+# property is still MEASURED by `md_label`, but B no longer predicts it, so it is no longer in
+# a score response. `induced_fit_risk_n` is the basis the risk was computed over, served
+# because the risk changed meaning when that basis went from three properties to two.
+B_VALUES = {"preorg_rmsd": 1.21, "ligand_rmsf": 0.84,
+            "induced_fit_risk": 0.37, "induced_fit_risk_n": 2.0}
 C_VALUES = {"dg_corrected": -9.4}
 
 STRUCTURE = "/designs/n0041/complex.cif"
@@ -61,6 +68,28 @@ def _run(agent, params: dict | None = None, structure: str | None = STRUCTURE,
                       node_id=node_id)
     resolved = agent.parameterize(req)
     return asyncio.run(agent.run(req, resolved))
+
+
+@contextlib.contextmanager
+def _bound_b(sigmas=None, version=3):
+    """**Model B is TWO models since R2b**, so scoring it needs both bound.
+
+    Each per-property stream serves its own property and that property's z-score, which is the
+    wire format the merge consumes: a client cannot standardise a prediction it did not fit.
+    `induced_fit_risk` is NOT served here -- `PreorgScoreAgent` computes it at the merge, which
+    is the whole of commit 2, and a fake that served it would hide the thing under test.
+    """
+    streams = {}
+    with contextlib.ExitStack() as stack:
+        for prop in sc.PreorgScoreAgent.PROPERTIES:
+            model_id = f"{sc.MODEL_B}.{prop}"
+            stream = FakeStream(
+                model_id, {prop: B_VALUES[prop], z_key(prop): 0.0},
+                {prop: sigmas[prop]} if sigmas and prop in sigmas else None,
+                version=version)
+            stack.enter_context(sc.bound_stream(model_id, stream))
+            streams[prop] = stream
+        yield streams
 
 
 def _preorg():
@@ -152,8 +181,8 @@ def test_no_default_score_path_exists_in_the_module():
 
 def test_a_score_round_trips_and_carries_its_model_version():
     agent = _preorg()
-    stream = FakeStream(sc.MODEL_B, B_VALUES, {"preorg_rmsd": 0.26}, version=3)
-    with sc.bound_stream(sc.MODEL_B, stream):
+    with _bound_b({"preorg_rmsd": 0.26}) as _streams:
+        stream = _streams["preorg_rmsd"]
         out = _run(agent)
     assert out["result"] == "preorg_score"
     assert out["metrics"]["preorg_rmsd"] == 1.21
@@ -161,21 +190,75 @@ def test_a_score_round_trips_and_carries_its_model_version():
     assert set(out["model_versions"]) == set(out["metrics"]), (
         "every reported metric needs an attribution, not just the headline one"
     )
-    assert set(out["model_versions"].values()) == {"pocket_preorg@v3"}
+    # **Two versions in one payload, which is the point of R2b commit 2.** Model B is one
+    # model per property now, each with its own promoted pointer, so a payload can carry
+    # `ligand_rmsf` from a promoted version beside `preorg_rmsd` from the flat prior -- and a
+    # consumer can only tell those apart if the attribution says so. It used to be one version
+    # repeated, which `_payload`'s docstring called "agreeing by construction".
+    assert out["model_versions"]["preorg_rmsd"] == "pocket_preorg.preorg_rmsd@v3"
+    assert out["model_versions"]["ligand_rmsf"] == "pocket_preorg.ligand_rmsf@v3"
+    assert out["model_versions"]["sigma_preorg"] == "pocket_preorg.preorg_rmsd@v3", (
+        "the FK potential's sigma belongs to the version that estimated it"
+    )
+    # The risk is nobody's single version: it names every one that fed it.
+    assert out["model_versions"]["induced_fit_risk"] == (
+        "pocket_preorg.preorg_rmsd@v3+pocket_preorg.ligand_rmsf@v3")
+    # Computed at the merge, from two priors-at-the-mean: z = 0 either side.
+    assert out["metrics"]["induced_fit_risk"] == pytest.approx(0.5)
+    assert out["metrics"]["induced_fit_risk_n"] == 2.0
+
+
+def test_a_promoted_ligand_rmsf_beside_a_prior_preorg_rmsd_sends_no_sigma_to_the_fk_potential():
+    """**H6, and it may retire the reason R3 was ordered first.**
+
+    Decision C of 2026-12-14 put the calibration fix before per-property gating because *"the
+    first promotion is also the first `sigma_preorg` to reach the FK steering potential."*
+    After R2b the first promotion is `ligand_rmsf` -- `preorg_rmsd` reads `logo_r2` -0.4339 and
+    is refused -- and `sigma_preorg` is read off **`preorg_rmsd` alone**. A prior reports no
+    sigma by construction, so there is nothing for the FK potential to receive.
+
+    Asserted rather than reasoned, because this project has four times written an inferred
+    mechanism down as fact. **If this test ever fails, C's ordering was right and this note is
+    the refutation**, not the other way round.
+    """
+    agent = _preorg()
+    with contextlib.ExitStack() as stack:
+        # `ligand_rmsf` promoted: a fitted version, with a sigma of its own.
+        stack.enter_context(sc.bound_stream(
+            f"{sc.MODEL_B}.ligand_rmsf",
+            FakeStream(f"{sc.MODEL_B}.ligand_rmsf",
+                       {"ligand_rmsf": 0.84, z_key("ligand_rmsf"): 0.4},
+                       {"ligand_rmsf": 0.07}, version=6)))
+        # `preorg_rmsd` still on the flat prior: values, and NO sigmas at all.
+        stack.enter_context(sc.bound_stream(
+            f"{sc.MODEL_B}.preorg_rmsd",
+            FakeStream(f"{sc.MODEL_B}.preorg_rmsd",
+                       {"preorg_rmsd": 1.401, z_key("preorg_rmsd"): 0.0}, None, version=0)))
+        out = _run(agent)
+
+    assert "sigma_preorg" not in out["metrics"], (
+        "a promoted ligand_rmsf put a sigma on the FK potential's input after all; decision "
+        "C's ordering was right and this is its vindication"
+    )
+    assert out["model_versions"]["preorg_rmsd"] == "pocket_preorg.preorg_rmsd@v0"
+    assert out["model_versions"]["ligand_rmsf"] == "pocket_preorg.ligand_rmsf@v6"
+    # The risk is still served, computed across a promoted version and a prior -- decision (i).
+    assert out["metrics"]["induced_fit_risk"] == pytest.approx(0.5498339973124778)
+    assert out["metrics"]["induced_fit_risk_n"] == 2.0
 
 
 def test_the_design_passes_through_unchanged():
     """A scoring stage annotates a design; it does not produce a new one."""
     agent = _preorg()
-    with sc.bound_stream(sc.MODEL_B, FakeStream(sc.MODEL_B, B_VALUES)):
+    with _bound_b():
         out = _run(agent)
     assert out["outputs"] == {"structure": STRUCTURE}
 
 
 def test_the_request_carries_the_node_and_the_campaign():
     agent = _preorg()
-    stream = FakeStream(sc.MODEL_B, B_VALUES)
-    with sc.bound_stream(sc.MODEL_B, stream):
+    with _bound_b() as _streams:
+        stream = _streams["preorg_rmsd"]
         _run(agent, {"design_campaign_id": "asd-smb-mock"}, node_id="n0041")
     assert len(stream.seen) == 1
     seen = stream.seen[0]
@@ -186,7 +269,7 @@ def test_the_request_carries_the_node_and_the_campaign():
 def test_an_empty_wired_structure_is_refused_rather_than_scored():
     """A wired port can still arrive empty, and scoring an empty path would report on it."""
     agent = _preorg()
-    with sc.bound_stream(sc.MODEL_B, FakeStream(sc.MODEL_B, B_VALUES)), \
+    with _bound_b(), \
             pytest.raises(ValueError, match="nothing to score"):
         _run(agent, structure=None)
 
@@ -256,7 +339,7 @@ def test_the_contract_refuses_an_unversioned_response():
 def test_surrogate_version_present_passes_on_what_the_client_emits():
     """EI.7's gate over this episode's real payload, which is the only honest way to pair them."""
     agent = _preorg()
-    with sc.bound_stream(sc.MODEL_B, FakeStream(sc.MODEL_B, B_VALUES)):
+    with _bound_b():
         out = _run(agent)
     result = impress_gates.get("surrogate_version_present")(
         out, {"metrics": sorted(out["metrics"])})
@@ -266,7 +349,7 @@ def test_surrogate_version_present_passes_on_what_the_client_emits():
 def test_surrogate_version_present_fails_when_the_attribution_is_stripped():
     """What makes the test above mean something."""
     agent = _preorg()
-    with sc.bound_stream(sc.MODEL_B, FakeStream(sc.MODEL_B, B_VALUES)):
+    with _bound_b():
         out = _run(agent)
     out["model_versions"] = {}
     result = impress_gates.get("surrogate_version_present")(
@@ -327,7 +410,7 @@ def test_each_twin_populates_every_gated_metric_and_attributes_them(cls, tool):
 def test_the_twins_and_the_real_clients_report_the_same_payload_shape():
     """They share `_payload`, and this is what says so rather than the docstring."""
     real = _preorg()
-    with sc.bound_stream(sc.MODEL_B, FakeStream(sc.MODEL_B, B_VALUES, {"preorg_rmsd": 0.26})):
+    with _bound_b({"preorg_rmsd": 0.26}):
         real_out = _run(real)
     twin_out = _run(mock_asd.MockPreorgScoreAgent(spec=_spec(MOCK, "mock_preorg_score")))
     assert set(real_out) == set(twin_out)
@@ -516,7 +599,7 @@ def test_the_wired_chain_fills_every_column_model_c_names():
     features = _features_of(_affdelta(), {
         # The typed edge: `affdelta_score` consumes preorg_score's `structure`.
         "structure": _upstream("mock_preorg_score",
-                               {"preorg_rmsd": 1.21, "rotamer_entropy": 2.33}),
+                               {"preorg_rmsd": 1.21, "ligand_rmsf": 0.84}),
         # The six ordering-only edges `asd-smb-mock.yaml` declares.
         "dep0": _upstream("mock_rfd3_steered_design", {"ss_fraction": 0.63, "num_models": 1.0}),
         "dep1": _upstream("mock_mpnn_design",

@@ -1701,12 +1701,37 @@ def _payload(tool_id: str, response: SurrogateResponse, metrics: Mapping[str, fl
     by construction -- the gate is checking the payload, not the stream.
     """
     version = f"{response.model_id}@v{response.version}"
+    return _payload_of(tool_id, {name: version for name in metrics}, metrics, passthrough)
+
+
+def _payload_of(tool_id: str, versions: Mapping[str, str], metrics: Mapping[str, float],
+                passthrough: Any) -> dict[str, Any]:
+    """The same payload, built from attribution that may name MORE THAN ONE version.
+
+    **R2b commit 2 broke `_payload`'s "they agree by construction" on purpose.** Model B is now
+    one model per property, each with its own promoted pointer, and the user's decision (i) of
+    2026-12-15 is that `induced_fit_risk` is computed from whatever is live -- so one payload
+    can carry `ligand_rmsf` from a promoted version and `preorg_rmsd` from the flat prior. The
+    gate `surrogate_version_present` asks, per scored metric, whether anyone can say which
+    weights produced it, and with two models that question has two answers.
+
+    **This is why `induced_fit_risk_n` is not enough.** A count says what the risk was computed
+    over; it cannot say which versions produced the two inputs. The answer is in the payload's
+    own vocabulary rather than in a second provenance field.
+    """
+    unattributed = [name for name in metrics if name not in versions]
+    if unattributed:
+        raise ValueError(
+            f"{tool_id}: no version for {sorted(unattributed)}. `surrogate_version_present` "
+            "asks that per metric, and a metric nobody can attribute is worse than a missing "
+            "one -- it reads as scored"
+        )
     return {
         "result": tool_id,
         "count": 1,
         "outputs": {"structure": passthrough},
         "metrics": dict(metrics),
-        "model_versions": {name: version for name in metrics},
+        "model_versions": {name: versions[name] for name in metrics},
     }
 
 
@@ -1772,12 +1797,85 @@ class PreorgScoreAgent(_ScoreAgent):
         return {"structure": str(structure),
                 "pocket_selection": params.get("pocket_selection", "")}
 
+    #: The properties Model B serves, each its own model since R2b. **Order is the report
+    #: order**, and the ids are `MODEL_B.<property>` by decision E of 2026-12-14.
+    PROPERTIES: tuple[str, ...] = ("preorg_rmsd", "ligand_rmsf")
+
     def _metrics(self, response: SurrogateResponse,
                  params: dict[str, Any]) -> dict[str, float]:
         out = {k: float(v) for k, v in response.values.items()}
         if (sigma := response.sigmas.get("preorg_rmsd")) is not None:
             out["sigma_preorg"] = float(sigma)
         return out
+
+    async def run(self, req: TaskRequest, params: dict[str, Any]) -> dict[str, Any]:
+        """**The merge point** (R2b commit 2), and the only place both properties are live.
+
+        Each property is its own model with its own promoted pointer, so this asks each in
+        turn and merges. `induced_fit_risk` is computed HERE because no per-property version
+        holds both quantities -- it is a sigmoid over all of them, and after the split each
+        version holds one. The combination itself is `asteer.risk.combine_risk`, shared with
+        the trainer rather than written a second time: R2 spent an afternoon on the same
+        literal copied into four places.
+
+        **A version per metric, not one version repeated.** One payload can carry a promoted
+        `ligand_rmsf` beside a prior `preorg_rmsd`, which is the user's decision (i), and a
+        consumer can only tell those apart if the payload says so.
+        """
+        from asteer.risk import (
+            DERIVED_PROPERTY, RISK_BASIS_METRIC, RISK_KEY_PREFIX, combine_risk)
+
+        structure = input_path(req, "structure")
+        if not structure:
+            raise ValueError(
+                f"{self.spec.id}: the `structure` input is wired but empty, so there is "
+                "nothing to score. The upstream stage produced an artifact ref carrying "
+                "neither a path nor a value."
+            )
+        features = self._features(structure, params, req)
+        campaign = params.get("design_campaign_id") or None
+
+        metrics: dict[str, float] = {}
+        versions: dict[str, str] = {}
+        z: dict[str, float] = {}
+        z_sigma: dict[str, float] = {}
+        for prop in self.PROPERTIES:
+            model_id = f"{self.model_id}.{prop}"
+            response = await _ask(model_id, features, req, campaign)
+            tag = f"{response.model_id}@v{response.version}"
+            for key, value in response.values.items():
+                if key.startswith(RISK_KEY_PREFIX):
+                    z[key[len(RISK_KEY_PREFIX):]] = float(value)
+                    if (s := response.sigmas.get(key)) is not None:
+                        z_sigma[key[len(RISK_KEY_PREFIX):]] = float(s)
+                    continue
+                metrics[key] = float(value)
+                versions[key] = tag
+            if prop == "preorg_rmsd" and (s := response.sigmas.get(prop)) is not None:
+                # The FK steering potential's one input from Model B.
+                metrics["sigma_preorg"] = float(s)
+                versions["sigma_preorg"] = tag
+
+        # **No sigma unless EVERY contributor had one.** A prior reports none by construction,
+        # so a risk that any prior took part in carries none either -- which is what it has
+        # always done, rather than a propagated number resting on a value nobody estimated.
+        value, _sigma = combine_risk(z, z_sigma) if len(z_sigma) == len(z) else (
+            combine_risk(z, dict.fromkeys(z, 0.0))[0], None)
+        metrics[DERIVED_PROPERTY] = value
+        metrics[RISK_BASIS_METRIC] = float(len(z))
+        for name in (DERIVED_PROPERTY, RISK_BASIS_METRIC):
+            # The risk belongs to every version that produced an input to it, named in the
+            # order they were asked, because no single version produced it.
+            versions[name] = "+".join(
+                versions[p] for p in self.PROPERTIES if p in versions) or "unattributed"
+        # **The risk's own sigma is NOT reported, and that is parity rather than an omission.**
+        # Before the split it was computed in the stream, carried in `SurrogateResponse.sigmas`
+        # and dropped here: `_metrics` reported values plus `sigma_preorg` and nothing else.
+        # Adding it now would be new surface in an episode that is moving where a number is
+        # computed, not what is served. `_sigma` is kept named so the merge still proves it can
+        # propagate one.
+
+        return _payload_of(self.spec.id, versions, metrics, structure)
 
 
 def _chain_metrics(req: TaskRequest) -> dict[str, dict[str, float]]:
