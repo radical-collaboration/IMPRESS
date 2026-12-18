@@ -549,3 +549,68 @@ def test_model_b_s_metrics_reach_the_payload_and_no_column_reads_them():
     from asteer.features_impl.chain_metrics import SOURCES
 
     assert not any(tool.endswith("preorg_score") for tool, _ in SOURCES.values())
+
+
+# -- the async path (episode 2026-12-11-async-surrogate-score) -----------------------------------
+
+
+class _AsyncOnlyStream(FakeStream):
+    """Answers only through `score_async`; its sync `score` refuses, so a pass proves which
+    path `_ask` took."""
+
+    def score(self, request: SurrogateRequest) -> SurrogateResponse:
+        raise AssertionError("_ask called the synchronous score although score_async exists")
+
+    async def score_async(self, request: SurrogateRequest) -> SurrogateResponse:
+        await asyncio.sleep(0)
+        return FakeStream.score(self, request)
+
+
+def test_ask_awaits_score_async_when_the_stream_has_one():
+    stream = _AsyncOnlyStream(sc.MODEL_B, {"preorg_rmsd": 1.0})
+    with sc.bound_stream(sc.MODEL_B, stream):
+        response = asyncio.run(sc._ask(sc.MODEL_B, {"structure": "x"}, None, "camp"))
+    assert response.attribution == (sc.MODEL_B, 3) and len(stream.seen) == 1
+
+
+def test_a_sync_only_stream_is_scored_off_the_adapters_loop():
+    """The fallback runs `score` on a worker thread, so the adapter's loop keeps running while
+    it waits -- a `ticker` on the same loop advances during a slow synchronous score."""
+    import threading
+    import time
+
+    class _Slow(FakeStream):
+        def score(self, request):
+            self.thread = threading.current_thread()
+            time.sleep(0.15)
+            return super().score(request)
+
+    stream = _Slow(sc.MODEL_B, {"preorg_rmsd": 1.0})
+    ticks: list[float] = []
+
+    async def ticker():
+        for _ in range(5):
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    async def main():
+        loop_thread = threading.current_thread()
+        with sc.bound_stream(sc.MODEL_B, stream):
+            response, _ = await asyncio.gather(
+                sc._ask(sc.MODEL_B, {"structure": "x"}, None, None), ticker())
+        return loop_thread, response
+
+    loop_thread, response = asyncio.run(main())
+    assert stream.thread is not loop_thread, "the synchronous score ran on the loop's thread"
+    assert len(ticks) == 5 and ticks[-1] - ticks[0] < 0.15, "the loop was blocked by score"
+    assert response.attribution == (sc.MODEL_B, 3)
+
+
+def test_an_async_stream_that_raises_is_still_an_outage():
+    class _AsyncDown(FakeStream):
+        async def score_async(self, request):
+            raise TimeoutError("the stream did not answer")
+
+    with sc.bound_stream(sc.MODEL_B, _AsyncDown(sc.MODEL_B, {})):
+        with pytest.raises(sc.StreamUnavailable, match="TimeoutError: the stream did not answer"):
+            asyncio.run(sc._ask(sc.MODEL_B, {"structure": "x"}, None, None))
