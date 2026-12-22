@@ -821,20 +821,5 @@ async def test_a_task_with_only_an_ordering_edge_still_gets_its_artifact_wired(r
     assert design.id in fold.deps
 
 
-async def test_the_asd_campaign_declares_the_six_edges_model_c_reads(reg):
-    """The declaration itself, read from the campaign file rather than restated here.
-
-    `mock_preorg_score` is deliberately absent: a Model C corpus row built from Model B's
-    output would depend on which B version was promoted when the row was written.
-    """
-    from pathlib import Path
-
-    from impress_a.cli import load_spec
-
-    spec = load_spec(str(Path(__file__).resolve().parents[1] / "campaigns"
-                        / "asd-smb-mock.yaml"))
-    after = spec.after["mock_affdelta_score"]
-    assert set(after) == {"mock_rfd3_steered_design", "mock_mpnn_design", "mock_packmin",
-                          "mock_fastrelax", "mock_filter_shape", "mock_boltz_predict"}
-    assert "mock_preorg_score" not in after
-    assert all(tool in spec.stages for tool in after)
+# `test_the_asd_campaign_declares_the_six_edges_model_c_reads` moved to
+# `asteer/tests/app/test_asd_campaign_specs.py` on 2026-12-22 (C3): it reads asd-smb-mock.yaml.

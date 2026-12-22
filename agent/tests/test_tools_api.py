@@ -23,6 +23,12 @@ API = importlib.import_module("impress_a.tools.api")
 EXPECTED = {
     "DEFAULT_REPLICATES",
     "LABEL_FILENAME",
+    # The three C3 brought BACK into this package from the ASD adapter, and therefore has to
+    # lend out again: `rfd3_invoke` calls them itself, so an out-of-tree adapter that did not
+    # get them from here would run a second copy of the rule.
+    "NoCandidateModels",
+    "backbone_metrics",
+    "candidate_models",
     "TaskAgent",
     "TaskRequest",
     "cif_gz_to_pdb",

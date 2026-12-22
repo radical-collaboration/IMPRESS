@@ -83,7 +83,10 @@ def test_all_three_are_registered_and_none_collides_with_one_that_was_here_first
     now sit beside are in the same file. A built-in `metrics_reported` quietly becoming ours
     is the kind of thing found by a confused bug report months later.
     """
-    assert len(ASD_GATE_IDS) == 6
+    # ~~6~~ **3, since C3 (2026-12-22)**: `surrogate_version_present`,
+    # `calibration_in_range` and `conditioning_applied` left with the adapters that were
+    # their only callers. The three below ask general questions about a structure.
+    assert len(ASD_GATE_IDS) == 3
     older = {"output_present", "count_matches_request", "metrics_reported",
              "metric_in_range", "has_secondary_structure"}
     assert not set(ASD_GATE_IDS) & older, "a gate id collides with one that was here first"
@@ -197,7 +200,7 @@ def test_a_shipped_spec_declares_only_gates_the_registry_can_resolve():
     import yaml
 
     known = set(impress_gates.known())
-    assert set(ASD_GATE_IDS) <= known, "the six are no longer built in; H6 has been undone"
+    assert set(ASD_GATE_IDS) <= known, "the three are no longer built in; H6 has been undone"
     for spec_path in sorted((REPO / "toolkits").glob("*/tools/*/spec.yaml")):
         declared = {g["id"] for g in yaml.safe_load(spec_path.read_text())["qc_gates"]}
         assert declared <= known, (

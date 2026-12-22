@@ -594,34 +594,10 @@ def test_a_relative_dir_param_resolves_the_same_way_a_path_one_does(tmp_path, mo
     assert params["md_label"]["n"] == 3
     assert params["other"]["out_dir"] == "/abs/out", "an absolute dir is left alone"
 
+# `test_every_declared_artifact_of_a_launched_campaign_exists` moved to
+# `asteer/tests/app/test_asd_campaign_specs.py` on 2026-12-22 (C3): the four campaigns it
+# parametrised over are ASD's and moved with the toolkits they name.
 
-#: The four campaigns the Delta launchers name -- `delta_sbatch.sh:8`-`:9` and
-#: `probes/e6_shakedown.sh:84`-`:85` in the `asteer` checkout. The mock twins are excluded on
-#: purpose: their `_asd/runs/example-design` is created BY a run, so its absence says nothing.
-_LAUNCHED_CAMPAIGNS = ("asd-smb-delta.yaml", "asd-smb-delta-shakedown.yaml",
-                       "asd-labels-md.yaml", "asd-labels-md-shakedown.yaml")
-
-
-@pytest.mark.parametrize("name", _LAUNCHED_CAMPAIGNS)
-def test_every_declared_artifact_of_a_launched_campaign_exists(name, monkeypatch):
-    """The other half of 165, and the half no unit test had: a spec that LOADS can still
-    name an artifact that is not there. Run from `/`, because the campaign's CWD is not this
-    checkout and a test run from the checkout root would pass on the broken string."""
-    from impress_a.cli import load_spec
-
-    spec_file = pathlib.Path("campaigns", name).resolve()
-    monkeypatch.chdir("/")
-    for tool, p in (load_spec(spec_file).params or {}).items():
-        if not isinstance(p, dict):
-            continue
-        for k, v in p.items():
-            if isinstance(v, str) and v and k.endswith(("_path", "_dir")):
-                assert pathlib.Path(v).exists(), f"{name}: {tool}.{k} -> {v}"
-
-
-# ---------------------------------------------------------------------------
-# Asserted trust (phase 3 of plans/control-plane-refactor.md).
-# ---------------------------------------------------------------------------
 
 def test_asserted_trust_skips_the_cap_and_the_forced_dry_run(tmp_path):
     """A pre-loaded Toolkit of proven Tasks should not re-earn trust at runtime.
