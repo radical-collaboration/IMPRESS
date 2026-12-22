@@ -282,8 +282,22 @@ def test_an_acceptance_threshold_needs_a_presence_check(reg):
         ToolSpec(**spec)
 
 
+#: The toolkits THIS repository ships, by directory name. The sweep below is restricted to
+#: them, and that restriction arrived on 2026-12-22 (asteer C3a's read-out, job 25601775).
+#:
+#: **Until then the sweep took whatever the registry had found, so this test's result
+#: depended on whether `$IMPRESS_A_TOOLKITS` happened to point at another checkout.** With
+#: the ASD application's toolkits on the hook it passed; with the hook unset -- which is this
+#: package answering for itself -- it failed, naming four rows whose tools had left. A test of
+#: this package that silently requires another one installed is not a test of this package,
+#: and it was the ONLY one of ~950 that C3a's hooks-unset leg found.
+#:
+#: `mock` is excluded for a different and older reason, in the docstring below.
+OWN_TOOLKITS = frozenset({"boltz", "ligandmpnn", "rfd3", "rosetta"})
+
+
 def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance(reg):
-    """What the name says: the REAL toolkits, which is why the mock ones are filtered out.
+    """What the name says: the REAL toolkits of THIS package.
 
     `toolkits/mock/tools/mock_{rfd3_design,mpnn_design,...}` deliberately carry the same
     acceptance gates with the same thresholds - that is the whole point of the laptop
@@ -291,9 +305,13 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
     mirrors. Letting them into this set would mean adding six copies of every row below,
     and the list would then stop reading as "the quality thresholds the campaign is judged
     on".
+
+    An out-of-tree toolkit is excluded for a different reason: its thresholds are its own
+    repository's to assert, and `asteer tests/app/test_asd_gates.py` asserts the four rows
+    that used to be here.
     """
     acceptance = {(t, g.params["metric"]) for t in reg.specs
-                  if reg.get(t).toolkit != "mock"
+                  if reg.get(t).toolkit in OWN_TOOLKITS
                   for g in reg.get(t).qc_gates if g.role == "acceptance"}
     assert acceptance == {("ligandmpnn_design", "overall_confidence"),
                           ("ligandmpnn_design", "ligand_confidence"),
@@ -306,25 +324,14 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
                           # them and is now this project's own at 168.0 (backlog 160,
                           # 2026-12-06); this set asserts WHICH gates exist, so the number
                           # lives in `test_real_toolkits.py` and only the sentence moves here.
-                          # The ASD design chain, which arrived in this checkout on 2026-11-21.
-                          # `n_engaged_atoms` is Model A's anchor set being too small to steer
-                          # with; `ss_fraction` is `rfd3_design`'s own floor at its own number,
-                          # because M2 reads steered against unsteered and two arms with
-                          # different acceptance bars are two populations; `n_resamples` is the
-                          # INERTNESS check - every parent surviving once at every resampling
-                          # event is a pass where steering did nothing, which is a result about
-                          # the configuration rather than a broken tool (decision 0013).
-                          ("liganchor_propose", "n_engaged_atoms"),
-                          ("rfd3_steered_design", "ss_fraction"),
-                          ("rfd3_steered_design", "n_resamples"),
-                          # E3's single-pass generator, at `rfd3_design`'s OWN number and for
-                          # the reason just given about two arms: `asd-smb-delta.yaml` and
-                          # `delta-small-molecule.yaml` are meant to be read against each
-                          # other, and an arm with a different acceptance bar is a different
-                          # population (EI.31). Its `conditioning_applied` gate is deliberately
-                          # NOT here: a lost instruction is a broken wiring, so it is integrity
-                          # and the pattern's trust takes the hit (decision 0013).
-                          ("rfd3_anchored_design", "ss_fraction"),
+                          #
+                          # FOUR ASD ROWS WERE HERE from 2026-11-21 to 2026-12-22 --
+                          # `liganchor_propose.n_engaged_atoms`, `rfd3_steered_design`'s
+                          # `ss_fraction` and `n_resamples`, and
+                          # `rfd3_anchored_design.ss_fraction`. Those tools are
+                          # `asteer.app`'s now (C3), they reach this registry only through
+                          # `$IMPRESS_A_TOOLKITS`, and their thresholds are asserted in that
+                          # repository. The reasons they carried are kept with them.
                           ("fastrelax", "total_score"),
                           ("fastrelax", "fa_rep"),
                           ("fastrelax", "interaction_energy"),
