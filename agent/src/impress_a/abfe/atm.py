@@ -7,7 +7,8 @@ installed and nothing external is wrapped. What is genuinely missing is **sampli
 lambda windows and a free-energy estimator over them** -- which this module deliberately does
 not provide, and which `ABFELabelAgent.run` names when it refuses.
 
-**Why this builds and stops.** `asteer_labels_agents`' own docstring states the rule: a label's
+**Why this builds and stops.** `asteer.app.tools.labels`' own docstring states the rule (that module was
+`impress_a.tools.asteer_labels_agents` until C3, 2026-12-22): a label's
 output *supersedes a prediction and is never recomputed*, so an invented ``dg_abfe`` writes
 itself into the design tree as measured truth, trains Model C against itself, and leaves no
 ``__superseded`` trail. A half-built ATM system that reported a number would be precisely that

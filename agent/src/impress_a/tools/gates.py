@@ -223,30 +223,38 @@ def _has_ss(out: dict, p: dict) -> GateResult:
 # As built-ins there is nothing to forget.
 #
 # **None of them imports `asteer`**, which is why they could come in here rather than into an
-# adapter module. Each reads the task's reported output dict and nothing else. The one piece
-# that does need `asteer` -- `check_from_pipeline`, which walks a built pipeline input to
-# PRODUCE the two counts `conditioning_applied` reads -- stayed behind in
-# `asteer.conditioning`, beside the arithmetic it wraps and where the tool adapters' own
-# docstrings already name it. A gate that reads two numbers and a helper that computes them
-# are different jobs on different sides of the task boundary.
+# adapter module. Each reads the task's reported output dict and nothing else.
 #
-# **Five of the six are integrity and one is acceptance, and that is decision 0013 rather
-# than caution.** Only integrity failures demote a pattern in the trust ledger. Each of the
-# five catches *the tool or the pipeline broke*; `calibration_in_range` is the acceptance one,
-# because a sigma outside its range is a model that needs retraining rather than a run that
-# went wrong. Roles are declared per `qc_gates` entry in a spec, not here -- `evaluate` stamps
+# ~~The one piece that does need `asteer` -- `check_from_pipeline`, which walks a built
+# pipeline input to PRODUCE the two counts `conditioning_applied` reads -- stayed behind in
+# `asteer.conditioning`.~~ **The gate that read those counts has now followed it**, on
+# 2026-12-22: `conditioning_applied` is `asteer.app.tools.gates`. Not importing `asteer` was
+# the reason these could live here, and it turned out not to be a reason they SHOULD -- a gate
+# that reads a count no tool of this package produces is still that tool's gate.
+#
+# ~~**Five of the six are integrity and one is acceptance**~~ -- **all three that remain are
+# integrity**, since 2026-12-22. `calibration_in_range` was the one acceptance gate here, and
+# it left: a sigma outside its range is a model that needs retraining rather than a run that
+# went wrong, which is a judgement about ASD's surrogates and belongs with them. Decision 0013
+# is unchanged; only integrity failures demote a pattern in the trust ledger, and each of the
+# three below catches *the tool or the pipeline broke*. Roles are declared per `qc_gates` entry in a spec, not here -- `evaluate` stamps
 # `role` from the spec -- so a gate's default matters only when a spec omits it.
 # ---------------------------------------------------------------------------
 
 #: The six item 15 added, which arrived here on 2026-11-21 from `asteer.impress.gates`.
 #: Exported so a test can assert the set rather than discovering it.
+#: ~~Six.~~ **Three, since 2026-12-22.** `surrogate_version_present`, `calibration_in_range`
+#: and `conditioning_applied` left with the adapters that are their only callers and are now
+#: `asteer.app.tools.gates`, registered through `$IMPRESS_A_GATE_MODULES` like any other
+#: out-of-tree gate. The three below stay because they ask general questions about a structure
+#: -- is the ligand in the complex, is the chain broken, is the contig the length that was
+#: asked for -- which any protein-design toolkit could ask. The three that went read ASD's own
+#: artifacts: a surrogate registry's version strings, a Gaussian process's sigma, and a count
+#: of conditioning atoms.
 ASD_GATE_IDS = (
     "ligand_present_in_complex",
     "chain_break",
     "contig_length",
-    "surrogate_version_present",
-    "calibration_in_range",
-    "conditioning_applied",
 )
 
 
@@ -327,97 +335,3 @@ def _contig_length(out: dict, p: dict) -> GateResult:
     ok = abs(float(actual) - float(requested)) <= tolerance
     return _result("contig_length", ok, observed=actual, threshold=f"{requested} ± {tolerance}",
                    detail=f"designed {actual} residues, campaign asked for {requested}")
-
-
-@gate("surrogate_version_present")
-def _surrogate_version_present(out: dict, p: dict) -> GateResult:
-    """Every surrogate score carries its model id and version. (integrity, CON-5)
-
-    **Integrity-role deliberately**, and the reasoning is the sharpest in this file: per decision
-    0013 only integrity failures demote a pattern, so an unattributed score cannot quietly
-    accumulate trust. A score with no model version is not a weak result — it is a result nobody
-    can attribute, and attribution is this project's central claim. Treating it as acceptance
-    would let a chain build trust on numbers whose provenance is gone.
-
-    The stream is where CON-5 is *sourced* (every `SurrogateResponse` carries `(model_id,
-    version)` by construction); this gate only enforces what the stream already states, which is
-    why it checks the reported payload rather than reaching for a registry.
-    """
-    keys = list(p.get("metrics", []))
-    metrics = out.get("metrics") or {}
-    versions = out.get("model_versions") or {}
-    scored = [k for k in keys if k in metrics]
-    unattributed = [k for k in scored if not str(versions.get(k) or "").strip()]
-    return _result(
-        "surrogate_version_present", not unattributed,
-        observed=sorted(set(scored) - set(unattributed)), threshold=keys,
-        detail=(f"no (model_id, version) for {unattributed}: an unattributed score must not "
-                "accumulate trust, which is why this is integrity-role"),
-    )
-
-
-@gate("calibration_in_range")
-def _calibration_in_range(out: dict, p: dict) -> GateResult:
-    """Model C's σ is neither collapsed nor unbounded. (acceptance)
-
-    **The one acceptance gate here**, and the role is the whole point: a σ outside its range
-    means the model needs recalibrating, not that the run broke. Collapsed σ is the dangerous
-    direction — item 14 ranks on the lower confidence bound of C's ΔG, so a σ of ~0 turns an
-    LCB into a posterior mean and the ranking silently stops accounting for uncertainty. With
-    10–20 ATM labels *recalibrating* a GP rather than fitting it, an over-confident model is
-    more damaging than an uncertain one.
-    """
-    key = p.get("metric", "sigma_dg")
-    low = float(p.get("min", 0.1))
-    high = float(p.get("max", 5.0))
-    metrics = out.get("metrics") or {}
-    sigma = metrics.get(key)
-    if not isinstance(sigma, (int, float)) or not math.isfinite(sigma):
-        return _result("calibration_in_range", False, observed=sigma,
-                       threshold=f"{low} <= {key} <= {high}",
-                       detail=f"{key} was not reported, so calibration is unknown")
-    ok = low <= float(sigma) <= high
-    return _result(
-        "calibration_in_range", ok, observed=sigma, threshold=f"{low} <= {key} <= {high}",
-        detail=(f"{key}={sigma} is {'collapsed' if sigma < low else 'unbounded'}: "
-                "a collapsed sigma turns item 14's lower confidence bound into a mean"),
-    )
-
-
-@gate("conditioning_applied")
-def _conditioning_applied(out: dict, p: dict) -> GateResult:
-    """A design that requested conditioning was conditioned on something. (integrity, item 29)
-
-    M0 measured the failure this exists for (job `24155612`): RFD3 resolves a ligand
-    `select_hotspots`, `build()` drops the annotation, `constants.py:19` supplies zeros, and
-    **the design completes and reports success** conditioned on nothing. Item 26 answers that
-    instance in the `rfd3` wrapper; this gate answers the class, for any tool and any channel.
-
-    It reads two reported counts rather than re-deriving them, because the derivation needs the
-    pipeline input and that lives inside the task. `asteer.conditioning` is the shared
-    implementation the tool uses to produce them — one measurement, not two — and its rule is
-    the narrow one: only a per-entry numeric array counts, never the request echoed back.
-    """
-    metrics = out.get("metrics") or {}
-    requested = metrics.get(p.get("requested_key", "conditioning_requested"))
-    applied = metrics.get(p.get("applied_key", "conditioning_applied"))
-
-    if not isinstance(requested, (int, float)):
-        # A tool that declares this gate and reports no counts has not been wired to
-        # `asteer.conditioning`. Failing closed: the alternative reads as "nothing was asked
-        # for", which is precisely the silent success the gate exists to catch.
-        return _result("conditioning_applied", False, observed=requested,
-                       detail="conditioning_requested was not reported: a tool declaring this "
-                              "gate must emit the counts asteer.conditioning produces")
-    if requested <= 0:
-        # Nothing was asked for, so nothing was dropped. This is the unsteered control arm, and
-        # it must pass -- a control that failed QC would make the comparison unreadable.
-        return _result("conditioning_applied", True, observed=0,
-                       threshold="no conditioning requested")
-    ok = isinstance(applied, (int, float)) and applied > 0
-    return _result(
-        "conditioning_applied", ok, observed=applied, threshold=f"> 0 of {requested} requested",
-        detail=(f"{requested} conditioning entries were requested and {applied!r} reached the "
-                "model: the run completed conditioned on nothing, which it will report as "
-                "success (backlog item 26)"),
-    )

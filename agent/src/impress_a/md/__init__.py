@@ -2,7 +2,7 @@
 
 **This package is impress-a's and not asteer's**, which the re-homing determination settles:
 low-level protein workflows live with impress-a, and `md_label`'s `entry` already names
-`impress_a.tools.asteer_labels_agents.MDLabelAgent`. It is also what keeps CON-4 intact --
+`asteer.app.tools.labels.MDLabelAgent` (which left this package in C3, 2026-12-22). It is also what keeps CON-4 intact --
 OpenMM, MDTraj and the force fields never enter a repo that Dragon tasks import.
 
 Nothing heavy is imported here. Each module imports its own stack inside the functions that

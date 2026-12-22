@@ -72,55 +72,11 @@ catch a dispatcher that keyed inputs positionally - a node with two typed inputs
 composition and mis-wires at runtime, silently, because a positional scan returns whichever
 dependency comes first. Use it whenever a test needs a real branch rather than a chain.
 
-The ASD design chain, stage for stage as the real one will be, in its two generator variants:
-
-    mock_liganchor_propose -> mock_rfd3_anchored_design -> mock_preorg_score ->
-    mock_affdelta_score
-
-    mock_liganchor_propose -> mock_rfd3_steered_design  -> mock_preorg_score ->
-    mock_affdelta_score
-
-**The two differ in that one stage and nothing else**, which is what makes them an arm pair
-(EI.31). `mock_rfd3_anchored_design` is the single pass: it renders the spec through the real
-renderer and draws a backbone, reporting the seven provenance counts and no FK metric, because
-one pass has no population to resample. `mock_rfd3_steered_design` wraps that same rendering in
-the real Tier-1 loop.
-
-`mock_liganchor_propose` is Model A: a ligand graph becomes the sampler's anchoring
-instruction. The `AnchorSpec` it emits declares the **classifier-free-guidance** channel
-(`active_donor`, `active_acceptor`, `ref_atomwise_rasa`) plus `unindex`-style motif placement.
-What `rfd3_steered_design` then *renders* is the burial pair `select_buried` / `select_exposed`,
-with the CFG trio opt-in and off by default -- a correction made on evidence in the real
-renderer, whose own header carries the argument. Neither path emits `select_hotspots`: M0
-measured that RFD3 resolves a ligand `select_hotspots` and then drops the annotation in
-`build()`, so the model is conditioned on zeros while the run reports success (backlog items
-26, 29).
-
-`mock_rfd3_steered_design` runs the FK Tier-1 loop over seeded draws -- K particles, score,
-resample, re-noise -- so the resampling arithmetic and the `n_resamples` metric are exercised
-without a sampler. `mock_preorg_score` and `mock_affdelta_score` stand in for the two ROME
-stream clients, and emit the model id and version the `surrogate_version_present` gate reads.
-
-The ASD label chain, which is a second campaign rather than stages of the design chain,
-because a measured value may not arrive from a task (CON-14):
-
-    mock_md_label -> mock_abfe_label
-
-**The two label twins check their root input, which is the one way a twin can be worse than
-nothing.** `mock_md_label` refuses an empty `design_dir` exactly as the real adapter does,
-because `compose/validate.py:79`-`:81` is a literal `pass` for an unsatisfied root input. A twin
-that accepted it would make the mock chain pass where the real chain refuses - certifying a
-campaign that cannot run, which is worse than having no twin at all.
-
-**`mock_md_label` carries a surrogate dial and `mock_abfe_label` does not**, and the asymmetry
-is deliberate. `instability` has no MD counterpart and exists so a reader can push
-`pocket_basin_frac` under its integrity floor and watch a *pattern's trust* be demoted rather
-than a design be failed - the label-side shape of decision 0013. (It drove `rmsd_plateau_frac`
-under a 0.5 floor until 2026-12-06; that floor is retired in the real tool because no trajectory
-can clear it, and the twin followed. The dial's scale did not move.) ATM needs no invented knob,
-because `n_lambda_windows` is a real parameter that already moves the verdict: drop it toward 8
-and the overlap diagnostic fails. The honest lab condition is the mistake an operator actually
-makes.
+The ASD design and label chains -- `mock_liganchor_propose`, the two `mock_rfd3_*_design`,
+`mock_preorg_score`, `mock_affdelta_score`, `mock_md_label` and `mock_abfe_label` -- **moved out of
+this toolkit on 2026-12-22** to `asteer.app.toolkits.asd_mock`, with the adapters they twin.
+They twinned an application's tools rather than any example of this package's, and they are
+reached from here through `$IMPRESS_A_TOOLKITS` like any other out-of-tree toolkit.
 
 ## Cost posture
 `mock_generate` and `mock_fold` dominate GPU cost; `mock_score` dominates CPU cost.

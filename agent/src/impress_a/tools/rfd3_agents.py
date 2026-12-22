@@ -337,15 +337,12 @@ async def rfd3_invoke(req: TaskRequest, params: dict[str, Any], *, spec_path: st
     each: an out_dir with structures and no sidecar **raises** (picking one would be a guess at
     which is a design), and an out_dir with nothing in it returns the quiet `count: 0` that the
     `output_present` gate exists to catch (`tests/empty_out_dir.bad.json`). The discovery rule
-    itself lives in `asteer_design_agents.candidate_models` / `backbone_metrics`, which were a
-    copy of the eleven lines that used to be inline here; there is now one definition and this
-    is its second caller.
+    itself lives in `candidate_models` / `backbone_metrics` ~~in `asteer_design_agents`~~
+    **above, in this module, since 2026-12-22**: they were a copy of the eleven lines that
+    used to be inline here, they went to the ASD adapter when it became the first caller, and
+    C3 brought them back when that adapter left the package. One definition, on the side that
+    owns the rule.
     """
-    from .asteer_design_agents import (  # noqa: PLC0415  (module-scope would be circular)
-        NoCandidateModels,
-        backbone_metrics,
-    )
-
     # The tree that has to reach the container is the one the STRUCTURES are in, which for a
     # rendered spec is not the spec's own folder. Getting this wrong is IMPRESS 3c7c67d's bug
     # exactly: the container sees nothing and every input JSON raises FileNotFoundError.
@@ -393,3 +390,104 @@ class RFD3DesignAgent(TaskAgent):
             walltime_s=float(self.spec.resources.walltime_s))
         out.pop("work", None)
         return out
+
+
+# ---------------------------------------------------------------------------
+# what the pass produced: RFD3's own backbone quality
+#
+# **These three came BACK here on 2026-12-22 (C3, asteer row 234), and the move is what showed
+# they had been in the wrong place.** The docstring of `rfd3_invoke` below has said all along
+# that they "were a copy of the eleven lines that used to be inline here" -- deduplicated into
+# the ASD adapter when it was written, because that adapter was the first caller. `rfd3_invoke`
+# then became the second caller and imported them back across, function-locally, with the
+# comment `module-scope would be circular`. That circularity was the signal.
+#
+# When the ASD adapter left this package, the import went with it and this module would have
+# raised on its own `rfd3_invoke`. The question the move forced -- which repo owns the rule for
+# naming a design in an rfd3 output directory -- answers itself: it is rfd3's. There is still
+# ONE definition; it is on the other side now, and `asteer.app.tools.design` imports it from
+# `impress_a.tools.api` like any other out-of-tree caller.
+# ---------------------------------------------------------------------------
+
+
+class NoCandidateModels(RuntimeError):
+    """A directory with structures in it and no design we can name."""
+
+
+def candidate_models(work: Path) -> list[Path]:
+    """The `.cif.gz` files in `work` that carry a sidecar `*_model_*.json`, sorted.
+
+    **The discovery rule `rfd3_design` itself uses, and the reason it cannot be loosened is a
+    measurement.** RFD3 writes its *trajectories* as `.cif.gz` too
+    (`*_denoised_model_*`, `*_noisy_model_*`), and `denoised` sorts BEFORE a design's own name —
+    so `sorted(work.glob("*.cif.gz"))[0]` picked a multi-frame trajectory and handed it
+    downstream as the backbone. Upstream measured that on job 22536706: a 5.7 MB `backbone_0.pdb`
+    built from a 1.7 MB trajectory sitting beside the real 19 KB design, with `ss_fraction`
+    computed on the stack. The sidecar is the discriminator: rfd3 writes one for every design and
+    none for a trajectory.
+
+    **This used to be a copy, and the import now runs the other way.** Until E3 the same eleven
+    lines sat inline in `RFD3DesignAgent.run`, and this function cited them by line number — a
+    citation that had gone stale by about sixty lines, which is the argument against the form.
+    `rfd3_agents.rfd3_invoke` now calls `backbone_metrics`, so there is one definition and two
+    callers; `_sidecar_metrics` is still imported *from* `rfd3_agents`, function-locally in
+    `backbone_metrics`, because that direction would otherwise be a module-scope cycle.
+
+    A directory holding `.cif.gz` and no sidecar at all is **refused**, not guessed at — picking
+    one would be a guess at which of them is a design.
+    """
+    models = []
+    for meta in sorted(work.glob("*_model_*.json")):
+        cif = meta.with_name(meta.name[: -len(".json")] + ".cif.gz")
+        if cif.exists():
+            models.append(cif)
+    if models:
+        return models
+    stray = sorted(work.glob("*.cif.gz"))
+    if stray:
+        raise NoCandidateModels(
+            f"{len(stray)} .cif.gz in {work} and none carries a sidecar *_model_*.json "
+            f"(first: {stray[0].name}). rfd3 writes that JSON for every design and none for a "
+            "trajectory, so this is not an out_dir a candidate can be picked from -- check "
+            "dump_prediction_metadata_json."
+        )
+    raise NoCandidateModels(f"no structures at all in {work}")
+
+
+def backbone_metrics(work: Path, *, out_pdb: str = "backbone_0.pdb") -> dict[str, Any]:
+    """The chosen design and the six quality metrics `rfd3_design` reports, from one out_dir.
+
+    **This is the half of item 43 that reuses rather than guesses.** Item 43's own plan said
+    *"which metrics are actually readable from a steered run is a measurement, not a guess"* —
+    and upstream has already paid for that measurement twice over:
+
+    * `secondary_structure_fraction` computes `ss_fraction` **from the written PDB**, not from
+      anything rfd3 reports, so a steered pass computes it the same way with no new science.
+    * `SIDECAR_KEYS` (`rfd3_agents.py:71`–`:94`) is an **observed** alias table, settled by jobs
+      23670171 and 23670891. Two of its four original guesses were wrong: `ca_deviation` is
+      `max_ca_deviation` — a *maximum*, the worst atom in the design rather than the typical one,
+      which matters to anything that later gates on it — and `ligand_clashes` is the literal
+      dotted key `n_clashing.ligand_clashes`, with no `n_clashing` object to descend into.
+      Re-deriving either from the names would have been the third wrong guess.
+
+    Every heavy import is inside this function (CON-4): Biopython for the Ramachandran pass and
+    `gemmi` for the conversion, neither of which `Registry.load()` may require.
+
+    **`num_models` is the count of sidecar-carrying models**, which for a steered pass is the
+    final population — the same quantity the twin reports as `len(run.particles)`.
+    """
+    from ._pdbtools import (  # noqa: PLC0415
+        cif_gz_to_pdb,
+        secondary_structure_fraction,
+    )
+
+    models = candidate_models(work)
+    best = work / out_pdb
+    cif_gz_to_pdb(models[0], best)
+    metrics: dict[str, float] = {
+        "ss_fraction": float(secondary_structure_fraction(best)),
+        "num_models": float(len(models)),
+    }
+    metrics.update(_sidecar_metrics(models[0]))
+    return {"backbone": best, "metrics": metrics}
+

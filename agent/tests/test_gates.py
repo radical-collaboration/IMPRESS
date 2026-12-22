@@ -1,4 +1,5 @@
-"""Six QC gates, built in to impress-a since 2026-11-21 (item 15, EI.7, moved by H6).
+"""~~Six~~ **three** QC gates, built in to impress-a since 2026-11-21 (item 15, EI.7, moved
+by H6; three of the six left on 2026-12-22, C3).
 
 **They were registered from OUTSIDE this checkout until H6**, by importing
 `asteer.impress.gates` for its decorator side effects — and the test that mattered most in
@@ -46,7 +47,7 @@ def passed(result) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def test_the_six_are_known_to_a_cold_interpreter_that_imports_nothing_else():
+def test_the_three_that_stayed_are_known_to_a_cold_interpreter_that_imports_nothing_else():
     """What H6 bought, asserted the same way the thing it replaced was.
 
     Before H6 this test imported `asteer.impress` first and checked the six appeared; its
@@ -69,12 +70,12 @@ def test_the_six_are_known_to_a_cold_interpreter_that_imports_nothing_else():
                          cwd=REPO, env={"PYTHONPATH": "src", "PATH": "/usr/bin:/bin"})
     assert out.returncode == 0, out.stderr[-1500:]
     assert out.stdout.strip() == "True", (
-        "the six are not built in: H6 moved them here precisely so that importing "
+        "the three are not built in: H6 moved them here precisely so that importing "
         "impress_a.tools.gates is sufficient"
     )
 
 
-def test_all_six_are_registered_and_none_collides_with_one_that_was_here_first():
+def test_all_three_are_registered_and_none_collides_with_one_that_was_here_first():
     """Six ids, and a name clash would silently replace another gate.
 
     `@gate` assigns into a dict, so registering an existing id overwrites it with no warning.
@@ -136,96 +137,13 @@ def test_contig_length_needs_a_request_to_check_against():
     assert not passed(run("contig_length", out)), "no request, yet it passed"
 
 
-def test_surrogate_version_present_is_the_attribution_gate():
-    """CON-5, and integrity-role for the reason in the docstring.
-
-    A score with no model version is not a weak result — it is a result nobody can attribute,
-    and per decision 0013 only integrity failures demote a pattern, so treating this as
-    acceptance would let a chain accumulate trust on numbers whose provenance is gone.
-    """
-    attributed = {"metrics": {"dg_corrected": -9.1},
-                  "model_versions": {"dg_corrected": "affdelta@v3"}}
-    assert passed(run("surrogate_version_present", attributed, {"metrics": ["dg_corrected"]}))
-
-    stripped = {"metrics": {"dg_corrected": -9.1}, "model_versions": {}}
-    result = run("surrogate_version_present", stripped, {"metrics": ["dg_corrected"]})
-    assert not passed(result)
-    assert "accumulate trust" in result.detail
-
-    # A metric the tool did not report is `metrics_reported`'s business, not this gate's.
-    assert passed(run("surrogate_version_present", {"metrics": {}},
-                      {"metrics": ["dg_corrected"]}))
-
-
-def test_calibration_in_range_is_the_one_acceptance_gate_and_collapse_is_the_danger():
-    """A σ outside range means the model needs recalibrating, not that the run broke.
-
-    Collapse is the dangerous direction: item 14 ranks on the **lower confidence bound** of C's
-    ΔG, so a σ near zero turns an LCB into a posterior mean and the ranking silently stops
-    accounting for uncertainty — with 10–20 ATM labels recalibrating a GP rather than fitting it,
-    an over-confident model is more damaging than an uncertain one.
-    """
-    assert passed(run("calibration_in_range", {"metrics": {"sigma_dg": 0.8}}))
-    collapsed = run("calibration_in_range", {"metrics": {"sigma_dg": 0.0001}})
-    assert not passed(collapsed)
-    assert "collapsed" in collapsed.detail
-    assert not passed(run("calibration_in_range", {"metrics": {"sigma_dg": 40.0}}))
-
-
-def test_conditioning_applied_catches_a_run_conditioned_on_nothing():
-    """Item 29's gate, against M0's measured failure (job 24155612).
-
-    RFD3 resolves a ligand `select_hotspots`, `build()` drops the annotation, zeros are
-    supplied, and the design **completes and reports success**. Item 26 answers that instance in
-    the `rfd3` wrapper; this answers the class.
-    """
-    ok = {"metrics": {"conditioning_requested": 6, "conditioning_applied": 6}}
-    assert passed(run("conditioning_applied", ok))
-
-    dropped = {"metrics": {"conditioning_requested": 6, "conditioning_applied": 0}}
-    result = run("conditioning_applied", dropped)
-    assert not passed(result)
-    assert "conditioned on nothing" in result.detail
-
-
-def test_the_unsteered_control_arm_passes_the_conditioning_gate():
-    """Nothing requested means nothing dropped, and the control **must** pass.
-
-    M2 runs an unsteered `rfd3_design` arm at the same N as the steered one, and it is the
-    control the steered arm is read against. A control that failed QC would make the comparison
-    unreadable, which is a worse outcome than the gate missing a case.
-    """
-    assert passed(run("conditioning_applied",
-                      {"metrics": {"conditioning_requested": 0, "conditioning_applied": 0}}))
-
-
-def test_a_tool_that_declares_the_gate_and_reports_no_counts_fails_closed():
-    """The alternative reads as "nothing was asked for", which is the silent success the gate
-    exists to catch. Failing closed names the wiring that is missing instead."""
-    result = run("conditioning_applied", {"metrics": {}})
-    assert not passed(result)
-    assert "asteer.conditioning" in result.detail
-
-
-def test_the_counts_the_gate_reads_come_from_one_shared_implementation():
-    """`check_from_pipeline` is the only sanctioned producer, so the gate and the tool cannot
-    drift: the gate's contract is two metric names and this is what fills them.
-
-    It also inherits `asteer.conditioning`'s narrow rule — only a per-entry numeric array
-    counts, never the request echoed back — which is the trap the probe fell into once.
-    """
-    pipeline = {"features": {"is_atom_level_hotspot": [1, 1, 0, 0, 0, 0]},
-                "specification": {"select_hotspots": {"A:R": "S1,O5"}}}
-    metrics = check_from_pipeline(pipeline, requested=6)
-    assert metrics == {"conditioning_requested": 6.0, "conditioning_applied": 2.0}
-    assert passed(run("conditioning_applied", {"metrics": metrics}))
-
-    echoed_only = {"specification": {"select_hotspots": {"A:R": "S1,O5,O7,O8,S2,O6"}},
-                   "features": {"is_atom_level_hotspot": [0, 0, 0, 0, 0, 0]}}
-    assert check_from_pipeline(echoed_only, requested=6)["conditioning_applied"] == 0.0
-    assert not passed(run("conditioning_applied",
-                          {"metrics": check_from_pipeline(echoed_only, requested=6)}))
-
+# ---------------------------------------------------------------------------
+# The six cases for `surrogate_version_present`, `calibration_in_range` and
+# `conditioning_applied` moved to `asteer/tests/app/test_asd_gates.py` on 2026-12-22 with the
+# gates themselves (C3). The registration question is asked INVERTED there: those gates must
+# now be absent until `$IMPRESS_A_GATE_MODULES` names their module, where here the point was
+# that they needed no variable at all.
+# ---------------------------------------------------------------------------
 
 def test_every_gate_defaults_to_integrity_when_a_spec_omits_the_role():
     """`GateResult.role` defaults to `integrity`, the conservative reading, and `gates.evaluate`

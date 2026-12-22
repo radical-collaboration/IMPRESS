@@ -1837,7 +1837,8 @@ class CampaignExecutor:
         # than untidy, because adapters harvest their results by GLOBBING THIS DIRECTORY after
         # the run (`rfd3_agents.py:362`, `boltz_agents.py:285`, `ligandmpnn_agents.py:222`): a
         # second job can adopt the first's files as its own outputs, and
-        # `asteer_design_agents.py:1243` raises `NoCandidateModels` on stray leftovers.
+        # `rfd3_agents.candidate_models` raises `NoCandidateModels` on stray leftovers (it moved
+        # back into this module in C3, 2026-12-22; it was in the ASD adapter before that).
         #
         # `self.root` is `spec.root / campaign_id`, already given to `make_engine`,
         # `ProvenanceLog`, `JobLedger` and `TaskLedger`. This was the one consumer left out,
