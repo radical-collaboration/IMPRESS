@@ -23,7 +23,6 @@ REPO = Path(__file__).resolve().parents[1]
 ALR = REPO / "campaigns" / "data" / "alr"
 PARAMS = ALR / "md"
 COMPLEX = ALR / "input_pdbs" / "scaffold-with-ALR.pdb"
-SPEC = REPO / "toolkits" / "asteer_labels" / "tools" / "md_label" / "spec.yaml"
 
 needs_amber = pytest.mark.skipif(
     shutil.which("tleap") is None and not os.path.exists(
@@ -76,34 +75,14 @@ def test_the_bridge_refuses_this_metric_by_name_and_that_refusal_is_correct():
     )
 
 
-def test_the_spec_declares_the_metric_with_its_unit_and_keeps_it_out_of_the_reported_gate():
-    yaml = pytest.importorskip("yaml")
-    spec = yaml.safe_load(SPEC.read_text())
-    assert fe.METRIC in spec["metrics"]
-    assert set(spec["metric_units"]) == set(spec["metrics"]), (
-        "J13's rule: a metric without a unit is a corpus column a reader will guess at"
-    )
-    unit = spec["metric_units"][fe.METRIC]
-    assert "kcal/mol" in unit and "NOT dg_abfe" in unit and "NO entropy" in unit
-    reported = [g for g in spec["qc_gates"] if g["id"] == "metrics_reported"][0]
-    assert fe.METRIC not in reported["params"]["metrics"], (
-        "a dry-build failure costs the free-energy sample and has not stopped the instrument "
-        "from working; demanding it unconditionally would file a successful 30 ns measurement "
-        "as an integrity failure"
-    )
-
-
-def test_the_twin_reports_the_same_metric_under_the_same_words():
-    yaml = pytest.importorskip("yaml")
-    real = yaml.safe_load(SPEC.read_text())
-    mock = yaml.safe_load(
-        (REPO / "toolkits" / "mock" / "tools" / "mock_md_label" / "spec.yaml").read_text())
-    assert fe.METRIC in mock["metrics"]
-    assert mock["metric_units"][fe.METRIC] == real["metric_units"][fe.METRIC], (
-        "a twin that described its numbers differently would let a corpus built against it mean "
-        "something else"
-    )
-    assert "mmgbsa" in mock["parameters"] and "mmgbsa" in real["parameters"]
+# `test_the_spec_declares_the_metric_with_its_unit_and_keeps_it_out_of_the_reported_gate` and
+# `test_the_twin_reports_the_same_metric_under_the_same_words` were here until 2026-12-22.
+# They asserted that `md_label/spec.yaml` and `mock_md_label/spec.yaml` name this module's
+# metric with this module's unit -- and C3 moved both spec trees into the ASD application, so
+# their subject is no longer in this repository. They are now
+# `asteer tests/app/test_labels_toolkit.py`, where they still import `fe.METRIC` from here:
+# the contract is that OUR name and THEIR specs agree, and it is asserted on their side
+# because theirs is the side that can change without this package noticing.
 
 
 # -- the arithmetic ----------------------------------------------------------------------
@@ -316,27 +295,9 @@ def test_the_committed_artifact_passes_the_same_check():
         assert os.path.basename(name) == name
 
 
-def test_no_proposable_parameter_of_md_label_is_a_path():
-    """A reasoner's card for this tool is numbers and one bool. **No paths at all.**
-
-    Four of them are `operator_only`: `amberhome` is joined to `bin/tleap` and EXECUTED, so an
-    executable path chosen by a reasoner is arbitrary command execution; `md_params_dir`
-    decides which force field the measurement is in; `design_dir` decides which molecule is
-    measured, and a label supersedes a prediction on a specific node; `ligand_params_path` is
-    a file the tool reads. `tools/view.py` is the one seam that enforces it, by reporting them
-    under `frozen` so they never reach the card a reasoner proposes against.
-    """
-    pytest.importorskip("yaml")
-    from impress_a.tools.registry import Registry
-    from impress_a.tools.view import card_for
-
-    registry = Registry().load()
-    for tool in ("md_label", "mock_md_label"):
-        card = card_for(registry.get(tool))
-        assert {"amberhome", "md_params_dir", "design_dir", "ligand_params_path"} <= set(
-            card.frozen), f"{tool} would let a reasoner propose a path"
-        for name, param in card.parameters.items():
-            assert param.type in ("int", "float", "bool"), (
-                f"{tool} offers {name!r} ({param.type}) to a reasoner; every path parameter "
-                "here is operator_only, and a new one must say why it is not"
-            )
+# `test_no_proposable_parameter_of_md_label_is_a_path` was here until 2026-12-22, and moved
+# for the same reason as the two above: `md_label` and `mock_md_label` are the ASD
+# application's tools, so what their cards may offer a reasoner is asserted beside their
+# specs. It reached them through `Registry().load()`, which found them only while
+# `$IMPRESS_A_TOOLKITS` pointed at that checkout -- a test of this package that silently
+# needed another one installed.
