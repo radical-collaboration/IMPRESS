@@ -52,12 +52,24 @@ echo "== installing the aucam extra (the enclosing campaign manager)"
 .venv/bin/pip install --quiet -e ".[aucam]"
 
 # asteer, the contracts the three repos agree on, installed from a sibling CHECKOUT rather
-# than from pyproject.toml. This is a hard requirement of the ASD toolkits, not an extra:
-# every `entry:` in toolkits/asteer_design, toolkits/asteer_labels and toolkits/mock_asd names
-# an `asteer.impress.*` adapter, and tools/registry.py imports every adapter an entry names.
-# Without it those three toolkits fail to register all-or-nothing, with one line each in
-# reg.errors and no refusal anywhere - so a campaign loses its stages quietly rather than
-# loudly, which is the failure that put ToolVocabularyRefused in start().
+# than from pyproject.toml. Still a hard requirement, and NOT FOR THE REASON THIS COMMENT GAVE
+# UNTIL 2026-12-22.
+#
+# ~~"every `entry:` in toolkits/asteer_design, toolkits/asteer_labels and toolkits/mock_asd
+# names an `asteer.impress.*` adapter"~~ -- **those three toolkits left this repository on
+# 2026-12-22**, for `autoagent_steered_diffusion`, where they are `asteer.app.toolkits` and
+# reach this package through `$IMPRESS_A_TOOLKITS`; and `asteer.impress` has not existed under
+# that name since. Nothing here registers an adapter from asteer any more.
+#
+# **The real requirement is two imports in THIS package's own code**, and it is narrower and
+# harder than the old one:
+#   src/impress_a/md/analysis.py:150   `from asteer.features_impl import pocket_geom, structure_io`
+#   src/impress_a/core/scaffolds.py:43 `from asteer.grouping import ...`
+# The first is in `md`, the layer that deliberately did NOT move; the second is in `core`, and
+# its own docstring says the rule lives in `asteer.grouping` "rather than here" on purpose. So
+# this dependency outlives the consolidation and is the one that would break the suite by its
+# absence -- a narrower claim than the old comment's, and checked: measured 2026-12-22, those
+# are the only two `asteer` imports in `src/`.
 #
 # A path and not a pinned commit, deliberately and for now: asteer's remote is a personal
 # account while this repo is a lab organisation, so a git URL in pyproject.toml would make CI

@@ -70,7 +70,9 @@ qc_gates:
   # become rankable and 15 of its 16 launches offer at least one design, where all 16 offered
   # none. Control arm `arms-prod-20261129` (912 nodes; this file is SHARED, so the bar moves
   # for it too): acceptance rises from 144 (15.8%) to 385 (42.2%). That is the price of one bar
-  # for both arms and it is paid deliberately - `campaigns/asd-smb-delta.yaml` carries upstream's
+  # for both arms and it is paid deliberately - the ASD design campaign (`asd-smb-delta.yaml`,
+  # which lived in `campaigns/` here until 2026-12-22 and is `asteer.app.campaigns` now)
+  # carries upstream's
   # thresholds "copied rather than softened ... these two campaigns are meant to be read against
   # each other", so a steered-only override would have been the easier change and the wrong one.
   # The production run's own T2 figures were computed at 100.0, stand at 100.0, and are not
