@@ -57,7 +57,25 @@ EQUILIBRATION_STEPS = 500
 #: reach those configurations: it started every leg from the BOUND frame and gave each window
 #: 1 ps to relax. Annealing to `Lambda1 = Lambda2 = 1/2` is what evacuates the displaced site,
 #: because at the intermediate the system must accommodate `u0` and `u1` at once.
-ANNEAL_PS = 250.0
+#:
+#: **0.0 SINCE 2026-12-21, AND IT IS A DISABLE RATHER THAN A DELETE** (asteer row 225, the
+#: user's decision). ~~250.0, ATM's own annealing length.~~ Job `25450725` ran arm D and the
+#: shipped preparation **on one box, within one job**: arm D skipped the anneal, held the pins
+#: and cleared at `1.8897e+02` in 354 s; shipped annealed 250 ps, released the pins and
+#: finished at `7.8644e+01` in ~815 s. Both clear the `2.9237e+04` bar by over two orders of
+#: magnitude. **So what clears it is sitting at lambda=1/2 for `PREP_EQUIL_PS`, and the anneal
+#: is ceremony** -- ~508 s of every leg's preparation, against a 22-state leg that costs 16.9 h
+#: of a declared 18.
+#:
+#: **The loop is NOT skipped, it is instantaneous, and the arithmetic below is why**:
+#: `anneal_steps` floors at 1 and `per_state` floors at 1, so at 0.0 the schedule is still
+#: walked one step per state and the system still arrives at `schedule[half - 1]`. Arm D's
+#: literal `0.001` is the same execution; 0.0 is used because 0.001 reads as a typo.
+#:
+#: **What this does NOT claim**: that the anneal is useless. One controlled pair on one box is
+#: enough to change a default and not enough to delete a code path, which is why the block
+#: below stays and this is one line to revert.
+ANNEAL_PS = 0.0
 
 #: Simulation time between exchange attempts, picoseconds. ATM's own value, unchanged.
 EXCHANGE_PS = 5.0
@@ -71,20 +89,26 @@ PREP_TIMESTEP_FS = 1.0
 #: RELEASED -- AToM's `do_equil`, whose `EQUILIBRATION_STEPS` default is 150,000 at 1 fs.
 PREP_EQUIL_PS = 150.0
 
-#: Whether the preparation pins come off before the intermediate equilibration. **True, which
-#: is AToM's order and what every leg so far has run.**
+#: Whether the preparation pins come off before the intermediate equilibration. ~~**True, which
+#: is AToM's order and what every leg so far has run.**~~ **False since 2026-12-21: arm D's
+#: configuration is the shipped one** (asteer row 225, the user's decision).
 #:
-#: **This is a seam for ONE experiment and is not a knob** (asteer row 225, arm D). Job
+#: **It was a seam for ONE experiment; the experiment ran and this is its answer.** Job
 #: `25448585` measured three arms and found the pins HARMFUL -- 250 ps pinned reached
 #: `1.85e10` where the same 250 ps unpinned reached `1.11e+02` -- but it could not say whether
 #: what clears the bar is *lambda ramping with a free solute* or *sitting at lambda=1/2 with a
-#: free solute*, because its unpinned arm cleared during the anneal. Setting this False with
-#: `ANNEAL_PS` near zero runs exactly the missing arm: 150 ps at lambda=1/2 with the pins held.
+#: free solute*, because its unpinned arm cleared during the anneal. **Job `25450725`'s arm D
+#: held the pins, skipped the anneal, and cleared anyway at `1.8897e+02`** -- which separates
+#: them: releasing the pins is not the mechanism either.
 #:
-#: It is a module constant rather than an argument because the probe is the only caller that
-#: should ever move it, and an argument would invite a config key for a question that gets
-#: ANSWERED and then deleted along with this constant.
-RELEASE_PINS_BEFORE_EQUIL = True
+#: **Why the constant survives its own answer.** Its old text said it would be *"deleted along
+#: with this constant"* once answered. It is kept because the release branch is kept: one
+#: controlled pair justifies changing a default, not deleting tested behaviour, and the
+#: 22-window leg has never run with this preparation. Reverting is this one line.
+#:
+#: It is still a module constant rather than an argument, for the original reason: an argument
+#: would invite a config key for a question that is now settled.
+RELEASE_PINS_BEFORE_EQUIL = False
 
 #: Where the `Direction=-1` softplus overflows, kJ/mol.
 #:

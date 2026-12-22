@@ -283,14 +283,40 @@ def test_the_shortened_protocol_is_the_decision_that_was_taken():
 
     ATM's own 10 ns a state would be 84.5 GPU-h at the measured 1,383 s/ns against a declared
     18, so the protocol is shortened rather than the cost re-declared. What is NOT shortened is
-    the annealing and the exchange interval -- both are ATM's own values, because both are
-    cheap against a multi-ns leg.
+    the exchange interval -- ATM's own value, because it is cheap against a multi-ns leg.
+
+    **AMENDED 2026-12-21 (asteer row 225, the user's decision).** ~~The annealing is not
+    shortened either, at ATM's own 250 ps.~~ It is now 0.0, because job `25450725` ran arm D and
+    the shipped preparation on ONE box within one job and both cleared the bar: arm D at
+    `1.8897e+02` in 354 s against shipped's `7.8644e+01` in ~815 s. The anneal is ceremony, and
+    a decision that moved is pinned at its new value rather than deleted -- that is what this
+    test is for.
     """
-    assert smp.ANNEAL_PS == 250.0, "ATM's own annealing length"
+    assert smp.ANNEAL_PS == 0.0, "arm D's configuration, job 25450725"
     assert smp.EXCHANGE_PS == 5.0, "ATM's own exchange interval"
     # Shortened from ATM's 50 %, because the legs are five times shorter and the annealing
     # does part of the same job.
     assert 0.0 < smp.EQUILIBRATION_FRACTION < 0.5
+
+
+def test_the_shipped_preparation_is_arm_d_and_names_the_job_that_decided_it():
+    """Row 225, the user's decision of 2026-12-21: disable, do not delete.
+
+    Job `25450725` ran both preparations on one box. Arm D -- no anneal, pins HELD -- cleared at
+    `1.8897e+02` in 354 s; the shipped 250 ps anneal with the pins released finished at
+    `7.8644e+01` in ~815 s. Both are two orders of magnitude under the `2.9237e+04` bar, so the
+    operative step is the 150 ps at lambda=1/2 and the rest is ~508 s of ceremony.
+
+    **Both code paths are still there, and that is the decision rather than an oversight**: one
+    controlled pair on one box changes a default, it does not delete tested behaviour, and no
+    22-window leg has yet run with this preparation. `test_the_pins_go_on_before_annealing_…`
+    still covers the release path, and `test_arm_d_holds_the_pins_…` still covers both.
+    """
+    assert smp.ANNEAL_PS == 0.0
+    assert smp.RELEASE_PINS_BEFORE_EQUIL is False
+    # The equilibration at the intermediate is what does the work, so it must NOT have moved.
+    assert smp.PREP_EQUIL_PS == 150.0, "the operative step"
+    assert smp.PREP_TIMESTEP_FS == 1.0, "AToM's preparation timestep"
 
 
 def test_a_window_that_cannot_be_stepped_is_refused_by_name_before_any_step(tmp_path,
@@ -421,9 +447,16 @@ def test_the_pins_go_on_before_annealing_and_come_off_before_the_equilibration(t
     Releasing them before the anneal would let the ligand chase the water it is clashing with,
     instead of the water moving. Holding them through the equilibration would hand production
     a solute frozen in a pose it never relaxed into.
+
+    **The premise is now declared rather than inherited (2026-12-21).** The shipped default
+    HOLDS the pins since row 225, so this test sets `RELEASE_PINS_BEFORE_EQUIL` itself. Its
+    subject is unchanged and still live: the release path still exists, and if it is ever taken
+    it must be taken in this order. A test that silently followed the default would have
+    started asserting the opposite of its own docstring.
     """
     from impress_a.abfe import restraints as rst
 
+    monkeypatch.setattr(smp, "RELEASE_PINS_BEFORE_EQUIL", True)
     _, seq = _prepared(tmp_path, monkeypatch)
     pins = [d for a, d in seq if a == f"set:{rst.PREP_RESTRAINT_PARAMETER}"]
     assert pins == [pytest.approx(rst.prep_restraint_k_kj()), 0.0], "on once, off once"
