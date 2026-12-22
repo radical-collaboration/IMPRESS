@@ -48,7 +48,7 @@ ALLOWED = {
     # with the binary replaced by a module: the adapter owns the parameters, the refusals and
     # the result shape, and `md` owns the physics. The import is function-local, so importing
     # the adapter still pulls in no OpenMM -- asserted by `test_md_label_agent`.
-    "tools": frozenset({"exec", "core", "md", "abfe"}),
+    "tools": frozenset({"exec", "core", "md", "abfe", "paths"}),
     "exec": frozenset({"compose", "tools", "core"}),
     "policy": frozenset({"core"}),
     "runtime": frozenset({"policy", "compose", "exec", "tools", "core"}),
@@ -66,7 +66,7 @@ ALLOWED = {
     # contract exists for: no policy reaches a tool adapter, no compose reaches exec, and core
     # still imports nothing internal.
     "cli": frozenset({"control", "manager", "runtime", "policy", "compose", "tools",
-                      "core", "analysis"}),
+                      "core", "analysis", "paths"}),
     # `integrations` is a second composition root, in the sense `cli` already is: it builds a
     # whole campaign on behalf of an owner that is not a person at a terminal. Narrow on
     # purpose - `reporting` needs only the digest - and the direction is what matters: nothing
@@ -102,6 +102,16 @@ ALLOWED = {
     # distribution and is there so the pocket a label is measured over is resolved by Model
     # B's own rule -- if the two were different residue sets the label and the prediction
     # would be about different things.
+    # `paths` is where this distribution's own non-importable directories are -- `campaigns/`
+    # and the data beside them, which sit outside `src/` and are reachable only by counting
+    # parents up from a module's `__file__`. It arrived with asteer's C3a (row 245,
+    # 2026-12-22), when an out-of-tree campaign needed to name `campaigns/data/alr/` without
+    # committing where this checkout lives.
+    #
+    # **It imports nothing from impress-a**, and the row is empty for the reason `md`'s is: a
+    # question about the filesystem must not be able to drag a layer in behind it. Four places
+    # already counted those parents by hand; this is the one a test can pin.
+    "paths": frozenset(),
     "md": frozenset(),
     # `abfe` is `abfe_label`'s protocol: resolve an md_label holo leg, decide whether its box
     # can host an ATM displacement, re-solvate when it cannot, and build the OpenMM system with

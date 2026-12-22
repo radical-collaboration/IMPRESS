@@ -50,6 +50,15 @@ from .rfd3_agents import _sidecar_metrics as sidecar_metrics
 #: them from here would be running a second copy of the rule.
 from .rfd3_agents import NoCandidateModels, backbone_metrics, candidate_models
 
+#: Where this distribution's own non-importable files are. An out-of-tree toolkit whose
+#: campaign reads `campaigns/data/alr/` -- the ALR parameterisation that stayed here because
+#: it is `impress_a.md`'s test data -- needs to find this checkout without committing where
+#: it is. A campaign SPEC says so declaratively, with `impress_a:campaigns/data/alr/md`, which
+#: `cli.load_spec` resolves; this is the same answer for an adapter or a probe that has no
+#: spec to put it in. It raises `DistributionFileMissing` rather than returning a path that is
+#: not there, because the caller is about to open a file.
+from ..paths import DistributionFileMissing, campaigns_root
+
 #: Two constants an out-of-tree label adapter must agree with, because it reads files these
 #: layers write. Importing them is how it stays in step instead of copying the values.
 from ..md.ensemble import DEFAULT_REPLICATES
@@ -57,11 +66,13 @@ from ..abfe.__main__ import LABEL_FILENAME
 
 __all__ = [
     "DEFAULT_REPLICATES",
+    "DistributionFileMissing",
     "LABEL_FILENAME",
     "NoCandidateModels",
     "TaskAgent",
     "TaskRequest",
     "backbone_metrics",
+    "campaigns_root",
     "candidate_models",
     "cif_gz_to_pdb",
     "input_path",

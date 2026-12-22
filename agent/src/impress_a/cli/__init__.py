@@ -26,6 +26,7 @@ from ..core.goal import Goal
 from ..core.pareto import Objective
 from ..core.session import CampaignStopped
 from ..manager import CampaignManager, CampaignSpec
+from ..paths import distribution_root
 from ..policy import registry as reasoners
 from ..policy.wrappers import StageGuard
 from ..runtime.roles import RolesDriver
@@ -60,16 +61,40 @@ SUBCOMMANDS = ("run", "serve", "control", "tools", "models", "preflight", "offer
 PATH_PARAM_SUFFIXES = ("_path", "_dir")
 
 
-def _is_relative_path_param(key: str, value: Any) -> bool:
-    """A non-empty relative string under a path-ish name.
+#: A path-ish value may instead name something inside THIS distribution's own tree, which is
+#: what an out-of-tree campaign has no other portable way to say. `campaigns/data/alr/` is the
+#: case that forced it (asteer row 245, C3a, 2026-12-22): the ASD application's campaign specs
+#: moved to another repository and the ALR fixture data stayed here, because it is
+#: `impress_a.md`'s own test data. A relative value would then resolve beside the spec, where
+#: nothing is; an absolute one would commit this checkout's location to eight YAML files.
+#:
+#: **Why a prefix and not `${IMPRESS_A_CAMPAIGNS}`.** `load_spec` reads `root`, `trust_root`
+#: and `seed_salt` from `os.environ` precisely BECAUSE a YAML value is never expanded, and
+#: three comments below say so. A `${...}` spelling here would read as an env var to anyone
+#: who has read them, and would not be one. This cannot be mistaken for an env var, and it
+#: cannot be mistaken for a relative path either.
+DISTRIBUTION_PREFIX = "impress_a:"
+
+
+def _is_path_param(key: str, value: Any) -> bool:
+    """A non-empty string under a path-ish name.
 
     **Empty is left alone deliberately**: `design_dir: ""` is a per-launch placeholder that the
     dispatcher overwrites from `LaunchRequest.context` *after* `load_spec` has run, and
     resolving `""` would turn a placeholder the tool refuses by name into a real directory,
     which it would not.
     """
-    return (isinstance(value, str) and bool(value)
-            and key.endswith(PATH_PARAM_SUFFIXES) and not Path(value).is_absolute())
+    return isinstance(value, str) and bool(value) and key.endswith(PATH_PARAM_SUFFIXES)
+
+
+def _is_relative_path_param(key: str, value: Any) -> bool:
+    """A path-ish value that is to be resolved against the campaign YAML's own directory.
+
+    Neither absolute (which passes through) nor `impress_a:`-prefixed (which resolves against
+    this distribution's root instead).
+    """
+    return (_is_path_param(key, value) and not value.startswith(DISTRIBUTION_PREFIX)
+            and not Path(value).is_absolute())
 
 
 def _resolve_path_params(params: dict[str, Any], base: Path) -> dict[str, Any]:
@@ -86,10 +111,26 @@ def _resolve_path_params(params: dict[str, Any], base: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for tool, p in params.items():
         if isinstance(p, dict):
-            p = {k: (str(base / v) if _is_relative_path_param(k, v) else v)
-                 for k, v in p.items()}
+            p = {k: _resolve_one(k, v, base) for k, v in p.items()}
         out[tool] = p
     return out
+
+
+def _resolve_one(key: str, value: Any, base: Path) -> Any:
+    """One parameter: distribution-relative, spec-relative, or left exactly as it is.
+
+    The prefix is tested BEFORE `Path(value).is_absolute()`, because `impress_a:campaigns/...`
+    is not absolute on POSIX and would otherwise be joined to `base` as a directory whose name
+    contains a colon -- a path that does not exist, under a spelling that looks deliberate.
+    """
+    if _is_path_param(key, value) and value.startswith(DISTRIBUTION_PREFIX):
+        rel = value[len(DISTRIBUTION_PREFIX):].lstrip("/")
+        if not rel:
+            raise ValueError(
+                f"{key}: {value!r} names this distribution and then nothing. Write the path "
+                f"inside it, e.g. {DISTRIBUTION_PREFIX}campaigns/data/alr/md")
+        return str(distribution_root() / rel)
+    return str(base / value) if _is_relative_path_param(key, value) else value
 
 
 def load_spec(path: str | Path) -> CampaignSpec:

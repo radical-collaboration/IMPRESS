@@ -29,6 +29,13 @@ EXPECTED = {
     "NoCandidateModels",
     "backbone_metrics",
     "candidate_models",
+    # C3a, and the first name here that is not about running a tool. An out-of-tree campaign
+    # reads `campaigns/data/alr/`, which stayed in this repository because it is
+    # `impress_a.md`'s fixture data; `campaigns_root` is how it finds this checkout without
+    # committing where this checkout is. A spec says the same thing declaratively, with
+    # `impress_a:campaigns/data/alr/...`; this is the answer for a caller that has no spec.
+    "DistributionFileMissing",
+    "campaigns_root",
     "TaskAgent",
     "TaskRequest",
     "cif_gz_to_pdb",
@@ -99,3 +106,19 @@ def test_importing_the_api_pulls_in_no_torch_and_no_numpy():
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "[]", f"api pulled in {out.stdout.strip()}"
+
+
+def test_campaigns_root_is_the_one_in_paths_and_not_a_second_derivation():
+    """Re-exported, not reimplemented. Four places in this package already count parents up
+    from a module's `__file__`; the point of `impress_a.paths` is that this is not a fifth."""
+    from impress_a import paths
+
+    assert API.campaigns_root is paths.campaigns_root
+    assert API.DistributionFileMissing is paths.DistributionFileMissing
+
+
+def test_campaigns_root_answers_with_this_checkouts_campaigns_directory():
+    """Shape and truth: the ALR data an out-of-tree campaign came here for is under it."""
+    root = API.campaigns_root()
+    assert root.name == "campaigns"
+    assert (root / "data" / "alr" / "md").is_dir()
