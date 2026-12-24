@@ -136,6 +136,22 @@ class TaskResult:
     #: measurement, at which point gate 5 would start refusing real work.
     usage: TaskUsage = field(default_factory=TaskUsage)
     cost_measured: dict[str, float] = field(default_factory=dict)
+    #: WHICH WEIGHTS PRODUCED THESE NUMBERS, keyed the same way the metrics are.
+    #:
+    #: `preorg_score` has always computed this -- `_payload_of` builds `{metric: "<model>@v<N>"}`
+    #: and RAISES for any metric it cannot attribute, and the `surrogate_version_present` gate
+    #: refuses the task if a scored metric is unattributed. All of that happened in process and
+    #: then the dict was dropped here, so across S2's 113 payloads there is no `@v<N>` anywhere
+    #: on disk. **A leg run against a promoted version could not be told from one run against
+    #: the prior** -- which, now that a promotion has actually happened, is what legs are for.
+    #:
+    #: `dict[str, str]` rather than a second typed structure: the payload already speaks this
+    #: vocabulary, and R2 met the same wall from the other side -- `induced_fit_risk_n` is a
+    #: COUNT because tool metrics are `dict[str, float]`, and a count cannot name a version.
+    #:
+    #: **Empty is normal.** Most tools attribute nothing, and none is refused for it: this is a
+    #: channel, not a requirement.
+    provenance: dict[str, str] = field(default_factory=dict)
 
 
 class TaskAgent:
@@ -208,6 +224,10 @@ class TaskAgent:
         return TaskResult(tool=self.spec.id,
                           outputs=self._as_artifacts(raw.get("outputs", {})),
                           metrics=raw.get("metrics", {}),
+                          # The gate above has just READ this dict (`surrogate_version_present`);
+                          # carrying it is what makes the evidence outlive the check.
+                          provenance={str(k): str(v) for k, v in
+                                      (raw.get("model_versions") or {}).items()},
                           qc=qc,
                           cost=dict(self.spec.cost_model.cost),
                           usage=usage,

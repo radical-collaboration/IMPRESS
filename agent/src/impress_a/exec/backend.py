@@ -22,10 +22,13 @@ hangs forever, silently. Only the genuinely blocking SYNCHRONOUS construction st
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
 import logging
 import os
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any
 
@@ -51,7 +54,217 @@ AI = "ai"
 
 #: Threads behind the `local` backend. Its work is parsing and gating, which is short and
 #: mostly I/O; the bound only keeps a burst of finishing lineages from spawning a thread each.
+#:
+#: **THAT PREMISE IS WRONG, AND THIS NUMBER IS A CAMPAIGN-WIDE CEILING** (asteer row 198).
+#: Every node's adapter is a function task on this route (`dispatch.node_task`), and asyncflow
+#: runs one as `asyncio.run(coro)` on a pool thread, so it holds that thread for its WHOLE
+#: lifetime, awaits included: at most this many tool adapters are in flight across every inner
+#: campaign at once. `SaturationPool` makes that visible; the number itself is `needs decision`
+#: and is not to be raised before the instrument has measured it.
 LOCAL_WORKERS = 4
+
+#: Where `SaturationPool` writes its one-line JSON state on each change, if set. The job script
+#: points it beside the watchdog, which reads it - the only poller is that separate process.
+POOL_STATE_ENV = "ASD_POOL_STATE"
+
+#: How long demand must stay at or below the pool's width before a saturation EPISODE closes.
+#: Job `25249809` (Q3) logged **38 episodes in ~28 minutes**, CLEAR/SATURATED pairs milliseconds
+#: apart, because demand sat at the threshold (`busy` 3-4, `queued` 1-2): every completion
+#: dipped it for an instant. Measured over that job's 58 dips: median **0.02 s**, p95 **5.7 s**,
+#: and three of **11.4, 11.6 and 28.2 s**. A 10 s hold turns its 59 episodes into **4** (5 s
+#: gives 5, 30 s gives 1): above the hand-offs, below a lull worth seeing. The user's decision
+#: 2026-12-13: time-based hysteresis.
+SATURATION_CLEAR_HOLD_S = 10.0
+
+_CURRENT = threading.local()
+
+
+def local_queued_s() -> float | None:
+    """Seconds the calling `local` task waited in `SaturationPool`'s queue before a thread took
+    it, or `None` when not running under one. Read it before the task's first `await` hands the
+    thread to anything else - `dispatch.node_task` reads it on entry."""
+    return getattr(_CURRENT, "queued_s", None)
+
+
+class SaturationPool(ThreadPoolExecutor):
+    """The `local` route's thread pool, reporting its own saturation (asteer row 198).
+
+    **Hysteresis is on the EPISODE, not on the fact** (asteer Q3a). The state file's `saturated`
+    is the instantaneous fact. An *episode* opens the moment it becomes true and closes only
+    once it has stayed false for `clear_hold_s`; that is what the log lines, `saturations` and
+    the episode duration describe. The pool has no timer, so a pending close is confirmed at
+    its next event: a quiet pool can keep `episode_open` true past the hold, and the file's
+    `clearing_since` (absolute) says so -- which is why `saturated` itself never lags, and a
+    lull can never be read as a wedge.
+
+    *Saturated* means more tasks than threads: `busy + queued > workers`. In steady state that
+    is "every worker busy and something waiting", but it does not dip in the instant between a
+    task ending and its worker taking the next one - a `busy == workers` test does, and under a
+    long queue it logged a clear and a re-saturation on every completion. Each change of that state
+    logs ONE line - edge-triggered, never per task - naming the oldest in-flight task and its
+    age, which is what job `25179321`'s 22-minute dead window had to be read off a stack dump to
+    learn. Per task it keeps `queued_s` / `ran_s`, the vocabulary `exec/launch.py` already uses
+    for commands, and hands `queued_s` to the task itself through `local_queued_s()`.
+
+    **It adds no thread, coroutine or timer of its own** (ADR 0015: the `local` backend's
+    shutdown joins this pool synchronously on the engine loop; and a diagnostic that runs on the
+    loop it reports on is part of the system it measures - rows 166, 148, 176). Counters move
+    inline on the submitting and working threads. The state file is written from the working
+    threads on every start and end, and from the submitting thread - the engine loop - ONLY on a
+    saturation transition, so the loop pays at most one small write per episode. During a wedge
+    nothing starts or ends, so `queued` in the file is the count at the last write; the oldest
+    task's start is an absolute time, so a reader computes its age live.
+
+    A subclass, not a wrapper: asyncflow's `LocalExecutionBackend` tests
+    `isinstance(executor, ProcessPoolExecutor)` to choose its thread path and calls
+    `shutdown(wait=True)`, and both hold by inheritance.
+    """
+
+    def __init__(self, max_workers: int, *, name: str = LOCAL, state_path: str | None = None,
+                 records: int = 2000,
+                 clear_hold_s: float = SATURATION_CLEAR_HOLD_S) -> None:
+        super().__init__(max_workers=max_workers, thread_name_prefix=f"impress-{name}")
+        self.pool_name = name
+        self.workers = max_workers
+        self.state_path = state_path if state_path is not None else os.environ.get(POOL_STATE_ENV)
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._seq = 0                    # orders state writes
+        self._keys = itertools.count()   # names tasks
+        self._written = -1
+        self._waiting: dict[int, tuple[str, float]] = {}
+        self._running: dict[int, tuple[str, float]] = {}
+        self.clear_hold_s = float(clear_hold_s)
+        self._episode = False
+        self._episode_start = 0.0
+        self._episode_peak = 0
+        self._clearing_since: float | None = None
+        self.saturations = 0
+        self.peak_queued = 0
+        self.records: deque[dict[str, Any]] = deque(maxlen=records)
+
+    # -- the counters, always under `_lock` ------------------------------------------------
+    def _state(self) -> tuple[str | None, dict[str, Any]]:
+        """`(event, snapshot)`: `"open"` or `"close"` when an episode changed, else `None`."""
+        now = time.monotonic()
+        self.peak_queued = max(self.peak_queued, len(self._waiting))
+        sat = len(self._running) + len(self._waiting) > self.workers
+        event, episode_s, below_s = None, None, None
+        if sat:
+            self._clearing_since = None          # a dip that did not last is not a clear
+            if not self._episode:
+                self._episode, self._episode_start, self._episode_peak = True, now, 0
+                self.saturations += 1
+                event = "open"
+            self._episode_peak = max(self._episode_peak, len(self._waiting))
+        elif self._episode:
+            if self._clearing_since is None:
+                self._clearing_since = now
+            if now - self._clearing_since >= self.clear_hold_s:
+                # Duration up to when demand FELL, not to this confirming event.
+                episode_s = self._clearing_since - self._episode_start
+                below_s = now - self._clearing_since
+                self._episode, self._clearing_since = False, None
+                event = "close"
+        self._seq += 1
+        oldest = min(self._running.values(), key=lambda v: v[1], default=None)
+        wall = time.time()
+        snap = {
+            "pool": self.pool_name, "pid": os.getpid(), "seq": self._seq,
+            "saturated": sat, "workers": self.workers, "busy": len(self._running),
+            "queued": len(self._waiting), "peak_queued": self.peak_queued,
+            "saturations": self.saturations,
+            "oldest": oldest[0] if oldest else None,
+            "oldest_age_s": round(now - oldest[1], 3) if oldest else None,
+            "oldest_started_at": round(wall - (now - oldest[1]), 3) if oldest else None,
+            "at": round(wall, 3),
+            "episode_open": self._episode,
+            "episode_s": round(episode_s if episode_s is not None
+                               else (now - self._episode_start if self._episode else 0.0), 3),
+            "episode_peak_queued": self._episode_peak,
+            "clearing_since": (round(wall - (now - self._clearing_since), 3)
+                               if self._clearing_since is not None else None),
+            "clear_hold_s": self.clear_hold_s,
+        }
+        if below_s is not None:
+            snap["below_s"] = round(below_s, 3)
+        return event, snap
+
+    def saturation_snapshot(self) -> dict[str, Any]:
+        """The pool's state now, without counting as a change."""
+        with self._lock:
+            return self._state()[1]
+
+    def _report(self, event: str | None, snap: dict[str, Any], *, write: bool) -> None:
+        changed = event is not None
+        if changed:
+            if event == "open":
+                log.warning("local pool SATURATED: workers=%d busy=%d queued=%d oldest=%s@%.1fs"
+                            " (saturation #%d; asteer row 198)", snap["workers"], snap["busy"],
+                            snap["queued"], snap["oldest"], snap["oldest_age_s"] or 0.0,
+                            snap["saturations"])
+            else:
+                log.warning("local pool CLEAR: saturated for %.1fs, then below the threshold for "
+                            "%.1fs (hold %.0fs): workers=%d busy=%d queued=%d peak_queued=%d",
+                            snap["episode_s"], snap.get("below_s", 0.0), snap["clear_hold_s"],
+                            snap["workers"], snap["busy"], snap["queued"],
+                            snap["episode_peak_queued"])
+        if (write or changed) and self.state_path:
+            self._write(snap)
+
+    def _write(self, snap: dict[str, Any]) -> None:
+        """Atomic one-line write; never raises - an instrument must not fail what it watches."""
+        with self._write_lock:
+            if snap["seq"] <= self._written:
+                return   # a newer snapshot already landed; out-of-order threads
+            tmp = f"{self.state_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp, "w") as fh:
+                    fh.write(json.dumps(snap, separators=(", ", ": ")) + "\n")
+                os.replace(tmp, self.state_path)
+                self._written = snap["seq"]
+            except OSError as exc:
+                log.warning("local pool: could not write %s: %s", self.state_path, exc)
+
+    # -- the executor ----------------------------------------------------------------------
+    def submit(self, fn, /, *args, **kwargs):
+        # asyncflow submits `_run_in_thread(func, args, kwargs)`; the task is `func`, whose
+        # `__name__` `node_task` sets to the node id.
+        target = args[0] if args and callable(args[0]) else fn
+        name = getattr(target, "__name__", None) or repr(target)
+        with self._lock:
+            key = next(self._keys)
+            self._waiting[key] = (name, time.monotonic())
+            event, snap = self._state()
+        self._report(event, snap, write=False)
+        try:
+            return super().submit(self._run_one, key, fn, args, kwargs)
+        except BaseException:
+            with self._lock:
+                self._waiting.pop(key, None)
+                event, snap = self._state()
+            self._report(event, snap, write=False)
+            raise
+
+    def _run_one(self, key: int, fn, args, kwargs):
+        started = time.monotonic()
+        with self._lock:
+            name, submitted = self._waiting.pop(key, (repr(fn), started))
+            self._running[key] = (name, started)
+            event, snap = self._state()
+        self._report(event, snap, write=True)
+        _CURRENT.queued_s = round(started - submitted, 6)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _CURRENT.queued_s = None
+            finished = time.monotonic()
+            with self._lock:
+                self._running.pop(key, None)
+                self.records.append({"name": name, "queued_s": round(started - submitted, 6),
+                                     "ran_s": round(finished - started, 6)})
+                event, snap = self._state()
+            self._report(event, snap, write=True)
 
 # Kinds whose constructor is pure bookkeeping - a pool object or an empty shell. None of
 # them can stall, so bounding them buys nothing and would only add a thread hop.
@@ -197,19 +410,27 @@ async def make_ai_backend(inference: dict[str, Any]) -> Any:
     return await PromptResults(backend)
 
 
-async def _engine_over(compute, work_dir: str, ai: Any = None):
-    """The one engine: `compute` first, so it is the default route, then `local`, then `ai`
-    when the campaign's reasoner is a locally hosted model.
+async def _routes(compute, ai: Any = None) -> list[Any]:
+    """The engine's backends: `compute` first, so it is the default route, then `local`, then
+    `ai` when the campaign's reasoner is a locally hosted model.
 
-    Called on the caller's loop - the `local` backend's async init and the engine both bind
-    to it (module docstring). `local` is asyncflow's own thread backend rather than rhapsody's
-    concurrent one: it needs no rhapsody, and nothing routed there is ever pickled.
+    Called on the caller's loop - the `local` backend's async init binds to it, as the engine
+    built over these will (module docstring). `local` is asyncflow's own thread backend rather
+    than rhapsody's concurrent one: it needs no rhapsody, and nothing routed there is ever
+    pickled.
     """
-    from radical.asyncflow import LocalExecutionBackend, WorkflowEngine
-    local = await LocalExecutionBackend(ThreadPoolExecutor(max_workers=LOCAL_WORKERS),
-                                        name=LOCAL)
-    backends = [compute, local] + ([ai] if ai is not None else [])
-    return await WorkflowEngine.create(backend=backends, work_dir=work_dir)
+    from radical.asyncflow import LocalExecutionBackend
+    # `SaturationPool`, not a bare `ThreadPoolExecutor`: every node's adapter holds one of these
+    # threads for its whole life, so this pool is the campaign's concurrency ceiling and must
+    # say when it is full (asteer row 198).
+    local = await LocalExecutionBackend(SaturationPool(LOCAL_WORKERS, name=LOCAL), name=LOCAL)
+    return [compute, local] + ([ai] if ai is not None else [])
+
+
+async def _engine_over(compute, work_dir: str, ai: Any = None):
+    """The one engine, over `_routes(compute, ai)`."""
+    from radical.asyncflow import WorkflowEngine
+    return await WorkflowEngine.create(backend=await _routes(compute, ai), work_dir=work_dir)
 
 
 async def make_engine(kind: str, config: dict[str, Any] | None = None, work_dir: str = "",
@@ -218,6 +439,31 @@ async def make_engine(kind: str, config: dict[str, Any] | None = None, work_dir:
     `ai` when an inference backend is passed."""
     backend = await make_backend(kind, config)
     return await _engine_over(backend, work_dir, ai), backend
+
+
+async def make_routes(kind: str, config: dict[str, Any] | None = None,
+                      ai: Any = None) -> list[Any]:
+    """The backends `make_engine` would build its engine over, for a caller that owns the
+    engine instead - AuCaM's `CampaignManager(backend=[...])` (CON-1)."""
+    return await _routes(await make_backend(kind, config), ai)
+
+
+def routes_of(flow: Any, *names: str) -> dict[str, Any]:
+    """`{name: backend}` for an engine somebody else built, checked for the routes we need.
+
+    asyncflow keeps an engine's backends in `_backends`; there is no public accessor. A
+    missing route fails here, at start, rather than as asyncflow's decoration-time
+    `ValueError` the first time a task is routed to it.
+    """
+    have = dict(getattr(flow, "_backends", None) or {})
+    missing = [n for n in names if n not in have]
+    if missing:
+        raise RuntimeError(
+            f"the engine passed in has backend(s) {sorted(have) or '<none>'} but this campaign "
+            f"routes tasks to {list(names)}; missing {missing}. Build the caller's engine over "
+            f"`make_routes()` (under AuCaM: `CampaignManager(backend=await "
+            f"impress_backends(spec_path))`).")
+    return have
 
 
 async def probe_topology(backend: Any) -> list[dict[str, Any]]:
@@ -281,6 +527,28 @@ async def make_engine_bounded(kind: str, config: dict[str, Any] | None,
     if timeout_s <= 0 or kind.lower() in _CHEAP_KINDS:
         return await make_engine(kind, config, work_dir, ai=ai)
 
+    async def finish(backend):
+        return await _engine_over(backend, work_dir, ai), backend
+
+    return await _bounded(kind, config, timeout_s, heartbeat_s, finish)
+
+
+async def make_routes_bounded(kind: str, config: dict[str, Any] | None, timeout_s: float,
+                              heartbeat_s: float, ai: Any = None) -> list[Any]:
+    """`make_routes`, bounded exactly as `make_engine_bounded` bounds `make_engine`."""
+    if timeout_s <= 0 or kind.lower() in _CHEAP_KINDS:
+        return await make_routes(kind, config, ai=ai)
+
+    async def finish(backend):
+        return await _routes(backend, ai)
+
+    return await _bounded(kind, config, timeout_s, heartbeat_s, finish)
+
+
+async def _bounded(kind: str, config: dict[str, Any] | None, timeout_s: float,
+                   heartbeat_s: float, finish: Any) -> Any:
+    """Construct the compute backend on a daemon thread, then `finish(backend)` on our loop,
+    all within `timeout_s`."""
     fut: Future = Future()
     threading.Thread(target=_construct_backend_in_thread, args=(kind, config, fut),
                      daemon=True, name="backend-construct").start()
@@ -311,8 +579,7 @@ async def make_engine_bounded(kind: str, config: dict[str, Any] | None,
         remaining = timeout_s - (time.monotonic() - t0)
 
         async def _finish():
-            backend = await _init_backend(be)
-            return await _engine_over(backend, work_dir, ai), backend
+            return await finish(await _init_backend(be))
 
         try:
             if remaining <= 0:

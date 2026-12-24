@@ -52,6 +52,12 @@ FASTRELAX_BAND = (0.49, 0.64)
 #: project does no MPNN screening, so ~1.0 is expected - and THAT is the finding, not a defect.
 MPNN_PER_FOLD_REFERENCE = (6.8, 13.0)
 
+#: Pre-registration section 6: *"Arms not co-resident within +/- 30 min => flagged"*. A FLAG, not
+#: a block - section 6 says flagged and this module's `blocked` means unpublishable, so the two
+#: must not be merged (backlog 110). In production the spread was 1 h 49 m and was found by hand
+#: a day later, because nothing computed it.
+CO_RESIDENCY_H = 0.5
+
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
     """Every record in a JSONL file, skipping a truncated final line.
@@ -80,6 +86,9 @@ class Allocation:
     nodes: int = 0
     gpus_per_node: int = 0
     elapsed_h: float = 0.0
+    #: Unix epoch of the record's `time.start`, or 0.0. Read for `co_residency`, and read on
+    #: its own: a start that cannot be parsed must not cost the billed hours beside it.
+    start_epoch: float = 0.0
     source: str = "missing"
 
     @property
@@ -115,24 +124,75 @@ class Arm:
         return str(self.manifest.get("model") or "?")
 
 
+def _layout(root: Path) -> tuple[Path, Path]:
+    """`(campaign dir, job dir)` from whichever of the two a caller handed us.
+
+    **No single path satisfies both halves of a Delta run, and §12's first row had never been
+    run against one** (backlog 99). `scripts/delta_gpu_run.sh` makes one directory per job:
+
+        <jobid>_<campaign>/              manifest.json  sacct.json  campaign.log  slurm.out
+        <jobid>_<campaign>/<cid>-<M>/    provenance/  jobs/
+
+    So the job dir has the manifest and no `provenance/`, and the campaign dir has
+    `provenance/` and no manifest. `load_arm` read the one path it was handed and found half
+    the run whichever half that was. Against the four smoke arms as they sat on disk that
+    produced **five blocking failures** - *"no arm records its git commit / seed salt /
+    campaign spec / pre-registration"* and *"no arm ran the control model 'D'"* - with every
+    one of those facts recorded, in a file one level up. The one-variable guard, whose job is
+    to stop two things being measured at once, **failed open into a block**: the right
+    direction for the wrong reason, and indistinguishable from a genuinely unlabelled run.
+
+    Resolving rather than relocating, because runs already on disk stay readable either way
+    and the launcher is not the only thing that writes one of these. The campaign dir is the
+    one holding `provenance/`; the job dir is the one holding `manifest.json`; a directory
+    holding both is both, which is what `IMPRESS_A_RUN_ROOT` produces on a laptop.
+
+    **Arm C cannot be fixed by naming instead.** `impress-a serve` names its tree
+    `<campaign_id>` with no `-C` suffix, so the model is not in the path and `manifest.json`
+    is the only thing that says which arm it was.
+    """
+    if (root / "provenance").is_dir():
+        job = root if (root / "manifest.json").is_file() else root.parent
+        return root, job
+    if (root / "manifest.json").is_file():
+        # A job dir. Exactly one child carries the campaign; `runinfo/` (Dragon's) and `work/`
+        # (tool workdirs) are its siblings and hold no `provenance/`.
+        below = sorted(d for d in root.iterdir()
+                       if d.is_dir() and (d / "provenance").is_dir())
+        if len(below) > 1:
+            # Named rather than guessed at. One job directory holding two campaigns is not a
+            # layout this launcher produces, and picking one silently would report an arm
+            # built from half of each.
+            log.warning("%s holds %d campaign directories (%s); reading %s",
+                        root, len(below), ", ".join(d.name for d in below), below[0].name)
+        if below:
+            return below[0], root
+    # Neither half is identifiable. Read it as handed and let the guards say what is missing.
+    return root, root
+
+
 def load_arm(root: Path | str, name: str | None = None) -> Arm:
-    """One arm from its run directory. Missing files are absent, never fatal."""
+    """One arm from its run directory. Missing files are absent, never fatal.
+
+    Takes **either** the job directory or the campaign directory inside it; see `_layout`.
+    """
     root = Path(root)
-    prov = root / "provenance"
+    campaign, job = _layout(root)
+    prov = campaign / "provenance"
     arm = Arm(
         name=name or root.name,
-        root=root,
-        manifest=json.loads((root / "manifest.json").read_text())
-        if (root / "manifest.json").is_file() else {},
+        root=campaign,
+        manifest=json.loads((job / "manifest.json").read_text())
+        if (job / "manifest.json").is_file() else {},
         tasks=_jsonl(prov / "tasks.jsonl"),
         results=_jsonl(prov / "results.jsonl"),
         graphs=_jsonl(prov / "graphs.jsonl"),
         stages=_jsonl(prov / "stages.jsonl"),
         transitions=_jsonl(prov / "transitions.jsonl"),
         decisions=_jsonl(prov / "decisions.jsonl"),
-        ledger=_jsonl(root / "jobs" / "ledger.jsonl"),
+        ledger=_jsonl(campaign / "jobs" / "ledger.jsonl"),
     )
-    arm.allocation = _allocation(root, arm.manifest)
+    arm.allocation = _allocation(job, arm.manifest)
     return arm
 
 
@@ -141,22 +201,76 @@ def _allocation(root: Path, manifest: dict[str, Any]) -> Allocation:
 
     Written inside the job deliberately: querying `sacct` afterwards is how a day was lost to
     a figure nobody could reproduce, and a job's own record of what it was given cannot drift.
+
+    **It cannot drift, and the wrong record was read anyway (backlog 109).** The file is
+    `sacct -j ${SLURM_JOB_ID} --json` (`scripts/delta_gpu_run.sh`), and for the array task
+    whose `SLURM_JOB_ID` *is* the array's base id that query returns **every** task of the
+    array - which is true of exactly one arm per array. In production it was the control: job
+    `24782594`'s `sacct.json` holds four records and `jobs[0]` is arm A's, `gpub085` at
+    14413 s, where D's own is `gpub030` at 14402 s. So the record is chosen by `job_id` and a
+    mismatch is reported rather than guessed; `_record_for` states the two fallbacks.
     """
     gpus = int(manifest.get("gpus_per_node") or 4)
+    want = str(manifest.get("job_id") or "").strip()
     path = root / "sacct.json"
     if not path.is_file():
         return Allocation(nodes=int(manifest.get("nodes") or 0), gpus_per_node=gpus,
                           source="missing")
     try:
         doc = json.loads(path.read_text())
-        job = (doc.get("jobs") or [{}])[0]
+        records = [j for j in (doc.get("jobs") or []) if isinstance(j, dict)]
+        job = _record_for(records, want)
+        if job is None:
+            # Not an exception: the rule here is already that an unknown allocation is `None`
+            # rather than a guess, because a cost divided by a guess is a figure nobody
+            # measured. Naming the id looked for is what makes it fixable.
+            log.warning("%s: %d records and none is job %s", path.name, len(records),
+                        want or "(unnamed)")
+            return Allocation(gpus_per_node=gpus,
+                              source=f"no record for job {want or '(unnamed)'} "
+                                     f"among {len(records)}")
         nodes = int(job.get("allocation_nodes") or job.get("nodes") or 0)
         seconds = float((job.get("time") or {}).get("elapsed") or 0)
     except (ValueError, KeyError, IndexError, TypeError) as bad:
         log.warning("%s: unreadable (%s)", path.name, bad)
         return Allocation(gpus_per_node=gpus, source=f"unreadable: {bad}")
     return Allocation(nodes=nodes, gpus_per_node=gpus, elapsed_h=seconds / 3600.0,
-                      source="sacct")
+                      start_epoch=_start_epoch(job), source="sacct")
+
+
+def _record_for(records: list[dict[str, Any]], want: str) -> dict[str, Any] | None:
+    """The arm's **own** `sacct` record, by id rather than by position.
+
+    Two fallbacks, both deliberate. **One record and nothing to match against is read**, which
+    is every single-job run and three arms of every array; the file is written inside the job,
+    so a lone record cannot belong to a different job - the array case is exactly the case
+    where there is more than one. **Several records and no match returns `None`**, and the
+    caller reports an unknown allocation: picking one of four would be the defect this fixes.
+    """
+    if not records:
+        return None
+    if want:
+        for job in records:
+            if str(job.get("job_id") or "").strip() == want:
+                return job
+    return records[0] if len(records) == 1 else None
+
+
+def _start_epoch(job: dict[str, Any]) -> float:
+    """The record's start as a unix epoch, or 0.0, and never raising.
+
+    `time.start` is a number in Delta's `sacct --json` (the same record whose `time.elapsed`
+    this module has always read). An ISO string is accepted too, because this project's own
+    earlier `sacct` dumps wrote one. Anything else costs the co-residency line and nothing
+    else - a start that cannot be parsed must not void the billed hours beside it.
+    """
+    value = (job.get("time") or {}).get("start")
+    if isinstance(value, dict):
+        value = value.get("number")
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return _epoch(value)
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +428,10 @@ class Figures:
 
     arm: str
     model: str
+    #: The job id from the manifest. What every document in this project calls a run by, and
+    #: what the report prints - a run directory's name is `<jobid>_<campaign>`, so four arms
+    #: of one array share a prefix and are indistinguishable truncated to a column.
+    job_id: str = ""
     draws: int = 0
     t1: int = 0
     t2: int = 0
@@ -337,6 +455,13 @@ class Figures:
     admissions_under_scrutiny: int = 0
     trust_events: dict[str, int] = field(default_factory=dict)
     stagnation_trace: list[int] = field(default_factory=list)
+    #: The cycle at which each DECLARED objective's satisfaction rule first held, earliest
+    #: first, and the earliest of them. Under `stop_on_satisfaction: false` this is the moment the arm
+    #: would have stopped, measured instead of acted on (backlog 94) - so a reader can still
+    #: ask how fast each reasoner believed itself done without the answer having decided how
+    #: much allocation it drew.
+    satisfaction_trace: list[int] = field(default_factory=list)
+    satisfied_at_cycle: int | None = None
     decision_share: float | None = None
     mock_tasks: int = 0
     degraded_events: int = 0
@@ -364,7 +489,8 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
     """Every published figure for one arm."""
     from .tiers import THETA
 
-    f = Figures(arm=arm.name, model=arm.model)
+    f = Figures(arm=arm.name, model=arm.model,
+                job_id=str(arm.manifest.get("job_id") or ""))
     all_designs = designs_of(arm, chain)
     f.draws = len(all_designs)
     f.cycles = len({row.get("cycle") for row in arm.tasks if row.get("cycle") is not None})
@@ -376,6 +502,9 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
 
     t2_designs = [d for d in all_designs if tiers[d.key] >= 2]
     t3_designs = [d for d in all_designs if tiers[d.key] >= 3]
+    # `theta` None means the CALLER named none, and then `THETA` decides - which since
+    # Amendment 3 is itself None, so the sequence stage does not run. `compare --theta 0.6561`
+    # restores every figure published before 2026-11-29.
     clustering = cluster(t2_designs, theta if theta is not None else THETA)
     f.distinct_t2 = clustering.distinct
     f.distinct_t3 = cluster(t3_designs, theta if theta is not None else THETA).distinct
@@ -405,6 +534,14 @@ def score(arm: Arm, chain: tuple[str, ...] = (), theta: float | None = None,
     f.trust_events = _counts(arm.transitions, ("pattern_promoted", "pattern_demoted"))
     f.stagnation_trace = [int(t["stagnant"]) for t in arm.transitions
                           if isinstance(t.get("stagnant"), int)]
+    # Rows naming a DECLARED objective only. A refinement is satisfied and re-opened many
+    # times over an allocation by design, and counting those would make the trace a function
+    # of how long the arm ran rather than of when it believed the Goal met.
+    f.satisfaction_trace = sorted(
+        int(t["cycle"]) for t in arm.transitions
+        if t.get("event") == "spec_satisfied" and isinstance(t.get("cycle"), int)
+        and t.get("declared"))
+    f.satisfied_at_cycle = f.satisfaction_trace[0] if f.satisfaction_trace else None
     f.decision_share = _decision_share(arm)
     f.mock_tasks = sum(1 for row in arm.tasks if row.get("tool") in MOCK_TOOLKIT_TOOLS)
     f.degraded_events = sum(
@@ -515,34 +652,138 @@ def _decision_share(arm: Arm) -> float | None:
 # ---------------------------------------------------------------------------
 
 @dataclass
+class CoResidency:
+    """How far apart the arms started, and which of them did not say (backlog 110).
+
+    Section 6 of the pre-registration lists six outcomes that **flag** an arm and two that
+    **void** one. `impress-a compare` enforced the two and was silent on the six, so section
+    12's hand-worked go/no-go was the only check on them - and in production this row fired
+    unreported: starts 21:25:38 / 21:40:39 / 23:14:38 / 23:15:38, so the control shared its
+    window with C but not with A or B, and A-vs-D and B-vs-D carry a time-of-night confound
+    that C-vs-D does not.
+    """
+
+    starts: dict[str, float] = field(default_factory=dict)
+    unknown: list[str] = field(default_factory=list)
+
+    @property
+    def spread_h(self) -> float | None:
+        """`None` with fewer than two known starts: one arm has no spread from itself."""
+        if len(self.starts) < 2:
+            return None
+        return (max(self.starts.values()) - min(self.starts.values())) / 3600.0
+
+    @property
+    def flagged(self) -> bool:
+        return self.spread_h is not None and self.spread_h > CO_RESIDENCY_H
+
+    def line(self, labels: dict[str, str] | None = None) -> str | None:
+        """One line a reader can check against `sacct`, or `None` with nothing to say.
+
+        Offsets rather than clock times, in minutes from the earliest arm, because the
+        quantity section 6 bounds is the SPREAD and a reader should not have to subtract
+        four timestamps to see it.
+        """
+        if self.spread_h is None:
+            if not self.unknown:
+                return None
+            return ("co-residency: unknown - no start for "
+                    + ", ".join(sorted(self.unknown)))
+        labels = labels or {}
+        first = min(self.starts.values())
+        offsets = ", ".join(
+            f"{labels.get(name, name)} +{(epoch - first) / 60.0:.0f} min"
+            for name, epoch in sorted(self.starts.items(), key=lambda kv: kv[1]))
+        unknown = (" - no start for " + ", ".join(sorted(self.unknown))
+                   if self.unknown else "")
+        return (f"co-residency: start spread {_hm(self.spread_h)} "
+                f"(section 6 flags above {_hm(CO_RESIDENCY_H)}) - {offsets}{unknown}")
+
+
+def _hm(hours: float) -> str:
+    """`1 h 50 m`, because 1.83 h is not what a pre-registered +/- 30 min reads against."""
+    minutes = int(round(hours * 60.0))
+    return f"{minutes} m" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d} m"
+
+
+def co_residency(arms: list[Arm]) -> CoResidency:
+    """When each arm started, from the `sacct` record that arm's own job wrote.
+
+    An arm with no readable start is listed rather than dropped, because a spread computed
+    over two of four arms is not the experiment's spread and a flag that silently narrowed
+    its own input is worse than no flag.
+    """
+    co = CoResidency()
+    for arm in arms:
+        if arm.allocation.start_epoch > 0:
+            co.starts[arm.name] = arm.allocation.start_epoch
+        else:
+            co.unknown.append(arm.name)
+    return co
+
+
+@dataclass
 class Comparison:
     figures: list[Figures] = field(default_factory=list)
     contrasts: list[RateRatio] = field(default_factory=list)
     control: str = "D"
     blocked: list[str] = field(default_factory=list)
+    #: Section 6's FLAG rows: reported beside the verdicts, and deliberately **not** part of
+    #: `publishable`. Section 6 says *flagged*, not *void*; its two voiding rows are already
+    #: `blocked`, and merging the two would either void a publishable run or bury a flag.
+    flagged: list[str] = field(default_factory=list)
+    co: CoResidency = field(default_factory=CoResidency)
 
     @property
     def publishable(self) -> bool:
         return not self.blocked and all(f.publishable for f in self.figures)
 
+    @staticmethod
+    def _tag(f: Figures) -> str:
+        """How a run is named in the report: its job id, or its directory if it has none.
+
+        A run directory is `<jobid>_<campaign>`, so four arms of one array share a prefix and
+        were indistinguishable in a four-character column - every row of the smoke's table
+        read `2473`. The job id is what the backlog, the episode docs and `sacct` all call a
+        run by, and it is in the manifest this now finds (backlog 99).
+        """
+        return f.job_id or f.arm[-10:]
+
     def report(self) -> str:
-        lines = ["arm  model  draws   T1   T2   T3  distinct  GPU-h/T2  T2/node-h  "
+        by_arm = {f.arm: f for f in self.figures}
+        lines = ["model       job  draws   T1   T2   T3  distinct  GPU-h/T2  T2/node-h  "
                  "time-to-10th"]
         for f in self.figures:
             lines.append(
-                f"{f.arm[:4]:4s} {f.model:>5s} {f.draws:6d} {f.t1:4d} {f.t2:4d} {f.t3:4d} "
-                f"{f.distinct_t2:9d}  {_num(f.gpu_hours_per_t2):>8s}  "
+                f"{f.model:>5s} {self._tag(f):>10s} {f.draws:6d} {f.t1:4d} {f.t2:4d} "
+                f"{f.t3:4d} {f.distinct_t2:9d}  {_num(f.gpu_hours_per_t2):>8s}  "
                 f"{_num(f.t2_per_node_hour):>9s}  {_censored(f):>12s}")
         if self.contrasts:
             lines.append("")
             lines.append(f"contrast vs {self.control}: rate ratio [95% CI]  p(Holm)  verdict")
             for c in self.contrasts:
+                f = by_arm.get(c.arm)
+                tag = f"{f.model} {self._tag(f)}" if f is not None else c.arm
                 lines.append(
-                    f"  {c.arm:4s} {c.ratio:6.2f} [{c.low:5.2f}, {c.high:6.2f}]  "
+                    f"  {tag:>16s} {c.ratio:6.2f} [{c.low:5.2f}, {c.high:6.2f}]  "
                     f"{c.p_holm:7.3f}  {'WINS' if c.wins else 'no'}")
+        if any(f.satisfied_at_cycle is not None for f in self.figures):
+            # Printed rather than left in the JSON, because it is a DEPENDENT VARIABLE in
+            # production and used to be the stopping rule: the cycle an arm first believed
+            # itself done is the number that decided how much allocation it drew, and four
+            # reasoners disagreeing about it is a finding (backlog 94).
+            lines.append("")
+            lines.append("  first satisfied at cycle: " + ", ".join(
+                f"{f.model}={'-' if f.satisfied_at_cycle is None else f.satisfied_at_cycle}"
+                for f in self.figures))
+        if (co := self.co.line({f.arm: f.model for f in self.figures})) is not None:
+            lines.append("")
+            lines.append(f"  {co}")
         for f in self.figures:
             for note in f.notes:
-                lines.append(f"  [{f.arm}] {note}")
+                lines.append(f"  [{f.model} {self._tag(f)}] {note}")
+        for reason in self.flagged:
+            lines.append(f"  FLAGGED: {reason}")
         for reason in self.blocked:
             lines.append(f"  BLOCKED: {reason}")
         return "\n".join(lines)
@@ -584,7 +825,20 @@ def compare(arms: list[Arm], chain: tuple[str, ...] = (), control: str = "D",
     """Score every arm and contrast each against the control."""
     figures = [score(a, chain, theta, t_cut_h) for a in arms]
     comparison = Comparison(figures=figures, control=control,
-                            blocked=one_variable_guard(arms))
+                            blocked=one_variable_guard(arms),
+                            co=co_residency(arms))
+    # Before the early returns below: a comparison that cannot be published still owes the
+    # reader its section 6 flags, and the spread is the one a blocked run is most likely to
+    # want explained.
+    if comparison.co.flagged:
+        comparison.flagged.append(
+            f"arms not co-resident within {_hm(CO_RESIDENCY_H)}: spread "
+            f"{_hm(comparison.co.spread_h)} (section 6). Contrasts between arms that did not "
+            f"share a window carry a time-of-night confound")
+    if comparison.co.unknown:
+        comparison.flagged.append(
+            "co-residency is unchecked for " + ", ".join(sorted(comparison.co.unknown))
+            + ": no start in the sacct record, so the spread above is a lower bound")
 
     base = next((f for f in figures if f.model == control), None)
     if base is None:

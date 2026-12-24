@@ -140,13 +140,93 @@ def _sidecar_metrics(cif: Path) -> dict[str, float]:
     return found
 
 
-def _inputs_with_absolute_paths(spec_path: str, work: Path) -> str:
+#: `DesignInputSpecification` keys rfd3 HONOURS, as confirmed from a real run and from this
+#: project's own committed input. Enumerated here and not only in `toolkits/rfd3/SKILL.md`,
+#: because a reader is not the layer that needs telling: the wrapper is.
+#: **`select_partially_buried` and `extra` are in the list and are not in the same state as the
+#: rest** (backlog 123, 125). The other keys here are confirmed honoured from a run; these two
+#: are confirmed only to be IN `DesignInputSpecification`'s field set, which `extra="forbid"`
+#: makes a necessary condition and not a sufficient one. They are listed because this tuple is
+#: what the refusal below prints as "Supported keys", and omitting a key the steered renderer now
+#: emits would make that message point a reader at the wrong thing. Whether the third burial
+#: selection survives `build()` is backlog 125 and needs the container.
+SUPPORTED_SPEC_KEYS = ("input", "contig", "unindex", "length", "ligand",
+                       "select_fixed_atoms", "select_buried", "select_partially_buried",
+                       "select_exposed", "partial_t", "inference_sampler", "extra")
+
+#: Keys rfd3 ACCEPTS AND DISCARDS, mapped to why that is worse than rejecting them. A key here
+#: is refused by the wrapper, which is the only layer that can: rfd3 is a fixed binary inside
+#: `foundry.sif` and the toolkit `entry` is a wrapper around it.
+DISCARDED_SPEC_KEYS = {
+    "select_hotspots":
+        "measured on job 24155612 inside the Foundry container: a LIGAND "
+        "`select_hotspots` resolves the residue code and annotates every requested atom "
+        "`is_atom_level_hotspot` on `atom_array_input`, and then "
+        "`DesignInputSpecification.build()` drops the annotation entirely -- it is not among "
+        "the built array's categories -- so `constants.py` supplies the zero default and "
+        "`feats.is_atom_level_hotspot` reaches the network as ALL ZEROS. With "
+        "`infer_ori_strategy: 'hotspots'` the run asserts at build time; with any other "
+        "strategy it RUNS TO COMPLETION, writes its outputs and exits 0, conditioned on no "
+        "hotspots at all, and nothing in the run says so. Use `select_buried`/`select_exposed` "
+        "for atom-level conditioning: they are honoured, and "
+        "`campaigns/data/alr/ALR_binder_design.json` uses them",
+}
+
+
+def refuse_discarded_spec_keys(spec: Any, spec_path: str) -> None:
+    """Refuse a staged input carrying a key rfd3 accepts and then throws away.
+
+    **Refuse, not warn, and that is the one judgement in this change.** A warning on a key the
+    model silently ignores produces exactly the run that was measured: a design conditioned on
+    nothing, reported as a success, indistinguishable downstream from a conditioned one. Any
+    campaign comparing a steered arm against an unsteered one is then comparing two unsteered
+    arms and cannot tell.
+
+    **Only the LIGAND form is refused.** Only atom-level hotspots are dropped by `build()`; a
+    protein `select_hotspots`, keyed by a chain rather than by the ligand residue code, reaches
+    the model and must keep working. The discriminator is the spec's own `ligand` field -- the
+    committed input declares `ligand: "A:R"` and keys `select_buried`/`select_exposed` by that
+    same literal -- so this compares against what the entry declares rather than guessing at
+    the shape of a residue code. (`A:R` is ALR's real value, deliberately not the bare `ALR`,
+    so a heuristic on the string would have been wrong twice over.)
+    """
+    for name, entry in (spec.items() if isinstance(spec, dict) else ()):
+        if not isinstance(entry, dict):
+            continue
+        ligand = entry.get("ligand")
+        ligands = {ligand} if isinstance(ligand, str) else set(ligand or ())
+        for key, why in DISCARDED_SPEC_KEYS.items():
+            selection = entry.get(key)
+            if not isinstance(selection, dict):
+                continue
+            if hit := sorted(set(selection) & ligands):
+                raise RuntimeError(
+                    f"rfd3_design: {spec_path} entry {name!r} sets {key!r} on the ligand "
+                    f"{', '.join(repr(h) for h in hit)}, which rfd3 accepts and discards. "
+                    f"{why}. Supported keys: {', '.join(SUPPORTED_SPEC_KEYS)}")
+
+
+def _inputs_with_absolute_paths(spec_path: str, work: Path,
+                                source_dir: Path | None = None) -> str:
     """The design spec's `input` structures may be relative to the spec file itself.
 
     rfd3 runs with the job directory as its CWD, so a relative `input` would not resolve
     there. Rather than make the checked-in spec carry one machine's absolute path, write a
     resolved copy into the task's workdir (already bound) and hand rfd3 that. A spec with
     no relative `input` is passed through untouched.
+
+    It is also where the staged spec is checked for keys rfd3 discards, because this is the
+    only place the file is parsed -- reading it a second time to keep this function's name
+    tidy would be the worse trade.
+
+    **`source_dir` is what a relative `input` is relative TO, and it is not always the spec's
+    own folder.** `rfd3_design` hands over the committed campaign file, whose `input` is
+    relative to `campaigns/data/alr/`, so the default -- the spec's parent -- is right.
+    `rfd3_anchored_design` hands over a spec RENDERED into the task workdir from that same
+    campaign file, and there the spec's parent is a scratch directory holding no structures at
+    all: resolving against it would silently build an absolute path to a file that does not
+    exist, and rfd3 would report the missing input rather than the moved base. The caller that
+    moved the spec is the one that knows where it came from.
     """
     import json
 
@@ -155,7 +235,8 @@ def _inputs_with_absolute_paths(spec_path: str, work: Path) -> str:
         spec = json.loads(src.read_text())
     except (OSError, ValueError):
         return spec_path        # let rfd3's own prevalidation report it
-    base = src.resolve().parent
+    refuse_discarded_spec_keys(spec, spec_path)
+    base = Path(source_dir).resolve() if source_dir else src.resolve().parent
     changed = False
     for entry in spec.values() if isinstance(spec, dict) else ():
         inp = entry.get("input") if isinstance(entry, dict) else None
@@ -231,6 +312,65 @@ def rfd3_command(params: dict[str, Any], *, image: Any, inputs: Any, out_dir: An
             "rfd3", "design", *overrides]
 
 
+async def rfd3_invoke(req: TaskRequest, params: dict[str, Any], *, spec_path: str,
+                      image: str, walltime_s: float, workdir_tag: str = "rfd3",
+                      source_dir: Path | None = None) -> dict[str, Any]:
+    """THE rfd3 invocation, and the only one. Two tools call it; neither has a second copy.
+
+    `rfd3_design` and `rfd3_anchored_design` differ in exactly one thing -- which input spec
+    they hand the container -- and EI.31 is the standing lesson about why that has to stay
+    literally true: the steered arm was once refused by a floor the control arm did not have,
+    and an arm comparison is readable only when one thing differs. Two functions that agree
+    today are not one thing.
+
+    **`spec_path` is an argument and not `params["input_spec_path"]`**, which is the whole
+    difference between the callers. `rfd3_design` passes the campaign's template; the anchored
+    tool passes the spec `render_input_spec` rendered into this task's workdir, with Model A's
+    anchor written into it. `params` still carries `input_spec_path` and is still what
+    `rfd3_command` reads `num_designs`, `diffusion_steps` and `seed` from.
+
+    `walltime_s` is an argument because it was this tail's only dependency on `self` -- the two
+    specs declare different budgets -- and `workdir_tag` so that two tools in one chain do not
+    write into each other's directory.
+
+    **Both of the post-run outcomes are preserved exactly**, because a gate is written against
+    each: an out_dir with structures and no sidecar **raises** (picking one would be a guess at
+    which is a design), and an out_dir with nothing in it returns the quiet `count: 0` that the
+    `output_present` gate exists to catch (`tests/empty_out_dir.bad.json`). The discovery rule
+    itself lives in `candidate_models` / `backbone_metrics` ~~in `asteer_design_agents`~~
+    **above, in this module, since 2026-12-22**: they were a copy of the eleven lines that
+    used to be inline here, they went to the ASD adapter when it became the first caller, and
+    C3 brought them back when that adapter left the package. One definition, on the side that
+    owns the rule.
+    """
+    # The tree that has to reach the container is the one the STRUCTURES are in, which for a
+    # rendered spec is not the spec's own folder. Getting this wrong is IMPRESS 3c7c67d's bug
+    # exactly: the container sees nothing and every input JSON raises FileNotFoundError.
+    source = Path(source_dir).resolve() if source_dir else Path(spec_path).resolve().parent
+
+    work = workdir_for(req, workdir_tag)
+    inputs = _inputs_with_absolute_paths(spec_path, work, source)
+    cmd = rfd3_command(
+        params, image=image, inputs=inputs, out_dir=work,
+        binds=_binds(os.environ.get("WORK_DIR"), source, work))
+    await run_cmd(cmd, env=_container_env(), timeout_s=float(walltime_s))
+
+    try:
+        picked = backbone_metrics(work)
+    except NoCandidateModels:
+        if any(work.glob("*.cif.gz")):
+            raise           # structures with no sidecar: refused, never guessed at
+        return {"result": None, "count": 0, "outputs": {}, "metrics": {"ss_fraction": 0.0}}
+
+    return {
+        "result": "backbone",
+        "count": int(picked["metrics"]["num_models"]),
+        "outputs": {"backbone": picked["backbone"]},
+        "metrics": dict(picked["metrics"]),
+        "work": work,
+    }
+
+
 class RFD3DesignAgent(TaskAgent):
     """De novo backbone generation. More `diffusion_steps` trades wall-clock for quality."""
 
@@ -245,59 +385,109 @@ class RFD3DesignAgent(TaskAgent):
                 "rfd3_design: input_spec_path is empty - set it to a real "
                 "DesignInputSpecification JSON (see campaigns/data/alr/ALR_binder_design.json)")
 
-        work = workdir_for(req, "rfd3")
-        inputs = _inputs_with_absolute_paths(params["input_spec_path"], work)
-        cmd = rfd3_command(
-            params, image=foundry, inputs=inputs, out_dir=work,
-            binds=_binds(os.environ.get("WORK_DIR"),
-                         Path(params["input_spec_path"]).resolve().parent, work))
-        await run_cmd(cmd, env=_container_env(),
-                      timeout_s=float(self.spec.resources.walltime_s))
+        out = await rfd3_invoke(
+            req, params, spec_path=params["input_spec_path"], image=foundry,
+            walltime_s=float(self.spec.resources.walltime_s))
+        out.pop("work", None)
+        return out
 
-        # A candidate is a model that carries a sidecar metadata JSON - NOT whatever a bare
-        # `*.cif.gz` glob turns up first. RFD3 writes its trajectories as `.cif.gz` too
-        # (`*_denoised_model_*`, `*_noisy_model_*`), and `denoised` sorts BEFORE the design's
-        # own name, so `sorted(work.glob("*.cif.gz"))[0]` converted a multi-frame trajectory
-        # and handed it downstream as the backbone. Measured on job 22536706: a 5.7 MB
-        # backbone_0.pdb built from a 1.7 MB trajectory sitting beside the real 19 KB design,
-        # with ss_fraction computed on the stack. `dump_trajectories=False` above happens to
-        # hide it by not writing those files, which is exactly why selection must not depend
-        # on that flag. Same discovery rule as the reference IMPRESS pipeline; see backlog G2.
-        cif_models = []
-        for meta in sorted(work.glob("*_model_*.json")):
-            cif = meta.with_name(meta.name[:-len(".json")] + ".cif.gz")
-            if cif.exists():
-                cif_models.append(cif)
 
-        if not cif_models:
-            stray = sorted(work.glob("*.cif.gz"))
-            if stray:
-                # Structures with no metadata beside them. Picking one would be a guess at
-                # which of them is a design, and this project's whole thesis is that a
-                # confident guess is worse than a loud failure.
-                raise RuntimeError(
-                    f"rfd3_design: {len(stray)} .cif.gz in {work} but none carries a sidecar "
-                    f"*_model_*.json (first: {stray[0].name}). rfd3 writes that JSON for every "
-                    "design and none for a trajectory, so this is not an out_dir we can pick a "
-                    "candidate from - check dump_prediction_metadata_json.")
-            return {"result": None, "count": 0, "outputs": {},
-                    "metrics": {"ss_fraction": 0.0}}
+# ---------------------------------------------------------------------------
+# what the pass produced: RFD3's own backbone quality
+#
+# **These three came BACK here on 2026-12-22 (C3, asteer row 234), and the move is what showed
+# they had been in the wrong place.** The docstring of `rfd3_invoke` below has said all along
+# that they "were a copy of the eleven lines that used to be inline here" -- deduplicated into
+# the ASD adapter when it was written, because that adapter was the first caller. `rfd3_invoke`
+# then became the second caller and imported them back across, function-locally, with the
+# comment `module-scope would be circular`. That circularity was the signal.
+#
+# When the ASD adapter left this package, the import went with it and this module would have
+# raised on its own `rfd3_invoke`. The question the move forced -- which repo owns the rule for
+# naming a design in an rfd3 output directory -- answers itself: it is rfd3's. There is still
+# ONE definition; it is on the other side now, and `asteer.app.tools.design` imports it from
+# `impress_a.tools.api` like any other out-of-tree caller.
+# ---------------------------------------------------------------------------
 
-        from ._pdbtools import cif_gz_to_pdb, secondary_structure_fraction
 
-        best_pdb = work / "backbone_0.pdb"
-        cif_gz_to_pdb(cif_models[0], best_pdb)
-        ss_fraction = secondary_structure_fraction(best_pdb)
+class NoCandidateModels(RuntimeError):
+    """A directory with structures in it and no design we can name."""
 
-        metrics = {"ss_fraction": ss_fraction, "num_models": len(cif_models)}
-        # The sidecar is what selected this candidate, and until now nothing read what was
-        # inside it - backlog G2's remaining half. rfd3 writes its own per-design numbers
-        # there, so a campaign that only measures secondary structure is ignoring the one
-        # file the tool wrote about its own output.
-        metrics.update(_sidecar_metrics(cif_models[0]))
-        return {
-            "result": "backbone",
-            "count": len(cif_models),
-            "outputs": {"backbone": best_pdb},
-            "metrics": metrics,
-        }
+
+def candidate_models(work: Path) -> list[Path]:
+    """The `.cif.gz` files in `work` that carry a sidecar `*_model_*.json`, sorted.
+
+    **The discovery rule `rfd3_design` itself uses, and the reason it cannot be loosened is a
+    measurement.** RFD3 writes its *trajectories* as `.cif.gz` too
+    (`*_denoised_model_*`, `*_noisy_model_*`), and `denoised` sorts BEFORE a design's own name —
+    so `sorted(work.glob("*.cif.gz"))[0]` picked a multi-frame trajectory and handed it
+    downstream as the backbone. Upstream measured that on job 22536706: a 5.7 MB `backbone_0.pdb`
+    built from a 1.7 MB trajectory sitting beside the real 19 KB design, with `ss_fraction`
+    computed on the stack. The sidecar is the discriminator: rfd3 writes one for every design and
+    none for a trajectory.
+
+    **This used to be a copy, and the import now runs the other way.** Until E3 the same eleven
+    lines sat inline in `RFD3DesignAgent.run`, and this function cited them by line number — a
+    citation that had gone stale by about sixty lines, which is the argument against the form.
+    `rfd3_agents.rfd3_invoke` now calls `backbone_metrics`, so there is one definition and two
+    callers; `_sidecar_metrics` is still imported *from* `rfd3_agents`, function-locally in
+    `backbone_metrics`, because that direction would otherwise be a module-scope cycle.
+
+    A directory holding `.cif.gz` and no sidecar at all is **refused**, not guessed at — picking
+    one would be a guess at which of them is a design.
+    """
+    models = []
+    for meta in sorted(work.glob("*_model_*.json")):
+        cif = meta.with_name(meta.name[: -len(".json")] + ".cif.gz")
+        if cif.exists():
+            models.append(cif)
+    if models:
+        return models
+    stray = sorted(work.glob("*.cif.gz"))
+    if stray:
+        raise NoCandidateModels(
+            f"{len(stray)} .cif.gz in {work} and none carries a sidecar *_model_*.json "
+            f"(first: {stray[0].name}). rfd3 writes that JSON for every design and none for a "
+            "trajectory, so this is not an out_dir a candidate can be picked from -- check "
+            "dump_prediction_metadata_json."
+        )
+    raise NoCandidateModels(f"no structures at all in {work}")
+
+
+def backbone_metrics(work: Path, *, out_pdb: str = "backbone_0.pdb") -> dict[str, Any]:
+    """The chosen design and the six quality metrics `rfd3_design` reports, from one out_dir.
+
+    **This is the half of item 43 that reuses rather than guesses.** Item 43's own plan said
+    *"which metrics are actually readable from a steered run is a measurement, not a guess"* —
+    and upstream has already paid for that measurement twice over:
+
+    * `secondary_structure_fraction` computes `ss_fraction` **from the written PDB**, not from
+      anything rfd3 reports, so a steered pass computes it the same way with no new science.
+    * `SIDECAR_KEYS` (`rfd3_agents.py:71`–`:94`) is an **observed** alias table, settled by jobs
+      23670171 and 23670891. Two of its four original guesses were wrong: `ca_deviation` is
+      `max_ca_deviation` — a *maximum*, the worst atom in the design rather than the typical one,
+      which matters to anything that later gates on it — and `ligand_clashes` is the literal
+      dotted key `n_clashing.ligand_clashes`, with no `n_clashing` object to descend into.
+      Re-deriving either from the names would have been the third wrong guess.
+
+    Every heavy import is inside this function (CON-4): Biopython for the Ramachandran pass and
+    `gemmi` for the conversion, neither of which `Registry.load()` may require.
+
+    **`num_models` is the count of sidecar-carrying models**, which for a steered pass is the
+    final population — the same quantity the twin reports as `len(run.particles)`.
+    """
+    from ._pdbtools import (  # noqa: PLC0415
+        cif_gz_to_pdb,
+        secondary_structure_fraction,
+    )
+
+    models = candidate_models(work)
+    best = work / out_pdb
+    cif_gz_to_pdb(models[0], best)
+    metrics: dict[str, float] = {
+        "ss_fraction": float(secondary_structure_fraction(best)),
+        "num_models": float(len(models)),
+    }
+    metrics.update(_sidecar_metrics(models[0]))
+    return {"backbone": best, "metrics": metrics}
+

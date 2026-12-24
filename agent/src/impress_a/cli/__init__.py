@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ from ..core.goal import Goal
 from ..core.pareto import Objective
 from ..core.session import CampaignStopped
 from ..manager import CampaignManager, CampaignSpec
+from ..paths import distribution_root
 from ..policy import registry as reasoners
 from ..policy.wrappers import StageGuard
 from ..runtime.roles import RolesDriver
@@ -50,20 +53,84 @@ SUBCOMMANDS = ("run", "serve", "control", "tools", "models", "preflight", "offer
                "trust", "validate-tasks", "compare", "mock-lab")
 
 
+#: The parameter-name suffixes that mean *this value is a path*. `_dir` joined `_path` on
+#: 2026-12-07 (backlog 165): `md_params_dir: campaigns/data/alr/md` was resolved against the
+#: CWD instead, and a one-hour shakedown spent 0.4571 GPU-h earning its way to the label half
+#: before all three tasks were refused in 7 ms. The two suffixes name the same kind of thing,
+#: and the only reason one of them was exempt is that this used to be a string literal below.
+PATH_PARAM_SUFFIXES = ("_path", "_dir")
+
+
+#: A path-ish value may instead name something inside THIS distribution's own tree, which is
+#: what an out-of-tree campaign has no other portable way to say. `campaigns/data/alr/` is the
+#: case that forced it (asteer row 245, C3a, 2026-12-22): the ASD application's campaign specs
+#: moved to another repository and the ALR fixture data stayed here, because it is
+#: `impress_a.md`'s own test data. A relative value would then resolve beside the spec, where
+#: nothing is; an absolute one would commit this checkout's location to eight YAML files.
+#:
+#: **Why a prefix and not `${IMPRESS_A_CAMPAIGNS}`.** `load_spec` reads `root`, `trust_root`
+#: and `seed_salt` from `os.environ` precisely BECAUSE a YAML value is never expanded, and
+#: three comments below say so. A `${...}` spelling here would read as an env var to anyone
+#: who has read them, and would not be one. This cannot be mistaken for an env var, and it
+#: cannot be mistaken for a relative path either.
+DISTRIBUTION_PREFIX = "impress_a:"
+
+
+def _is_path_param(key: str, value: Any) -> bool:
+    """A non-empty string under a path-ish name.
+
+    **Empty is left alone deliberately**: `design_dir: ""` is a per-launch placeholder that the
+    dispatcher overwrites from `LaunchRequest.context` *after* `load_spec` has run, and
+    resolving `""` would turn a placeholder the tool refuses by name into a real directory,
+    which it would not.
+    """
+    return isinstance(value, str) and bool(value) and key.endswith(PATH_PARAM_SUFFIXES)
+
+
+def _is_relative_path_param(key: str, value: Any) -> bool:
+    """A path-ish value that is to be resolved against the campaign YAML's own directory.
+
+    Neither absolute (which passes through) nor `impress_a:`-prefixed (which resolves against
+    this distribution's root instead).
+    """
+    return (_is_path_param(key, value) and not value.startswith(DISTRIBUTION_PREFIX)
+            and not Path(value).is_absolute())
+
+
 def _resolve_path_params(params: dict[str, Any], base: Path) -> dict[str, Any]:
-    """A relative `*_path` tool parameter is relative to the campaign YAML, not the CWD.
+    """A relative `*_path` or `*_dir` tool parameter is relative to the campaign YAML,
+    not the CWD.
 
     The launcher cds into a per-job directory before loading the spec, so a CWD-relative
     path breaks there; an absolute one ties the spec to one checkout on one machine.
+
+    **`base` is the spec file's OWN directory**, so a spec living in `campaigns/` and naming
+    something under `campaigns/data/` writes `data/...` — writing `campaigns/data/...` gives
+    `campaigns/campaigns/data/...`, which is backlog item 41 and cost four runs once.
     """
     out: dict[str, Any] = {}
     for tool, p in params.items():
         if isinstance(p, dict):
-            p = {k: (str(base / v) if k.endswith("_path") and isinstance(v, str)
-                     and v and not Path(v).is_absolute() else v)
-                 for k, v in p.items()}
+            p = {k: _resolve_one(k, v, base) for k, v in p.items()}
         out[tool] = p
     return out
+
+
+def _resolve_one(key: str, value: Any, base: Path) -> Any:
+    """One parameter: distribution-relative, spec-relative, or left exactly as it is.
+
+    The prefix is tested BEFORE `Path(value).is_absolute()`, because `impress_a:campaigns/...`
+    is not absolute on POSIX and would otherwise be joined to `base` as a directory whose name
+    contains a colon -- a path that does not exist, under a spelling that looks deliberate.
+    """
+    if _is_path_param(key, value) and value.startswith(DISTRIBUTION_PREFIX):
+        rel = value[len(DISTRIBUTION_PREFIX):].lstrip("/")
+        if not rel:
+            raise ValueError(
+                f"{key}: {value!r} names this distribution and then nothing. Write the path "
+                f"inside it, e.g. {DISTRIBUTION_PREFIX}campaigns/data/alr/md")
+        return str(distribution_root() / rel)
+    return str(base / value) if _is_relative_path_param(key, value) else value
 
 
 def load_spec(path: str | Path) -> CampaignSpec:
@@ -105,8 +172,13 @@ def load_spec(path: str | Path) -> CampaignSpec:
         control_liveness_timeout_s=float(d.get("control_liveness_timeout_s", 0) or 0),
         max_unproductive_runs=int(d.get("max_unproductive_runs", 8)),
         target_front=int(d.get("target_front", 0)),
+        # Default True, which is every existing campaign's behaviour. The arms declare
+        # `false` so the ALLOCATION ends an arm rather than the Spec; see backlog 94 and the
+        # block above `max_cycles` in `campaigns/delta-small-molecule-arms.yaml`.
+        stop_on_satisfaction=bool(d.get("stop_on_satisfaction", True)),
         tool_delivery=d.get("tool_delivery", "any"),
         stages=d.get("stages", []) or [],
+        after={k: list(v) for k, v in (d.get("after", {}) or {}).items()},
         params=_resolve_path_params(d.get("params", {}) or {}, Path(path).resolve().parent),
         # 0, not 1: `replicas` is a CAP, and defaulting it to 1 would silently
         # narrow every campaign that never mentioned it.
@@ -218,26 +290,93 @@ class ReasonerSink:
     that needed the manager at construction would mean building the halves twice or passing
     a half-built manager, and both are worse than one small indirection.
 
-    **Records before `bind` are counted, not written, and not raised over.** A half built by
-    a test, or by `impress-a control` before it has a plane, has nowhere to put a transcript
-    row; losing the row is a bad day and taking the campaign down over bookkeeping is a worse
-    one. `dropped` is there so a caller can say so rather than discover silence.
+    **Records before a bind are counted, not written, and not raised over.** A half built by
+    a test, or by `impress-a control` before it has a session, has nowhere to put a
+    transcript row; losing the row is a bad day and taking the campaign down over
+    bookkeeping is a worse one. `dropped` is there so a caller can say so rather than
+    discover silence.
+
+    **Two bindings, because the writer is in the same process or it is not.** `bind` takes a
+    manager and writes straight through, which is what every in-process arm does.
+    `bind_session` takes a `CampaignSession` and QUEUES, because the write is a round trip
+    over the control plane and `__call__` is reached from inside `policy/reasoning.ask`,
+    which does not await. The queue is what makes the two paths equivalent rather than
+    merely similar: records reach `provenance/` in the order the reasoner authored them,
+    whichever side of the socket it is on (backlog H8).
     """
 
     def __init__(self) -> None:
         self._write: Any = None
+        self._session: Any = None
+        self._queue: deque[tuple[str, dict[str, Any]]] = deque()
         self.dropped = 0
         self.written = 0
+        #: Records the far end accepted the call for but refused to write, or that the
+        #: socket lost. Separate from `dropped`, which is "there was nowhere to send it".
+        self.failed = 0
 
     def bind(self, manager: Any) -> None:
         self._write = manager.record_reasoning
 
+    def bind_session(self, session: Any) -> None:
+        """Write through a `CampaignSession` - the remote path. Queued; see `drain`."""
+        self._session = session
+
     def __call__(self, kind: str, record: dict[str, Any]) -> None:
+        if self._session is not None:
+            self._queue.append((kind, record))
+            return
         if self._write is None:
             self.dropped += 1
             return
         self._write(kind, record)
         self.written += 1
+
+    @property
+    def pending(self) -> int:
+        return len(self._queue)
+
+    async def drain(self) -> int:
+        """Send every queued record, oldest first. Returns how many were written.
+
+        **Never raises.** A failed write is counted and logged at most once per record; a
+        drain that propagated would either kill the task that runs it or have to be
+        swallowed somewhere less visible, and in both cases the number nobody would have is
+        how much of the transcript is missing.
+
+        Each record is popped before it is sent, so a failure loses that one row rather than
+        wedging everything behind it. That is the right trade for a transcript: the campaign
+        is still running, and the next row is more useful than a retry of the last.
+        """
+        done = 0
+        while self._queue:
+            kind, record = self._queue.popleft()
+            try:
+                await self._session.record_reasoning(kind, record)
+            except Exception as broken:             # noqa: BLE001 - see the docstring
+                self.failed += 1
+                log.warning("reasoner: record (%s) did not reach provenance: %s",
+                            kind, broken)
+                continue
+            self.written += 1
+            done += 1
+        return done
+
+    async def pump(self, every_s: float = 0.25) -> None:
+        """Drain in the background for as long as the driver runs. Cancelled by its owner.
+
+        An alternative was to drain once at the end, which is simpler and wrong for a long
+        campaign: every prompt and reply would sit in memory for the whole run and a crash
+        would take the lot. Draining as they arrive means what is lost is bounded by one
+        interval.
+        """
+        try:
+            while True:
+                await self.drain()
+                await asyncio.sleep(every_s)
+        except asyncio.CancelledError:
+            await self.drain()
+            raise
 
 
 def _options_for(spec: CampaignSpec,
@@ -264,7 +403,9 @@ def _options_for(spec: CampaignSpec,
     """
     client = _client_for(profile, spec)
     return reasoners.ReasonerOptions(
-        stages=list(spec.stages) or None, records=records,
+        stages=list(spec.stages) or None,
+        after={k: list(v) for k, v in (spec.after or {}).items()} or None,
+        records=records,
         spec_records=spec_records, stage_records=stage_records,
         oracle=client, reasoner=client,
         # The subscriber `ReasonerOptions.sink` never had. Every writer existed - the
@@ -384,23 +525,87 @@ def _git_sha() -> str:
         return ""
 
 
-def _signatures_for(spec: CampaignSpec, widths: list[int]) -> list[tuple[str, list[str], int]]:
-    """The pattern signatures a campaign will actually compose, one per replica width.
+def reachable_chains(spec: CampaignSpec, registry: Registry | None = None) -> list[list[str]]:
+    """Every tool chain a Planner can compose from this campaign's declared stages.
 
-    Computed by composing the campaign's own chain rather than guessed, because the signature
-    is a hash of graph shape and **includes replica multiplicity** - asserting at width 1 does
-    not trust width 4, which is the whole of backlog A10. `--replicas` therefore takes the
-    widths the campaign will run, and a campaign that will fan out to 4 must say so here.
+    **Not just the declared chain.** A Planner may be handed a SUBSET for one call -
+    `ThresholdPlanner.plan(chain=...)` is how the oracle and external planners narrow a
+    cycle - and the shape it then composes is a different graph with a different
+    `pattern_signature`. Arms B and C of the 2026-11-28 shakedown each had a cycle where the
+    planner dropped `rfd3_design` and re-designed sequences on existing backbones; that
+    five-tool graph hashes to `11724f84f2ae9ad3`, which no assertion named, and its ledger
+    reads `seen` then `clean` - **admitted untrusted**, with 6% of margin under the
+    10%-of-available scrutiny cap. Under the pre-Amendment-2 budget arm B would have been
+    refused mid-run, which §11 lists as an abort (backlog 95).
+
+    The enumeration is the Planner's own rule rather than a guess at it.
+    `ThresholdPlanner._resolve` seeds `need` from the producers of the ready objectives'
+    targets and then, *if anything is needed at all*, requires a producer for every one of the
+    campaign's ranked objectives - because a node missing one of those can never be feasible
+    (backlog A8). So the chain for a subset `S` is exactly `required_closure(ranked, S)`, and
+    the reachable set is that closure over every subset of the declared stages. For the
+    production chain of six that is 42 distinct chains, and composing them reproduces all
+    three signatures hardware has actually shown: `f5b21d82…` at width 1, `78e730c6…` at width
+    4, and `11724f84…`.
+
+    The 21 further subsets that are merely *composable* are deliberately absent, for one of
+    two reasons. **18 omit a producer of a ranked objective**, so the executor refuses the
+    graph outright (A8) and asserting it would trust a shape that cannot run. **3 carry a tool
+    nothing in them consumes** - the declared chain without `packmin` keeps `rfd3_design`, and
+    nothing left wants a bare backbone, because `fastrelax` wants the packed complex `packmin`
+    builds - so `require` never reaches it and the Planner composes the shorter chain that IS
+    enumerated. `tests/test_reachable_shapes.py` checks every exclusion has one of those two
+    reasons, which is what would catch this drifting from the Planner.
+    """
+    from itertools import combinations
+
+    from ..tools.view import view_of
+
+    view = view_of(registry if registry is not None else Registry().load(),
+                   list(spec.stages) or None)
+    declared = [t for t in spec.stages if t in view]
+    ranked = [o.name for o in spec.objectives]
+    seen: dict[tuple[str, ...], None] = {}
+    for size in range(1, len(declared) + 1):
+        for subset in combinations(declared, size):
+            chain, _wiring = view.required_closure(ranked, list(subset))
+            if chain:
+                seen.setdefault(tuple(chain), None)
+    return [list(c) for c in sorted(seen, key=lambda c: (len(c), c))]
+
+
+#: Appended to the `--reason` of a chain that is not the campaign's declared one. Backlog 95's
+#: second half: `impress-a validate-tasks` runs the DECLARED chain once at width 1, so every
+#: Task in a sub-chain has been executed and checked on this hardware - but that sub-chain's
+#: own wiring has not. Asserting it claims the Tasks are sound, not that this composition has
+#: ever run, and the ledger is where a later reader will look for the difference.
+SUBCHAIN_EVIDENCE = (
+    "; SUB-CHAIN of the declared chain, not itself executed by validate-tasks: that run "
+    "composes the whole chain once at width 1, so every Task here is proven on this hardware "
+    "and this composition is not")
+
+
+def _signatures_for(spec: CampaignSpec, widths: list[int]
+                    ) -> list[tuple[str, list[str], int, bool]]:
+    """Every (signature, tools, width, is_declared_chain) this campaign can compose.
+
+    Computed by composing rather than guessed, because the signature is a hash of graph shape
+    and **includes replica multiplicity** - asserting at width 1 does not trust width 4, which
+    is the whole of backlog A10. `--replicas` takes the widths the campaign will run, and both
+    the width and the chain have to be enumerated: the shakedown found an unasserted shape on
+    each axis, G13 on width and 95 on chain.
     """
     reg = Registry().load()
     composer = Composer(reg)
+    declared = [t for t in spec.stages if t]
     out = []
-    for width in widths:
-        intent = ExperimentIntent(goal=spec.goal, stages=list(spec.stages),
-                                  params=dict(spec.params), replicas=width)
-        graph = composer.compose(intent, run_label="trust-assert")
-        tools = sorted({n.tool for n in graph.nodes.values()})
-        out.append((graph.pattern_signature(), tools, width))
+    for chain in reachable_chains(spec, reg):
+        for width in widths:
+            intent = ExperimentIntent(goal=spec.goal, stages=list(chain),
+                                      params=dict(spec.params), replicas=width)
+            graph = composer.compose(intent, run_label="trust-assert")
+            tools = sorted({n.tool for n in graph.nodes.values()})
+            out.append((graph.pattern_signature(), tools, width, chain == declared))
     return out
 
 
@@ -442,10 +647,21 @@ def trust(spec_path: str | None, do_assert: bool, revoke: str | None, reason: st
             print("  that campaign declares no stages, so there is no chain to assert")
             return 1
         sha = _git_sha()
-        for sig, tools, width in _signatures_for(spec, widths):
-            led.assert_trusted(sig, tools, reason=reason, by=os.environ.get("USER", ""),
-                               git_sha=sha)
-            print(f"  asserted {sig}  replicas={width}  ({', '.join(tools)})")
+        shapes = _signatures_for(spec, widths)
+        for sig, tools, width, is_declared in shapes:
+            # The justification differs between the declared chain and a sub-chain, and the
+            # ledger is the only place a later reader can find out which it was looking at.
+            # An assertion that overstated its evidence would be worse than no assertion:
+            # `asserted_reason` is what ADR 0003's widened residual risk is carried by.
+            led.assert_trusted(sig, tools,
+                               reason=reason if is_declared else reason + SUBCHAIN_EVIDENCE,
+                               by=os.environ.get("USER", ""), git_sha=sha)
+            print(f"  asserted {sig}  replicas={width}  "
+                  f"{'declared chain' if is_declared else f'sub-chain x{len(tools)}'}  "
+                  f"({', '.join(tools)})")
+        sub = sum(1 for *_, is_declared in shapes if not is_declared)
+        print(f"\n  {len(shapes)} shape(s): {len(shapes) - sub} on the declared chain, "
+              f"{sub} on a sub-chain a Planner can narrow to (backlog 95)")
         print(f"  reason: {reason}")
         if sha:
             print(f"  git:    {sha}")
@@ -585,6 +801,15 @@ async def control_campaign(url: str, campaign_id: str, model: str = "D",
                           replicas=obs.replicas)
         if (oracle := getattr(pair, "session_oracle", None)) is not None:
             oracle.bind(session)      # the model is on the serving process's engine
+        # The transcript goes to the SERVED campaign's provenance, over the same session the
+        # reasoner already drives through (backlog H8's caller-side half). Before this the
+        # sink had nowhere to write and counted what it dropped, so the one arm whose claim
+        # is that an external model steered it was the one arm that could show neither
+        # evidence of a silent fallback nor its absence - and §8's void rule, which reads
+        # `degraded_events` out of `transitions`, had nothing to read.
+        sink = getattr(pair, "reasoner_sink", None)
+        if sink is not None:
+            sink.bind_session(session)
         log.info("control: driving campaign %s at %s with %s", campaign_id, url, pair.name)
         # The campaign's OWN bounds, from the observation. `max_turns=10_000` was here, and
         # it is not a neutral default: every in-process arm is driven through
@@ -595,17 +820,39 @@ async def control_campaign(url: str, campaign_id: str, model: str = "D",
         # numbers stand.
         driver = RolesDriver(goal, pair.specifier, pair.planner,
                              max_turns=obs.max_cycles or 10_000,
-                             max_attempts=obs.max_attempts or 4, concurrency=1)
+                             max_attempts=obs.max_attempts or 4, concurrency=1,
+                             # From the observation for the same reason `max_cycles` is:
+                             # an arm that hands its allocation back when the others do
+                             # not has drawn a different budget, and the difference is not
+                             # the model (backlog 94).
+                             stop_on_satisfaction=obs.stop_on_satisfaction)
+        # Started before `conduct` and stopped after it, so the queue is being emptied for
+        # exactly as long as there is a reasoner filling it.
+        pump = asyncio.create_task(sink.pump()) if sink is not None else None
         try:
             await driver.conduct(session)
         except CampaignStopped as stopped:
             log.info("control: campaign ended (%s)", stopped)
-        if (sink := getattr(pair, "reasoner_sink", None)) is not None and sink.dropped:
-            log.warning(
-                "control: %d reasoner record(s) had nowhere to go - this side hosts no "
-                "provenance and the plane carries no operation for them, so this arm's "
-                "transcript and timing are not on disk anywhere (backlog H8)",
-                sink.dropped)
+        finally:
+            if pump is not None:
+                pump.cancel()
+                # `pump` drains once more on cancellation, so this is where the last
+                # records of the campaign are written - INSIDE `async with client`, while
+                # the socket is still open. Awaiting it after the client closed would lose
+                # exactly the rows that say how the campaign ended.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pump
+        if sink is not None:
+            log.info("control: %d reasoner record(s) written to the campaign's provenance",
+                     sink.written)
+            if sink.dropped or sink.failed or sink.pending:
+                log.warning(
+                    "control: %d reasoner record(s) did not reach provenance "
+                    "(%d never bound, %d refused or lost, %d still queued) - this arm's "
+                    "transcript is incomplete and §8's void rule cannot be read as "
+                    "negative evidence (backlog H8)",
+                    sink.dropped + sink.failed + sink.pending,
+                    sink.dropped, sink.failed, sink.pending)
     return 0
 
 
@@ -670,7 +917,12 @@ def compare_command(dirs: list[str], control: str = "D", theta: float | None = N
         Path(json_out).write_text(
             json.dumps({"figures": [dataclasses.asdict(f) for f in result.figures],
                         "contrasts": [dataclasses.asdict(c) for c in result.contrasts],
-                        "blocked": result.blocked}, indent=2, default=str) + "\n")
+                        "blocked": result.blocked,
+                        # Section 6's flags ride in the JSON as well as the report, because
+                        # the export is what a later reader has (backlog 110).
+                        "flagged": result.flagged,
+                        "co_residency": dataclasses.asdict(result.co)},
+                       indent=2, default=str) + "\n")
         print(f"  figures: {json_out}")
     if not result.publishable:
         print("\n  NOT PUBLISHABLE - see the reasons above")

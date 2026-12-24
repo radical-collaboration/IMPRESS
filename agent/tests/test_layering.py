@@ -43,7 +43,12 @@ SRC = pathlib.Path(impress_a.__file__).resolve().parent
 ALLOWED = {
     "core": frozenset(),
     "compose": frozenset({"tools", "core"}),
-    "tools": frozenset({"exec", "core"}),
+    # `tools -> md` was added by K6, when `MDLabelAgent` stopped refusing and started calling
+    # the MD protocol. It is the same shape as an adapter shelling out to a science binary,
+    # with the binary replaced by a module: the adapter owns the parameters, the refusals and
+    # the result shape, and `md` owns the physics. The import is function-local, so importing
+    # the adapter still pulls in no OpenMM -- asserted by `test_md_label_agent`.
+    "tools": frozenset({"exec", "core", "md", "abfe", "paths"}),
     "exec": frozenset({"compose", "tools", "core"}),
     "policy": frozenset({"core"}),
     "runtime": frozenset({"policy", "compose", "exec", "tools", "core"}),
@@ -61,7 +66,7 @@ ALLOWED = {
     # contract exists for: no policy reaches a tool adapter, no compose reaches exec, and core
     # still imports nothing internal.
     "cli": frozenset({"control", "manager", "runtime", "policy", "compose", "tools",
-                      "core", "analysis"}),
+                      "core", "analysis", "paths"}),
     # `integrations` is a second composition root, in the sense `cli` already is: it builds a
     # whole campaign on behalf of an owner that is not a person at a terminal. Narrow on
     # purpose - `reporting` needs only the digest - and the direction is what matters: nothing
@@ -85,6 +90,42 @@ ALLOWED = {
     # and `tools`; `compare_arms` will use `core` alone, which this row permits without
     # requiring.
     "analysis": frozenset({"runtime", "exec", "compose", "tools", "core"}),
+    # `md` is group K's MD label protocol -- tleap, OpenMM, the replicate ensemble, the
+    # analyses and the MM/GBSA samples. It arrived with K1 on 2026-11-23 and was missing from
+    # this table until K6, which is why `test_every_layer_is_in_the_table` was red for a day:
+    # a new package under `impress_a/` is silently unchecked until it is placed here, which is
+    # the whole reason that test exists.
+    #
+    # **It imports nothing from impress-a**, and that empty row is the interesting part: the
+    # protocol is physics, it takes paths and parameters, and it returns numbers. Its only
+    # internal-looking import is `asteer.features_impl.pocket_geom`, which is a DIFFERENT
+    # distribution and is there so the pocket a label is measured over is resolved by Model
+    # B's own rule -- if the two were different residue sets the label and the prediction
+    # would be about different things.
+    # `paths` is where this distribution's own non-importable directories are -- `campaigns/`
+    # and the data beside them, which sit outside `src/` and are reachable only by counting
+    # parents up from a module's `__file__`. It arrived with asteer's C3a (row 245,
+    # 2026-12-22), when an out-of-tree campaign needed to name `campaigns/data/alr/` without
+    # committing where this checkout lives.
+    #
+    # **It imports nothing from impress-a**, and the row is empty for the reason `md`'s is: a
+    # question about the filesystem must not be able to drag a layer in behind it. Four places
+    # already counted those parents by hand; this is the one a test can pin.
+    "paths": frozenset(),
+    "md": frozenset(),
+    # `abfe` is `abfe_label`'s protocol: resolve an md_label holo leg, decide whether its box
+    # can host an ATM displacement, re-solvate when it cannot, and build the OpenMM system with
+    # its `ATMForce`. It arrived 2026-12-14 (asteer rows 132, 205), and it is placed here in the
+    # same commit for the reason the `md` row above records at length -- a new package under
+    # `impress_a/` is silently unchecked until it appears in this table.
+    #
+    # **It imports `md` and nothing else**, and the row is that narrow on purpose. The ligand's
+    # resname comes from `md.params`/`md.transcode` (the alias registry, so ABFE and the MD
+    # label mean the same residue by the same rule), and the ATM-sized box is rebuilt by
+    # `md.system.build_leg`, which already solvates at a padding it takes as an argument. A
+    # second solvation path here would be a second answer to a question `md` has already
+    # settled.
+    "abfe": frozenset({"md"}),
     "__main__": frozenset({"cli"}),
 }
 

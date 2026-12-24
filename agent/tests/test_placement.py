@@ -21,17 +21,22 @@ import types
 import pytest
 
 from impress_a.compose.composer import Composer
+from impress_a.compose.validate import SiteCaps
 from impress_a.core.decision import ExperimentIntent
+from impress_a.core.pareto import Direction, Objective
 from impress_a.exec.backend import COMPUTE, make_engine
 from impress_a.exec.launch import Launcher
 from impress_a.exec.resources import (
     KILL_GRACE_S,
+    THREAD_VARS,
     Placement,
     placement_for,
     thread_caps,
     thread_share,
+    warn_if_the_environment_displaced_the_share,
 )
 from impress_a.exec.stage import StageExecutor
+from impress_a.manager import CampaignManager, CampaignSpec
 from impress_a.tools._subprocess import SubprocessError, run_cmd
 from impress_a.tools.agent import TaskAgent
 from impress_a.tools.registry import Registry
@@ -111,9 +116,90 @@ def test_a_dragon_cpu_stage_on_one_host_carries_no_policy(fake_dragon):
 
 
 def test_an_operator_who_exported_a_cap_keeps_it(monkeypatch):
+    """The documented rule, asserted on every variable rather than one.
+
+    It is asserted on all of them because `delta_env_setup.sh:170-172` exports three, so a test
+    that only checks `OMP_NUM_THREADS` cannot tell the rule from the shell. Whether this rule
+    should hold at all is backlog 105's open decision - which is exactly why it has a test:
+    changing it then fails here instead of quietly changing a cluster's performance.
+
+    **Counted from `THREAD_VARS` rather than written out.** This asserted a literal
+    `["2", "2", "2"]`, so adding `OPENMM_CPU_THREADS` on 2026-12-11 failed it for the one reason
+    that is not a finding - the list got longer. The rule is "ours everywhere they did not
+    export", and that is what is checked now, at whatever length the tuple is.
+    """
     monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    others = [v for v in THREAD_VARS if v != "OMP_NUM_THREADS"]
+    for name in others:
+        monkeypatch.delenv(name, raising=False)
     caps = thread_caps(2)
-    assert caps["OMP_NUM_THREADS"] == "16" and caps["MKL_NUM_THREADS"] == "2"
+    assert caps["OMP_NUM_THREADS"] == "16", "the operator's value"
+    assert [caps[v] for v in others] == ["2"] * len(others), \
+        "and ours everywhere they did not export"
+    assert caps["OMP_WAIT_POLICY"] == "PASSIVE"
+
+
+def test_an_exported_cap_is_reported_rather_than_silently_winning(monkeypatch, caplog):
+    """The campaign logs the share it computed; this is the line that says it did not get it.
+
+    Reproduces Delta: `delta_env_setup.sh` exports three of the four as 1 and `delta_gpu_run.sh`
+    inherits the submitting shell through `--export=ALL`, so production's log read "8 thread(s)
+    per CPU-bound command" over a run whose Rosetta stages each had one, with nothing in between
+    (backlog 105).
+    """
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "1")
+    with caplog.at_level("WARNING", logger="impress_a.exec.resources"):
+        displaced = warn_if_the_environment_displaced_the_share(8)
+
+    assert displaced == {"OMP_NUM_THREADS": ("1", "8"),
+                         "MKL_NUM_THREADS": ("1", "8"),
+                         "OPENBLAS_NUM_THREADS": ("1", "8")}, \
+        "both numbers, so a reader does not have to recompute the share"
+    assert "NUMEXPR_NUM_THREADS" not in displaced, "not exported, so not displaced"
+    records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(records) == 1, "once per campaign, not once per command"
+    msg = records[0].getMessage()
+    assert "OMP_NUM_THREADS=1 not 8" in msg and "backlog 105" in msg
+
+
+def test_the_share_standing_unopposed_says_nothing(caplog):
+    """A clean shell must not produce a warning - the conftest guarantees the clean shell."""
+    with caplog.at_level("WARNING", logger="impress_a.exec.resources"):
+        assert warn_if_the_environment_displaced_the_share(8) == {}
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+class _Idle:
+    name = "idle"
+
+    async def conduct(self, session):
+        await asyncio.sleep(3600)
+
+
+async def test_a_campaign_whose_share_was_displaced_says_so_when_it_starts(tmp_path, monkeypatch,
+                                                                           caplog):
+    """The call site, not just the function: a real `Executor.start()` under Delta's exports.
+
+    `start()` already logged the share it computed; the point of 105 is that a reader of a
+    production log had no way to learn the children did not get it.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    spec = CampaignSpec(campaign_id="t-caps", goal="g",
+                        objectives=[Objective(name="sc_rmsd", direction=Direction.MIN, max=3.0)],
+                        budget={"gpu_hours": 1.0, "cpu_hours": 1.0}, max_cycles=1,
+                        site=SiteCaps(gpu_api="cuda", gpus_per_node=1), backend="concurrent",
+                        backend_config={"workers": 1}, root=str(tmp_path),
+                        trust_root=str(tmp_path / "trust"))
+    mgr = CampaignManager(spec, _Idle(), Registry().load())
+    with caplog.at_level("INFO", logger="impress_a.exec.resources"):
+        await mgr.executor.start()
+        await mgr.executor.shutdown()
+
+    displaced = [r for r in caplog.records
+                 if r.levelname == "WARNING" and "displaced the thread share" in r.getMessage()]
+    assert len(displaced) == 1, "once, at start, and not once per command"
+    assert "OMP_NUM_THREADS=1 not " in displaced[0].getMessage()
 
 
 def test_the_thread_share_divides_the_allocation_not_the_node(monkeypatch):
@@ -269,3 +355,85 @@ async def test_under_dragon_the_walltime_is_dragons_and_the_command_is_not_wrapp
     finally:
         await flow.shutdown()
     assert submitted == {"n_dragon.true": "true", "n_concurrent.true": "timeout"}, submitted
+
+
+# -- which device, not just how many (asteer row 192 shape A, 2026-12-10) ----------------
+
+
+def test_a_one_lineage_campaign_uses_the_device_the_caller_granted():
+    """**The defect: a count is not an identity, and it cost two allocations.**
+
+    AuCaM grants `gpus: 1` and `_gpu_for` picks `lineage % gpus_per_node` out of THIS
+    campaign's own lineage numbering. An `md_label` campaign has exactly ONE lineage, so every
+    concurrent label campaign computed device **0** while the other three idled: all seven
+    label records across three jobs and three nodes read `cuda_visible_devices: "0"`, and two
+    of them time-sharing one A100 measured **2.13x** slower than running them serially.
+    """
+    from impress_a.exec.stage import StageExecutor
+
+    one_lineage = 0
+    pinned = [StageExecutor(None, None, "concurrent", gpus_per_node=4,
+                            gpu_base=base)._gpu_for(one_lineage)
+              for base in range(4)]
+    assert pinned == [0, 1, 2, 3], (
+        "four single-lineage campaigns granted four different devices must land on four "
+        f"different devices; got {pinned}")
+
+
+def test_the_base_rotates_the_round_robin_and_does_not_narrow_it():
+    """**This is what distinguishes `gpu_base` from `gpu_offset`.**
+
+    `gpu_offset` reserves the first devices for a local model and so takes them out of the
+    pool; a granted device must not shrink what a multi-lineage campaign can use, or a design
+    campaign granted device 2 would be confined to half the node.
+    """
+    from impress_a.exec.stage import StageExecutor
+
+    d = StageExecutor(None, None, "concurrent", gpus_per_node=4, gpu_base=2)
+    assert [d._gpu_for(i) for i in range(4)] == [2, 3, 0, 1]
+    assert len({d._gpu_for(i) for i in range(4)}) == 4, "the whole node must stay reachable"
+
+
+def test_the_base_composes_with_a_local_models_reserved_devices():
+    """A granted base inside a campaign whose own model holds the first GPUs."""
+    from impress_a.exec.stage import StageExecutor
+
+    d = StageExecutor(None, None, "concurrent", gpus_per_node=4, gpu_offset=1, gpu_base=1)
+    # One device reserved, three usable (1..3), rotated by one.
+    assert [d._gpu_for(i) for i in range(3)] == [2, 3, 1]
+    assert all(g >= 1 for g in (d._gpu_for(i) for i in range(3))), (
+        "a tool must never be placed on the model's device")
+
+
+def test_no_grant_behaves_exactly_as_before():
+    """Every standalone run, mock chain and older caller keeps its current placement."""
+    from impress_a.exec.stage import StageExecutor
+
+    plain = StageExecutor(None, None, "concurrent", gpus_per_node=4)
+    assert [plain._gpu_for(i) for i in range(5)] == [0, 1, 2, 3, 0]
+    assert StageExecutor(None, None, "concurrent", gpus_per_node=1)._gpu_for(0) is None, (
+        "one GPU still means do not pin")
+
+
+def test_the_granted_device_reaches_the_spec_from_the_callers_context():
+    """`_fit_device` is the seam, and the carrier is the CONTEXT rather than `resources`.
+
+    `resources` is validated against AuCaM's `RESOURCE_KEYS` and is what the campaign is
+    charged for; a device identity is neither a quantity nor a cost.
+    """
+    from impress_a.compose.validate import SiteCaps
+    from impress_a.integrations.aucam import _fit_device
+
+    class _Spec:
+        def __init__(self):
+            self.site = SiteCaps(gpus_per_node=4)
+
+    spec = _Spec()
+    _fit_device(spec, 3)
+    assert spec.site.gpu_base == 3
+
+    # Absent, unreadable or negative all mean "start at 0", i.e. today's behaviour.
+    for bad in (None, "two", -1):
+        spec = _Spec()
+        _fit_device(spec, bad)
+        assert spec.site.gpu_base == 0, f"{bad!r} must leave the base at 0"

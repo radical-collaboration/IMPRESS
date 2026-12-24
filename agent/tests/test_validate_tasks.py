@@ -112,6 +112,78 @@ def test_validate_tasks_fails_a_task_that_omits_a_declared_metric(reg, tmp_path)
     assert not report.ok
 
 
+def _report_with_params(reg, tool, result, tmp_path, params):
+    """`_report`, but with this invocation's parameters set.
+
+    `metrics_when` is resolved against the NODE's parameters rather than the spec's
+    defaults, so a test that cannot set them cannot exercise it.
+    """
+    graph = _graph(reg)
+    tid = next(t for t, n in graph.nodes.items() if n.tool == tool)
+    graph.nodes[tid].params = {**graph.nodes[tid].params, **params}
+    results = ExecutionResults(graph_id=graph.id, per_task={tid: result})
+    return _check_task(reg, graph.nodes[tid], tid, results)
+
+
+AFFINITY = ["affinity_pred_value", "affinity_probability_binary",
+            "affinity_on_reported_sample"]
+
+
+def test_a_metric_its_parameter_switches_off_is_not_demanded(reg, tmp_path):
+    """`boltz_predict` reports the affinity head only when `predict_affinity` is true.
+
+    Job 24721674 is why this test exists: step 1 of the four-arm experiment failed on these
+    three metrics in a campaign that never asked for affinity, which made the experiment's
+    own documented prerequisite unpassable. The tool's spec had guarded its qc gate by hand
+    and this row reads `spec.metrics` directly, so the guard never reached it.
+    """
+    result = _good(reg, "boltz_predict", tmp_path)
+    for m in AFFINITY:
+        del result.metrics[m]
+
+    row = _rows(_report_with_params(reg, "boltz_predict", result, tmp_path, {}))[
+        "metrics_declared_and_finite"]
+    assert row.ok, row.detail
+    # Not demanded is not the same as not noticed: the row says which and why.
+    assert "parameter off" in row.detail
+    for m in AFFINITY:
+        assert m in row.detail
+
+
+def test_the_same_metrics_are_demanded_once_the_parameter_is_on(reg, tmp_path):
+    """The converse, and the half that keeps this from being a way to hide a broken tool.
+
+    A campaign that asks for affinity and gets nothing has a broken Task, and the row has to
+    say so - otherwise `metrics_when` would turn a conditional metric into an optional one.
+    """
+    result = _good(reg, "boltz_predict", tmp_path)
+    for m in AFFINITY:
+        del result.metrics[m]
+
+    row = _rows(_report_with_params(reg, "boltz_predict", result, tmp_path,
+                                    {"predict_affinity": True}))[
+        "metrics_declared_and_finite"]
+    assert not row.ok and row.role == "integrity"
+    for m in AFFINITY:
+        assert m in row.detail
+
+
+def test_an_unconditional_metric_is_still_demanded_when_the_tool_has_metrics_when(
+        reg, tmp_path):
+    """`metrics_when` exempts exactly what it names and nothing else.
+
+    The cheap mistake is to treat a tool with any conditional metric as having only
+    conditional metrics.
+    """
+    result = _good(reg, "boltz_predict", tmp_path)
+    del result.metrics["complex_plddt"]
+
+    row = _rows(_report_with_params(reg, "boltz_predict", result, tmp_path, {}))[
+        "metrics_declared_and_finite"]
+    assert not row.ok
+    assert "complex_plddt" in row.detail
+
+
 def test_a_metric_that_is_not_finite_fails_too(reg, tmp_path):
     """`inf` and `nan` pass a presence check and poison every figure downstream.
 

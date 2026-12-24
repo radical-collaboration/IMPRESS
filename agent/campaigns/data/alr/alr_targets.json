@@ -1,0 +1,116 @@
+[
+  {
+    "structure_path": "input_pdbs/scaffold-with-ALR.pdb",
+    "ligand_key": "A:R",
+    "ligand_atoms": {
+      "A:R": [
+        "O3",
+        "O5",
+        "O7",
+        "O8",
+        "N12",
+        "S1"
+      ]
+    },
+    "burial": {
+      "A:R": {
+        "C18": "buried",
+        "C19": "buried",
+        "C23": "buried",
+        "C25": "buried",
+        "C26": "buried",
+        "C27": "buried",
+        "C29": "buried",
+        "C30": "buried",
+        "N12": "buried",
+        "O3": "buried",
+        "O5": "buried",
+        "O7": "buried",
+        "O8": "buried",
+        "S1": "buried",
+        "C13": "exposed",
+        "C14": "exposed",
+        "C15": "exposed",
+        "C16": "exposed",
+        "C17": "exposed",
+        "C20": "exposed",
+        "C21": "exposed",
+        "C22": "exposed",
+        "C24": "exposed",
+        "C28": "exposed",
+        "N11": "exposed",
+        "O4": "exposed",
+        "O6": "exposed",
+        "O9": "exposed",
+        "O10": "exposed",
+        "S2": "exposed"
+      }
+    },
+    "protein_atoms": null,
+    "hotspots": [],
+    "name": "alr_fixture_as_published",
+    "provenance": {
+      "method": "fixture",
+      "note": "fixture for backlog 123's laptop campaign; the atom names are the production spec's own two lists, re-partitioned. Not a sampled target and not a scientific claim.",
+      "derived_from": "ALR_binder_design.json#partial",
+      "selection_uid": "66cbd5ace5edbc66"
+    }
+  },
+  {
+    "structure_path": "input_pdbs/scaffold-with-ALR.pdb",
+    "ligand_key": "A:R",
+    "ligand_atoms": {
+      "A:R": [
+        "O3",
+        "O5",
+        "O7",
+        "N12",
+        "C18",
+        "C19"
+      ]
+    },
+    "burial": {
+      "A:R": {
+        "C18": "buried",
+        "C19": "buried",
+        "C23": "buried",
+        "C25": "buried",
+        "C26": "buried",
+        "C27": "buried",
+        "C29": "buried",
+        "C30": "buried",
+        "N12": "partial",
+        "O3": "partial",
+        "O5": "partial",
+        "O7": "partial",
+        "O8": "partial",
+        "S1": "partial",
+        "C13": "exposed",
+        "C14": "exposed",
+        "C15": "exposed",
+        "C16": "exposed",
+        "C17": "exposed",
+        "C20": "exposed",
+        "C21": "exposed",
+        "C22": "exposed",
+        "C24": "exposed",
+        "C28": "exposed",
+        "N11": "exposed",
+        "O4": "exposed",
+        "O6": "exposed",
+        "O9": "exposed",
+        "O10": "exposed",
+        "S2": "exposed"
+      }
+    },
+    "protein_atoms": null,
+    "hotspots": [],
+    "name": "alr_fixture_three_levels",
+    "provenance": {
+      "method": "fixture",
+      "note": "fixture for backlog 123's laptop campaign; the atom names are the production spec's own two lists, re-partitioned. Not a sampled target and not a scientific claim.",
+      "derived_from": "ALR_binder_design.json#partial",
+      "selection_uid": "8b304f7d3cc77a35"
+    }
+  }
+]

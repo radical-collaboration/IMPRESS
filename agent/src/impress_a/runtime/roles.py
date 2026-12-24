@@ -56,7 +56,7 @@ class RolesDriver:
 
     def __init__(self, goal: Goal, specifier: Any, planner: Any, *, max_turns: int = 6,
                  max_attempts: int = 4, concurrency: int = 1,
-                 publish: Any = None) -> None:
+                 publish: Any = None, stop_on_satisfaction: bool = True) -> None:
         self.goal = goal
         self.specifier = specifier
         self.planner = planner
@@ -71,8 +71,15 @@ class RolesDriver:
         self.max_turns = max_turns
         self.max_attempts = max_attempts
         self.concurrency = max(1, concurrency)
+        #: Whether a satisfied Spec ENDS the campaign. False makes the allocation the thing
+        #: that ends an arm, which is what a rate endpoint requires - see
+        #: `CampaignSpec.stop_on_satisfaction` and `_respecify` below.
+        self.stop_on_satisfaction = stop_on_satisfaction
         self.data = DataRegistry()
         self.spec: Spec = Spec()
+        #: Objective ids whose satisfaction rule has already been seen to hold, so the
+        #: dependent variable is written once per objective rather than once per cycle.
+        self._satisfaction_seen: set[str] = set()
 
     # -- the loop ------------------------------------------------------------
     async def conduct(self, session: CampaignSession) -> None:
@@ -86,8 +93,8 @@ class RolesDriver:
                 obs = await session.observe()
                 ev = SpecEvidence(obs, self.data)
 
-                await self._respecify(session, ev)
-                if self.spec.complete():
+                await self._respecify(session, ev, turn)
+                if self.spec.complete() and self.stop_on_satisfaction:
                     return await session.stop("every spec objective satisfied")
 
                 ctx = PlanningContext(self.goal, obs, in_flight=list(outstanding),
@@ -134,15 +141,87 @@ class RolesDriver:
         # collects an outcome, surviving the driver's deletion.
 
     # -- Specifier -----------------------------------------------------------
-    async def _respecify(self, session: CampaignSession, ev: SpecEvidence) -> None:
+    async def _respecify(self, session: CampaignSession, ev: SpecEvidence,
+                         turn: int = 0) -> None:
+        """Ask the Specifier what holds, record it, and apply what the campaign is allowed to.
+
+        **Satisfaction is always computed and always recorded.** Whether it is APPLIED is the
+        campaign's call, and `stop_on_satisfaction: false` is how a rate measurement says no
+        (backlog 94). The arms spec asks the allocation to be what ends an arm, and in the
+        2026-11-28 smoke it was not: arm A stopped at 3 cycles and arm D at 5, both on "every
+        spec objective satisfied", leaving 68% of the authorised GPU-h unspent and giving the
+        rate's denominator a spread that is itself an arm effect.
+
+        What is withheld is narrow, and the narrowness is the point. Only a DECLARED
+        objective - one with no `parent_node` - stays open; a refinement is marked SATISFIED
+        exactly as before. Suppressing those too would freeze `MAX_OPEN_REFINEMENTS` at its
+        first refinement, since a satisfied refinement is what frees the slot for the next
+        one, and the Specifier would stop being able to escalate - muting half of what the
+        arms are comparing in order to measure the other half.
+
+        Declared objectives staying open is not a bar being widened (backlog G1's
+        antipattern). The rule is unchanged and so is the count it asks for; the campaign
+        simply does not treat meeting it as a reason to hand back its allocation.
+        """
         satisfied = await self.specifier.satisfied(self.spec, ev)
         rev = await self.specifier.revise(self.spec, ev)
+        if satisfied:
+            await self._note_satisfaction(session, satisfied, ev, turn)
+            if not self.stop_on_satisfaction:
+                satisfied = [oid for oid in satisfied
+                             if (o := self.spec.objectives.get(oid)) is not None
+                             and o.parent_node is not None]
         if satisfied:
             rev = rev.model_copy(update={
                 "status_changes": {**rev.status_changes,
                                    **{oid: ObjectiveStatus.SATISFIED for oid in satisfied}}})
         if not rev.is_empty:
             await self._publish(session, rev)
+
+    async def _note_satisfaction(self, session: CampaignSession, satisfied: list[str],
+                                 ev: SpecEvidence, turn: int) -> None:
+        """Write the cycle at which each objective's rule first held, once.
+
+        The dependent variable `stop_on_satisfaction: false` buys back. Turning satisfaction
+        off as a stopping rule would otherwise destroy the observation as well as the stop -
+        and *when* an arm believes it is done is one of the more interesting things four
+        reasoners could disagree about, since under the old behaviour it is the only thing
+        that decided how much allocation each arm drew.
+
+        Through `record_reasoning`, which is the one operation a reasoner may use to append to
+        the campaign's own provenance (backlog H8), and `transitions` because that is where
+        the campaign's state changes already live. It reaches a remotely driven arm by the
+        same route as an in-process one, which is what ADR 0007's parity of evidence means
+        here: arm C records this or the four arms are not measuring the same thing.
+
+        **A lost row may not end an arm.** `RemoteSession.record_reasoning` raises on a refusal
+        by design, and the campaign's own ending arrives as `CampaignStopped` - so that one is
+        re-raised and everything else is counted as a warning, the same bargain
+        `cli.ReasonerSink.drain` and `policy/reasoning._record` already make.
+        """
+        fresh = [oid for oid in satisfied if oid not in self._satisfaction_seen]
+        if not fresh:
+            return
+        self._satisfaction_seen.update(fresh)
+        record = {
+            "event": "spec_satisfied",
+            "cycle": turn,
+            "campaign_cycle": ev.cycle,
+            "objectives": sorted(fresh),
+            "declared": sorted(
+                oid for oid in fresh
+                if (o := self.spec.objectives.get(oid)) is not None
+                and o.parent_node is None),
+            "feasible": len(ev.observation.feasible),
+            "front": len(ev.observation.pareto_front),
+            "applied": self.stop_on_satisfaction,
+        }
+        try:
+            await session.record_reasoning("transitions", record)
+        except CampaignStopped:
+            raise
+        except Exception as lost:           # noqa: BLE001 - a lost row may not end an arm
+            log.warning("could not record spec_satisfied at cycle %s: %s", turn, lost)
 
     async def _publish(self, session: CampaignSession, rev: SpecRevision | None) -> None:
         """Hand the Spec, or one revision of it, to its only writer - and apply it here too.

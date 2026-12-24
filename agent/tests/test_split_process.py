@@ -24,6 +24,8 @@ import shutil
 import sys
 import time
 
+from types import SimpleNamespace
+
 import pytest
 import yaml
 
@@ -32,6 +34,9 @@ from impress_a.compose.validate import SiteCaps
 from impress_a.control.http import ControlPlaneClient, ControlPlaneServer
 from impress_a.control.plane import InProcessControlPlane
 from impress_a.control.session import RemoteSession
+from impress_a.core.decision import ExperimentIntent
+from impress_a.core.session import CampaignStopped, SubmissionRejected
+from impress_a.core.spec import Stage, TaskMapping
 from impress_a.core.goal import Goal
 from impress_a.core.pareto import Direction, Objective
 from impress_a.manager import CampaignManager, CampaignSpec
@@ -78,6 +83,136 @@ class _Idle:
 def _shape(nodes):
     return [(n.cycle, n.qc.verdict.value,
              sorted((k, p.value) for k, p in n.properties.items())) for n in nodes]
+
+
+def _stage_of(spec):
+    """One Stage naming the spec's whole chain, in the shape a Planner emits.
+
+    It carries no objective ids, so admission rejects it at the coverage gate - which is
+    fine and deliberate here: both tests below are about what happens BEFORE admission.
+    """
+    return Stage(tasks=[TaskMapping(task_id=f"l0_s{i}_{tool}", tool=tool)
+                        for i, tool in enumerate(spec.stages)])
+
+
+async def test_a_submission_arriving_before_the_engine_waits_for_it(reg, tmp_path):
+    """Job 24728691, reproduced without an allocation.
+
+    `serve` publishes `control_plane.url` and only then calls `mgr.run()`, and that file is
+    the sidecar's go signal - so a submission can reach `submit_stage` while `dispatcher` is
+    still None. It used to book the run into `_inflight`, raise on `.submit`, and leave a
+    record with no handle for `pump` to die on three seconds later.
+
+    Every other test in this file uses the concurrent backend, whose startup is too fast for
+    the window to be reachable - which is why thirteen of them passed over a real defect.
+    Under Dragon the window was 3 s wide.
+
+    HOW IT ENDS DOES NOT MATTER, only that it gets there: this Stage names no objective, so
+    admission rejects it at the coverage gate. The bug was never reaching admission at all.
+    """
+    spec = _spec("early", tmp_path)
+    mgr = CampaignManager(spec, _Idle(), reg)
+    ex = mgr.executor
+    assert ex.dispatcher is None and not ex._started.is_set()
+
+    early = asyncio.create_task(ex.submit_stage(_stage_of(spec)))
+    await asyncio.sleep(0.05)
+    assert not early.done(), "the submission must WAIT for the engine, not be refused"
+    assert ex._inflight == {}, "nothing may be booked before the engine exists"
+
+    run = asyncio.create_task(mgr.run())
+    try:
+        with contextlib.suppress(SubmissionRejected, CampaignStopped):
+            await asyncio.wait_for(early, timeout=60)
+        assert ex._started.is_set()
+    finally:
+        ex.request_stop("test over")
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(run, timeout=60)
+
+
+async def test_an_intent_arriving_before_the_engine_waits_for_it_too(reg, tmp_path):
+    """The twin of the test above, on the OTHER admission path - backlog 113.
+
+    Backlog 89 added `_started` and wired it into `submit_stage`. `submit` never awaited it,
+    so an `ExperimentIntent` over the plane still reached `_dispatch` and raised
+    `AttributeError: 'NoneType' object has no attribute 'submit'` on a `dispatcher` that did
+    not exist yet. **89's reading that the concurrent backend starts too fast to reach the
+    window is not true on a loaded machine**: three tests in this suite hit it every run on a
+    laptop, against `workers: 3`, which is how it was found.
+
+    No sleep is used to make the window small. The intent is submitted while `dispatcher` is
+    provably None and `_started` provably unset, which is the whole of the race.
+    """
+    spec = _spec("early-intent", tmp_path)
+    mgr = CampaignManager(spec, _Idle(), reg)
+    ex = mgr.executor
+    assert ex.dispatcher is None and not ex._started.is_set()
+
+    early = asyncio.create_task(ex.submit(ExperimentIntent(goal="g", stages=CHAIN, replicas=1)))
+    await asyncio.sleep(0.05)
+    assert not early.done(), "the submission must WAIT for the engine, not crash on it"
+    assert ex._inflight == {}, "nothing may be booked before the engine exists"
+
+    run = asyncio.create_task(mgr.run())
+    try:
+        run_id = await asyncio.wait_for(early, timeout=60)
+        assert run_id, "an intent admitted after the wait comes back with its id"
+        assert ex._started.is_set()
+    finally:
+        ex.request_stop("test over")
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(run, timeout=60)
+
+
+async def test_a_stopped_campaign_refuses_rather_than_waiting_for_an_engine(reg, tmp_path):
+    """The `_halt` check stays AHEAD of the readiness wait, and that ordering is the test.
+
+    A campaign that has stopped will never build a dispatcher, so a submission that waited on
+    `_started` would wait forever - the readiness wait turning a loud refusal into a hang,
+    which is the trade 89 refused at the pump for the same reason.
+    """
+    spec = _spec("stopped", tmp_path)
+    ex = CampaignManager(spec, _Idle(), reg).executor
+    ex.request_stop("over before it began")
+    assert not ex._started.is_set()
+
+    with pytest.raises(CampaignStopped):
+        await asyncio.wait_for(
+            ex.submit(ExperimentIntent(goal="g", stages=CHAIN, replicas=1)), timeout=5)
+
+
+async def test_a_backend_that_refuses_a_graph_leaves_nothing_in_flight(reg, tmp_path):
+    """The invariant `pump` depends on: every record in `_inflight` has a handle.
+
+    `pump` builds its wait set as `rec.handle.gather` over every record in `_inflight`, so a
+    record booked and never given a handle is a latent crash. Rolled back rather than guarded
+    at the pump, because a pump that skipped handle-less records would stop crashing and
+    start waiting forever on work nothing submitted - a silent hang for a loud failure.
+
+    Driven through `_dispatch` directly: reaching it through admission needs a published
+    Spec and objective ids, and none of that is what this invariant is about.
+    """
+    spec = _spec("refused", tmp_path)
+    ex = CampaignManager(spec, _Idle(), reg).executor
+
+    class _Refuses:
+        def submit(self, *a, **k):
+            raise RuntimeError("backend refused the graph")
+
+    class _Rec:
+        graph = SimpleNamespace(id="g-stub", nodes={})
+        signature = "sig"
+        scrutiny = SimpleNamespace(trusted=True)
+        handle = None
+        state = None
+
+    ex.dispatcher = _Refuses()
+    with pytest.raises(RuntimeError, match="refused"):
+        ex._dispatch(_Rec(), "r0001")
+
+    assert ex._inflight == {}, "a refused submission must leave no record in flight"
+    assert ex._runs == {}, "nor a half-booked run"
 
 
 async def _drive_remotely(reg, spec, driver_factory, wait_s=30.0):

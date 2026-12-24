@@ -82,6 +82,22 @@ class CampaignObservation(BaseModel):
     goal: str
     objectives: list[Objective] = Field(default_factory=list)
     pareto_front: list[DesignNode] = Field(default_factory=list)
+    #: Every live node that clears every bounded objective bar AND is `eligible_for_front` -
+    #: `core.pareto.feasible`, the step `pareto_front` already takes before it ranks. The
+    #: campaign's own notion of a design that is GOOD ENOUGH, with the ranking left out.
+    #:
+    #: Carried because satisfaction had no way to ask for it and answered a different
+    #: question instead: `DataRegistry.satisfies` counts READINGS of one metric over the
+    #: whole population, each bar independently, so ten nodes each clearing one of three bars
+    #: satisfied all three. Arm A of the four-arm smoke stopped on "every spec objective
+    #: satisfied" at cycle 3 holding a Pareto front of ZERO and a population its own prompt
+    #: described as `{'size': 12, 'live': 0, 'failed': 12}` (asteer backlog 93).
+    #:
+    #: Feasibility rather than front membership, deliberately. The front also applies Pareto
+    #: DOMINATION, which is a ranking notion rather than a bar: a better design evicts one,
+    #: so a campaign satisfied at cycle 4 could become unsatisfied at cycle 5. Satisfaction
+    #: has to be monotone in what has been found, and feasibility is.
+    feasible: list[DesignNode] = Field(default_factory=list)
     population: PopulationStats = Field(default_factory=PopulationStats)
     recent: list[DesignNode] = Field(default_factory=list)
     failures: list[str] = Field(default_factory=list)
@@ -106,6 +122,13 @@ class CampaignObservation(BaseModel):
     #: at one design while A, B and D ran to ten - which is precisely the confound
     #: `impress-a compare`'s one-variable guard exists to refuse (backlog G11).
     target_front: int = 0
+    #: Whether reaching `target_front` ends the campaign, carried for the same reason
+    #: `target_front` is and with the same consequence if it is dropped. A remote driver builds
+    #: itself from this observation and from nothing else, so without this field arm C would
+    #: stop on satisfaction while A, B and D ran to their allocation - a difference between
+    #: arms which is not the model, which is exactly what the one-variable guard refuses.
+    #: See `CampaignSpec.stop_on_satisfaction` and asteer backlog 94.
+    stop_on_satisfaction: bool = True
     #: How the campaign is DRIVEN, carried for the same reason `target_front` is. A remote
     #: driver builds itself from this observation and from nothing else, and
     #: `cli.control_campaign` had no way to learn either number - so it drove with

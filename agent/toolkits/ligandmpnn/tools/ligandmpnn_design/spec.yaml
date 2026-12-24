@@ -16,6 +16,13 @@ inputs:
   backbone: {type: Backbone}
 outputs:
   structure: {type: Complex}
+  # The LigandMPNN FASTA itself, every candidate in it. Declared so the file reaches the job
+  # ledger: `analysis/compare_arms` reads a design's sequence from the ledger and nowhere else,
+  # deliberately, because an arm's own count of distinct sequences is the one figure it could
+  # inflate without lying about anything else. Nothing in the design chain takes a
+  # ProteinSequence, so this adds no edge and leaves `pattern_signature` unchanged - verified
+  # against the four-arm smoke's two asserted shapes. See asteer backlog row 100.
+  sequences: {type: ProteinSequence}
 parameters:
   temperature: {type: float, default: 0.2, min: 0.0, max: 1.0, trades: "diversity vs recovery"}
   # Internal sampling, and the one tool here that offers two ways to do it. `batch_size` is

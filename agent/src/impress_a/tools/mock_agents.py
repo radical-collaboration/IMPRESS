@@ -19,20 +19,53 @@ def _rng(seed_parts: Any) -> random.Random:
 
 
 def _upstream(inputs: dict[str, Any]) -> list[Any]:
-    """What a mock's draw may depend on: each upstream task's tool, outputs and metrics.
+    """What a mock's draw may depend on: **numbers, and the tool that produced them.**
 
-    Not the whole input dict. Inputs also carry each upstream task's QC report, so seeding
-    on `str(inputs)` made the mock's science a function of the QC schema: adding one field
-    to `GateResult` reshuffled every downstream draw and changed the demo campaign's outcome.
+    *Never a name.* Not an input key, not an output port, not a metric name, not a field of
+    the QC schema. That rule is the whole of this function, and it is here because the same
+    defect has now been found three times, each time one level further in:
 
-    **And not the input KEYS either**, which is the same lesson learned twice. They used to be
-    in the seed, so when the dispatcher started keying inputs by declared port instead of
-    `dep0..depN`, every downstream draw reshuffled and the demo campaign's cycle count changed
-    - a rename of the wiring altering the science. Sorted by key for a deterministic order,
-    seeded on the CONTENT only.
+    * seeding on `str(inputs)` put the QC report in the seed, so adding one field to
+      `GateResult` reshuffled every downstream draw and changed the demo campaign's outcome;
+    * the input KEYS were in the seed, so when the dispatcher started keying inputs by
+      declared port instead of `dep0..depN`, every draw reshuffled again - a rename of the
+      wiring altering the science;
+    * and `outputs` is a dict, so its KEYS were in the seed too. Giving `mock_mpnn_design`
+      the `sequences` port that the real tool gained moved `complex_plddt` on the front from
+      **0.858 to 0.818** and failed a test whose band is 0.82-0.95 (asteer backlog 101). The
+      first two fixes each removed one offender and stopped; this removes the category.
+
+    So: each upstream task contributes its `tool` id and the **multiset of values** it
+    measured, sorted. A tool id is a name and is deliberately kept - it is the identity of the
+    work rather than a label on a slot, and a chain that swaps one tool for another is a
+    different experiment. Everything else is reduced to numbers:
+
+    * `outputs` is gone entirely. Its keys are port names and its values are placeholders
+      (`"backbone[1]"`, `"SEQ"`, `"CPLX"`) describing the wiring rather than the science.
+      Nothing is lost: `NoodleAgent`'s lie reaches the seed through its `ss_fraction` of 0.02
+      and through its tool id, which is where a reader would look for it.
+    * metric values are sorted as VALUES, so no metric name is hashed and renaming one changes
+      nothing. The pairing is not needed - a mock that actually depends on an upstream number
+      reads it by name in its own `run`, explicitly. `FoldAgent` takes `seq_recovery` and
+      turns it into `iptm`; that is the science, and it is visible in the code rather than
+      smuggled through a hash.
+
+    **The one boundary this cannot draw**, stated rather than hidden: a tool reporting a
+    genuinely new measurement lengthens the multiset and does move the draw. A seed made of
+    numbers has no way to tell a new measurement from a new diagnostic. Adding a metric to a
+    mock therefore still re-baselines the chain, and wants the before/after table this fix
+    was made with.
     """
-    return [(v.get("tool"), v.get("outputs"), v.get("metrics"))
-            if isinstance(v, dict) else (v,) for _, v in sorted(inputs.items())]
+    out: list[Any] = []
+    for _port, v in sorted(inputs.items()):
+        if not isinstance(v, dict):
+            out.append((v,))
+            continue
+        metrics = v.get("metrics")
+        values = (sorted(metrics.values(), key=repr) if isinstance(metrics, dict)
+                  else [] if metrics is None else [metrics])
+        out.append((v.get("tool"), tuple(values)))
+    return out
 
 
 class GenerateAgent(TaskAgent):

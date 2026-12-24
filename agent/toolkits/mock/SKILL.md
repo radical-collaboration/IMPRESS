@@ -8,7 +8,15 @@ tools report is a seeded random draw. They model no chemistry, and their outputs
 evidence about any molecule.** Use them to exercise the manager, policies, composer,
 validator and QC layer without an allocation. Do NOT use them to draw scientific conclusions.
 
-Both families are `toolkit: mock` and that is load-bearing rather than tidy. Gate 6
+**Three families live here**: the self-consistency loop, the six-stage small-molecule binding
+surrogate, and -- since 2026-11-21 -- the six ASD twins that were `toolkits/mock_asd/`. The
+merge is not tidying. That directory existed only because its twins lived in a sibling
+checkout, and a directory named `mock_asd` staging specs that declare `toolkit: mock` is a
+split that invites exactly one "fix": renaming the field to match the directory, which is the
+dangerous direction (see the gate-6 note below). One directory, one name, nothing left to
+reconcile.
+
+All three families are `toolkit: mock` and that is load-bearing rather than tidy. Gate 6
 (`compose/validate.py::_g6_delivery`) classifies a tool by `ToolSpec.toolkit == "mock"`
 exactly, so a surrogate sitting in a toolkit of its own would be classified **real** and
 admitted by a campaign declaring `tool_delivery: real` - a chain of random number generators
@@ -64,6 +72,12 @@ catch a dispatcher that keyed inputs positionally - a node with two typed inputs
 composition and mis-wires at runtime, silently, because a positional scan returns whichever
 dependency comes first. Use it whenever a test needs a real branch rather than a chain.
 
+The ASD design and label chains -- `mock_liganchor_propose`, the two `mock_rfd3_*_design`,
+`mock_preorg_score`, `mock_affdelta_score`, `mock_md_label` and `mock_abfe_label` -- **moved out of
+this toolkit on 2026-12-22** to `asteer.app.toolkits.asd_mock`, with the adapters they twin.
+They twinned an application's tools rather than any example of this package's, and they are
+reached from here through `$IMPRESS_A_TOOLKITS` like any other out-of-tree toolkit.
+
 ## Cost posture
 `mock_generate` and `mock_fold` dominate GPU cost; `mock_score` dominates CPU cost.
 Cheap-screen-then-confirm applies: raise `nstruct` on `mock_score` only for candidates that
@@ -89,3 +103,21 @@ already cleared the fold gate.
   threshold, which fails the node and leaves trust alone (decision 0013). Reaching for the
   dial to "make the campaign fail" without noticing which kind of failure you bought is the
   mistake it exists to make visible.
+
+**A twin's id carries the `mock_` prefix, and that is a correctness matter, not a label.** Tool
+ids are one flat global namespace, and `_load_toolkit` raises `duplicate tool id` on a
+collision - all-or-nothing, so the *other* toolkit registers nothing. A twin named for its real
+tool would silently disable the whole real toolkit the day that tool lands, leaving one line in
+`reg.errors` that nothing gates on. So: `mock_` on the **id**, `mock` in the **field**. The
+prefix is the convention gate 6 declines to trust; the field is the fact it reads.
+
+**A twin must populate every metric its real `ToolSpec` declares**, or a missing metric fails at
+M2 on hardware instead of at M1 on a laptop - which is the one thing this toolkit is for.
+
+**The ASD twins' `cost_model` figures are thousandths of a GPU-hour**, declared and non-zero,
+sized so gate 5 and the untrusted-pattern cap stay out of the way while the ledger still has
+something to count. The real ASD tools declare at >=2.25x their worst observed wall time, which
+is a different number for a different purpose and is not derived from these.
+
+**`analysis/validate_tasks.py` keys `real_toolkit` on the same exact `mock` string**, so a
+provenance record from any twin here is marked not-real with no further wiring.

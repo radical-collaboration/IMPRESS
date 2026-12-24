@@ -24,7 +24,7 @@ from ..core.results import RunOutcome, RunState, TaskOutcome
 from ..tools._subprocess import LAUNCHER
 from ..tools.agent import TaskRequest, TaskResult, TaskUsage
 from ..tools.registry import Registry
-from .backend import LOCAL
+from .backend import LOCAL, local_queued_s
 from .launch import Launcher
 from .resources import Placement, placement_for
 
@@ -63,6 +63,20 @@ class ExecutionResults:
         return out
 
     def qc_for(self, task_ids: list[str]) -> QCReport:
+        """One report for a lineage, folding in every task that produced one.
+
+        **The `r is None` branch is DELIBERATE and was re-affirmed 2026-12-07 (backlog 163).**
+        A task that raised has no entry in `per_task`, so the lineage is incomplete and the
+        verdict is FAIL with no `GateResult` behind it - which is right, because `verdict` is
+        a claim about the record and not a claim that some bar was judged and missed. Three
+        candidates to soften it (`mark_suspect` here, a non-raising refusal upstream, a
+        refused/broke distinction) were all declined.
+
+        **The reason is not lost and must not be reconstructed here.** It lives in
+        `self.failures`, keyed by the same task id, and `CampaignExecutor._absorb` writes it
+        into the design node's provenance row as `failed_tasks` beside `status`. A `GateResult`
+        synthesised at this point would be a bar nobody declared and nobody judged.
+        """
         q = QCReport()
         for tid in task_ids:
             r = self.per_task.get(tid)
@@ -113,7 +127,8 @@ class ExecutionResults:
             artifacts=self.merged_artifacts(),
             tasks=[TaskOutcome(task_id=tid, tool=r.tool, metrics=r.metrics, qc=r.qc,
                                cost=r.cost, cost_measured=r.cost_measured,
-                               usage=asdict(r.usage), outputs=dict(r.outputs))
+                               usage=asdict(r.usage), outputs=dict(r.outputs),
+                               provenance=dict(r.provenance))
                    for tid, r in self.per_task.items()])
 
     def reporters_for(self, task_ids: list[str]) -> dict[str, str]:
@@ -179,6 +194,8 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
         launchers.append(launcher)
 
     async def _run(*deps: Any) -> dict[str, Any]:
+        # Read first, on the pool thread that took this task (asteer row 198).
+        pool_wait = local_queued_s()
         agent = agent_cls(spec)
         by_dep = dict(zip(dep_order, deps, strict=False))
         # Keyed by PORT where the composer named one, which is what `input_ref` resolves
@@ -197,12 +214,19 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
                           input_ports={port: out for port, _, out in wiring})
         token = LAUNCHER.set(launcher)
         launcher.entered()
+        res = None
         try:
             res = await agent(req)
+        except Exception as _e:
+            # Attach command records to the exception so the executor can include
+            # them in the failure log — otherwise argv/exit_code are silently lost.
+            _e.command_records = list(launcher.records)  # type: ignore[attr-defined]
+            raise
         finally:
             LAUNCHER.reset(token)
             launcher.left()
         usage = res.usage
+        usage.commands = list(launcher.records)
         if launcher.commands:
             # Time a command spent waiting for the backend is the backend's, not the tool's:
             # counting it would read a saturated pool as a slow tool, and `cost_measured`
@@ -210,11 +234,19 @@ def node_task(flow: Any, reg: Registry, node_id: str, tool_id: str,
             usage.phases["queued"] = round(launcher.queued_s, 6)
             usage.wall_s = round(max(0.0, usage.wall_s - launcher.queued_s), 6)
             res.cost_measured = usage.as_cost(spec.resources.gpus, spec.resources.cores)
-        usage.commands = list(launcher.records)
+        if pool_wait is not None:
+            # Time this ADAPTER waited for a `local` thread before it started. `wall_s` is
+            # measured inside the adapter, so it never included this: nothing subtracts it.
+            # Until row 198 nothing measured local queueing at all.
+            usage.phases["local_queued"] = pool_wait
         usage.cuda_visible_devices = ("" if placement.gpu_index is None
                                       else str(placement.gpu_index))
         return {"tool": res.tool, "outputs": res.outputs, "metrics": res.metrics,
                 "qc": res.qc.model_dump(), "cost": res.cost,
+                # WHICH WEIGHTS produced the metrics. This dict crosses the backend boundary
+                # as plain strings beside the numbers it attributes; dropping it here is where
+                # `preorg_score`'s attribution used to end (backlog 211).
+                "provenance": res.provenance,
                 # Measured, beside declared.
                 "usage": asdict(res.usage), "cost_measured": res.cost_measured}
 
@@ -239,7 +271,12 @@ def results_from(graph_id: str, payloads: dict[str, Any]) -> ExecutionResults:
             tool=r["tool"], outputs=r["outputs"], metrics=r["metrics"],
             qc=QCReport(**r["qc"]), cost=r["cost"],
             usage=TaskUsage(**r.get("usage", {})),
-            cost_measured=r.get("cost_measured", {}))
+            cost_measured=r.get("cost_measured", {}),
+            # `.get` with a default, not `r["provenance"]`: a payload pickled by an older
+            # worker, or replayed from a ledger written before this field existed, must still
+            # assemble. An absent key means "nothing was attributed", which is the same thing
+            # an empty dict means and is what every tool but the two scorers reports.
+            provenance=r.get("provenance", {}))
         # `out.cost` aggregates the DECLARED figure, deliberately unchanged: it is what the
         # budget settles on, and redefining it here would change what admission refuses for
         # every campaign at once (backlog A11).

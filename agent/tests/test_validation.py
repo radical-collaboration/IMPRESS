@@ -282,8 +282,22 @@ def test_an_acceptance_threshold_needs_a_presence_check(reg):
         ToolSpec(**spec)
 
 
+#: The toolkits THIS repository ships, by directory name. The sweep below is restricted to
+#: them, and that restriction arrived on 2026-12-22 (asteer C3a's read-out, job 25601775).
+#:
+#: **Until then the sweep took whatever the registry had found, so this test's result
+#: depended on whether `$IMPRESS_A_TOOLKITS` happened to point at another checkout.** With
+#: the ASD application's toolkits on the hook it passed; with the hook unset -- which is this
+#: package answering for itself -- it failed, naming four rows whose tools had left. A test of
+#: this package that silently requires another one installed is not a test of this package,
+#: and it was the ONLY one of ~950 that C3a's hooks-unset leg found.
+#:
+#: `mock` is excluded for a different and older reason, in the docstring below.
+OWN_TOOLKITS = frozenset({"boltz", "ligandmpnn", "rfd3", "rosetta"})
+
+
 def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance(reg):
-    """What the name says: the REAL toolkits, which is why the mock ones are filtered out.
+    """What the name says: the REAL toolkits of THIS package.
 
     `toolkits/mock/tools/mock_{rfd3_design,mpnn_design,...}` deliberately carry the same
     acceptance gates with the same thresholds - that is the whole point of the laptop
@@ -291,9 +305,13 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
     mirrors. Letting them into this set would mean adding six copies of every row below,
     and the list would then stop reading as "the quality thresholds the campaign is judged
     on".
+
+    An out-of-tree toolkit is excluded for a different reason: its thresholds are its own
+    repository's to assert, and `asteer tests/app/test_asd_gates.py` asserts the four rows
+    that used to be here.
     """
     acceptance = {(t, g.params["metric"]) for t in reg.specs
-                  if reg.get(t).toolkit != "mock"
+                  if reg.get(t).toolkit in OWN_TOOLKITS
                   for g in reg.get(t).qc_gates if g.role == "acceptance"}
     assert acceptance == {("ligandmpnn_design", "overall_confidence"),
                           ("ligandmpnn_design", "ligand_confidence"),
@@ -302,7 +320,18 @@ def test_the_real_toolkits_classify_exactly_the_quality_thresholds_as_acceptance
                           ("boltz_predict", "ligand_iptm"),
                           # Backlog G4: upstream's own calibrated PROD values, verified
                           # against `run_small_molecule_binding.py`'s PROD instance -
-                          # fa_rep 100.0, score -250.0, interact -8.0, ss_fraction 0.5.
+                          # score -250.0, interact -8.0, ss_fraction 0.5. `fa_rep` was one of
+                          # them and is now this project's own at 168.0 (backlog 160,
+                          # 2026-12-06); this set asserts WHICH gates exist, so the number
+                          # lives in `test_real_toolkits.py` and only the sentence moves here.
+                          #
+                          # FOUR ASD ROWS WERE HERE from 2026-11-21 to 2026-12-22 --
+                          # `liganchor_propose.n_engaged_atoms`, `rfd3_steered_design`'s
+                          # `ss_fraction` and `n_resamples`, and
+                          # `rfd3_anchored_design.ss_fraction`. Those tools are
+                          # `asteer.app`'s now (C3), they reach this registry only through
+                          # `$IMPRESS_A_TOOLKITS`, and their thresholds are asserted in that
+                          # repository. The reasons they carried are kept with them.
                           ("fastrelax", "total_score"),
                           ("fastrelax", "fa_rep"),
                           ("fastrelax", "interaction_energy"),
@@ -546,9 +575,36 @@ def test_shipped_campaigns_carry_no_absolute_checkout_paths():
     assert "/work/" not in pathlib.Path("campaigns/data/alr/ALR_binder_design.json").read_text()
 
 
-# ---------------------------------------------------------------------------
-# Asserted trust (phase 3 of plans/control-plane-refactor.md).
-# ---------------------------------------------------------------------------
+def test_a_relative_dir_param_resolves_the_same_way_a_path_one_does(tmp_path, monkeypatch):
+    """Backlog 165: `md_params_dir` was exempt from the rule above by its SUFFIX alone.
+
+    A directory is a path. The one-hour shakedown `25061224` spent 0.4571 GPU-h reaching the
+    label half and lost all three `md_label` tasks in 7 ms to `md_params_dir
+    campaigns/data/alr/md is not a directory`, because the value was resolved against the
+    campaign process's CWD -- AuCaM's own directory (`delta_sbatch.sh:284`).
+
+    The empty case is asserted too, and is not an oversight: `design_dir: ""` is the per-launch
+    placeholder the dispatcher overwrites AFTER `load_spec`, and resolving it would turn a
+    value the tool refuses by name into a real directory.
+    """
+    from impress_a.cli import load_spec
+
+    src = pathlib.Path("campaigns/mock-stabilize.yaml").read_text()
+    spec_file = tmp_path / "c.yaml"
+    spec_file.write_text(src + "\nparams:\n"
+                         "  md_label: {md_params_dir: data/alr/md, design_dir: '', n: 3}\n"
+                         "  other: {out_dir: /abs/out}\n")
+    monkeypatch.chdir("/")
+    params = load_spec(spec_file).params
+    assert params["md_label"]["md_params_dir"] == str(tmp_path / "data/alr/md")
+    assert params["md_label"]["design_dir"] == "", "the per-launch placeholder is left alone"
+    assert params["md_label"]["n"] == 3
+    assert params["other"]["out_dir"] == "/abs/out", "an absolute dir is left alone"
+
+# `test_every_declared_artifact_of_a_launched_campaign_exists` moved to
+# `asteer/tests/app/test_asd_campaign_specs.py` on 2026-12-22 (C3): the four campaigns it
+# parametrised over are ASD's and moved with the toolkits they name.
+
 
 def test_asserted_trust_skips_the_cap_and_the_forced_dry_run(tmp_path):
     """A pre-loaded Toolkit of proven Tasks should not re-earn trust at runtime.
